@@ -1,0 +1,26 @@
+<!doctype html>
+<style>#hud { color: green; } #dynamic { color: red; }</style>
+<link rel="stylesheet" href="../dom-overlay.css">
+<main id="hud"></main><div id="dynamic"></div>
+<script type="module">
+  globalThis.initialColor = getComputedStyle(document.querySelector('#hud')).color;
+  const link = document.createElement('link');
+  link.rel = 'stylesheet';
+  const events = [];
+  const loaded = new Promise(resolve => link.addEventListener('load', event => {
+    events.push(event.type);
+    resolve();
+  }, { once: true }));
+  const failed = new Promise(resolve => link.addEventListener('error', event => {
+    events.push(event.type);
+    resolve();
+  }, { once: true }));
+  link.href = 'dynamic.css';
+  document.head.appendChild(link);
+  await loaded;
+  globalThis.dynamicColor = getComputedStyle(document.querySelector('#dynamic')).color;
+  link.href = 'missing.css';
+  await failed;
+  globalThis.removedColor = getComputedStyle(document.querySelector('#dynamic')).color;
+  globalThis.stylesheetEvents = events.join(',');
+</script>

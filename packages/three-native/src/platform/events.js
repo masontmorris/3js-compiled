@@ -306,6 +306,10 @@ const DISABLEABLE_CONTROLS = new Set(['button', 'input', 'optgroup', 'option', '
 const isInDisabledControl = node => ancestors(node).some(element =>
   element.namespaceURI === 'http://www.w3.org/1999/xhtml' &&
   DISABLEABLE_CONTROLS.has(element.localName) && element.hasAttribute('disabled'));
+const SELECT_KEYS = new Map([
+  ['ArrowDown', 1], ['ArrowRight', 1], ['ArrowUp', -1], ['ArrowLeft', -1],
+  ['Home', 1], ['End', -1],
+]);
 
 // Turns the host's input facts into the DOM events Edge fires for them, in Edge's order. A key goes to the focused
 // element. Pointer and wheel events hit the overlay first, then fall back to the game canvas or the body.
@@ -338,12 +342,33 @@ export class InputRouter {
       location: keyLocation(fact.code), repeat: !!fact.repeat, keyCode: code, which: code, ...this.modifiers(fact),
     };
     const proceed = target.dispatchEvent(trusted(new KeyboardEvent(fact.type, init)));
+    if (fact.type === 'keydown' && proceed && target === this.document.activeElement &&
+      target.localName === 'select' && target.type === 'select-one' && target.size <= 1 &&
+      !fact.alt && !fact.ctrl && !fact.meta && !isInDisabledControl(target)) {
+      this.selectKey(target, fact.key);
+    }
     const printable = [...fact.key].length === 1 || fact.key === 'Enter';
     if (fact.type === 'keydown' && proceed && printable && !fact.ctrl && !fact.meta) {
       const charCode = fact.key === 'Enter' ? 13 : fact.key.codePointAt(0);
       // A keydown listener that moves focus sends the keypress to the newly focused element, as in Edge.
       const focused = this.document.activeElement ?? this.window;
       focused.dispatchEvent(trusted(new KeyboardEvent('keypress', { ...init, keyCode: charCode, which: charCode, charCode })));
+    }
+  }
+  selectKey(select, key) {
+    const step = SELECT_KEYS.get(key);
+    if (!step) return;
+    const options = [...select.options];
+    const selected = select.selectedIndex;
+    const start = key === 'Home' || key === 'End' || selected < 0
+      ? (step > 0 ? 0 : options.length - 1) : selected + step;
+    for (let i = start; i >= 0 && i < options.length; i += step) {
+      if (i === selected) return;
+      if (isInDisabledControl(options[i])) continue;
+      select.selectedIndex = i;
+      select.dispatchEvent(trusted(new Event('input', { bubbles: true, composed: true })));
+      select.dispatchEvent(trusted(new Event('change', { bubbles: true })));
+      return;
     }
   }
   capture(element, pointerId) {

@@ -16,7 +16,7 @@ use deno_core::{
 };
 use deno_error::JsErrorBox;
 use serde::Serialize;
-use std::{cell::RefCell, io::ErrorKind, path::Path, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, io::ErrorKind, path::Path, rc::Rc};
 
 use content_root::{ContentRoot, Denied};
 
@@ -33,6 +33,7 @@ const MODULES: &[(&str, &str)] = modules!(
     "events.js",
     "dom.js",
     "dom-markup.js",
+    "html-entry.js",
     "dom-methods.js",
     "overlay-layout.js",
     "overlay-paint.js",
@@ -41,6 +42,7 @@ const MODULES: &[(&str, &str)] = modules!(
     "images.js",
     "abort.js",
     "window.js",
+    "media.js",
     "navigation.js",
     "geometry.js",
     "observers.js",
@@ -55,12 +57,46 @@ const MODULES: &[(&str, &str)] = modules!(
 );
 
 /// Loads the platform modules from the host binary and every other module from the file system.
-pub struct Loader(ContentRoot);
+pub struct Loader {
+    root: ContentRoot,
+    inline: RefCell<HashMap<ModuleSpecifier, String>>,
+}
 
 impl Loader {
     pub fn new(root: ContentRoot) -> Self {
-        Self(root)
+        Self {
+            root,
+            inline: RefCell::new(HashMap::new()),
+        }
     }
+}
+
+pub struct HtmlEntry {
+    pub source: ModuleSpecifier,
+    pub loader: Rc<Loader>,
+}
+
+#[op2]
+#[serde]
+fn op_register_html_modules(
+    state: &mut OpState,
+    #[serde] scripts: Vec<String>,
+) -> Result<Vec<String>, JsErrorBox> {
+    let HtmlEntry { source, loader } = state
+        .try_take::<HtmlEntry>()
+        .ok_or_else(|| JsErrorBox::type_error("There is no HTML entry to register scripts for"))?;
+    let mut inline = loader.inline.borrow_mut();
+    Ok(scripts
+        .into_iter()
+        .enumerate()
+        .map(|(index, code)| {
+            let mut specifier = source.clone();
+            specifier.set_fragment(Some(&format!("threejsc-inline-{index}")));
+            let url = specifier.to_string();
+            inline.insert(specifier, code);
+            url
+        })
+        .collect())
 }
 
 impl ModuleLoader for Loader {
@@ -81,8 +117,18 @@ impl ModuleLoader for Loader {
     ) -> ModuleLoadResponse {
         match specifier.scheme() {
             "file" => {
+                if options.requested_module_type == RequestedModuleType::None
+                    && let Some(code) = self.inline.borrow().get(specifier)
+                {
+                    return ModuleLoadResponse::Sync(Ok(ModuleSource::new(
+                        ModuleType::JavaScript,
+                        ModuleSourceCode::String(code.clone().into()),
+                        specifier,
+                        None,
+                    )));
+                }
                 let specifier = specifier.clone();
-                let root = self.0.clone();
+                let root = self.root.clone();
                 return ModuleLoadResponse::Async(Box::pin(async move {
                     load_file_module(&root, &specifier, options.requested_module_type)
                 }));
@@ -261,6 +307,7 @@ deno_core::extension!(
     ops = [
         op_image_decode,
         op_read_file,
+        op_register_html_modules,
         op_storage_set,
         op_storage_remove,
         op_storage_clear,

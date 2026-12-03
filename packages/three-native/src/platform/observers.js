@@ -7,9 +7,8 @@
 //
 // An IntersectionObserver checks its targets after each frame's callbacks (the platform calls
 // updateIntersections()), against the viewport or an element root, and calls back in a task before the next frame.
-// A target's rect is its getBoundingClientRect(), which knows only boxes an inline style fixes, so everything that
-// depends on layout, scrolling or clipping by ancestors is out of reach.
-import { Node, Element } from './dom.js';
+// A target's rect is its getBoundingClientRect(); scroll and clipping by ancestors are not tracked.
+import { Node, Element, createStyleResolver } from './dom.js';
 import { DOMRectReadOnly } from './geometry.js';
 import { platformError } from './errors.js';
 
@@ -175,14 +174,15 @@ const serialize = sides => sides.map(({ value, percent }) => `${value}${percent 
 const zero = () => new DOMRectReadOnly(0, 0, 0, 0);
 
 // Whether `target` leaves `root`'s containing block chain: a fixed box's containing block is the viewport, and an
-// absolute box's is its nearest positioned ancestor, both by inline style.
+// absolute box's is its nearest positioned ancestor.
 function escapes(target, root) {
+  const styleFor = createStyleResolver(target.ownerDocument);
   for (let node = target; node && node !== root;) {
-    const position = node.style?.position;
+    const { position } = styleFor(node);
     if (position === 'fixed') return true;
     if (position === 'absolute') {
       let block = node.parentElement;
-      while (block && !['fixed', 'absolute', 'relative', 'sticky'].includes(block.style.position)) block = block.parentElement;
+      while (block && !['fixed', 'absolute', 'relative', 'sticky'].includes(styleFor(block).position)) block = block.parentElement;
       if (!block || (block !== root && !root.contains(block))) return true;
       node = block;
     } else node = node.parentElement;

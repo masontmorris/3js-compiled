@@ -46,6 +46,10 @@ impl ContentRoot {
         })
     }
 
+    pub fn directory(&self) -> &Path {
+        &self.lexical
+    }
+
     pub fn check(&self, path: &Path) -> Result<PathBuf, Denied> {
         let path = normalize(path).ok_or(Denied::OutsideRoot)?;
         if !has_root(&path, &self.lexical) && !has_root(&path, &self.canonical_lexical) {
