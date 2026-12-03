@@ -2,6 +2,12 @@ export const IDENTITY = [1, 0, 0, 1, 0, 0];
 const TAU = 2 * Math.PI;
 const finite = values => values.every(Number.isFinite);
 
+export function isInvertibleTransform(matrix) {
+  const [a, b, c, d] = matrix;
+  const determinant = a * d - b * c;
+  return determinant !== 0 && Number.isFinite(determinant) && finite(matrix);
+}
+
 function mapPoints([a, b, c, d, e, f], points) {
   const result = [];
   for (let i = 0; i < points.length; i += 2) {
@@ -48,7 +54,7 @@ export class CanvasPath {
 
   #pointCommand(verb, points) {
     points = points.map(Number);
-    if (finite(points)) this.#append(verb, mapPoints(this.transform, points));
+    if (finite(points) && isInvertibleTransform(this.transform)) this.#append(verb, mapPoints(this.transform, points));
   }
 
   moveTo(x, y) { this.#pointCommand(MOVE, [x, y]); }
@@ -65,6 +71,7 @@ export class CanvasPath {
     [x, y, rx, ry, rotation, startAngle, endAngle] = [x, y, rx, ry, rotation, startAngle, endAngle].map(Number);
     if (!finite([x, y, rx, ry, rotation, startAngle, endAngle])) return;
     if (rx < 0 || ry < 0) throw new DOMException('The radius must not be negative.', 'IndexSizeError');
+    if (!isInvertibleTransform(this.transform)) return;
     const direction = counterclockwise ? -1 : 1;
     const delta = direction * (endAngle - startAngle);
     const wrapped = Number.isFinite(delta) ? delta % TAU : (endAngle % TAU - startAngle % TAU) * direction % TAU;
@@ -82,6 +89,7 @@ export class CanvasPath {
     [x1, y1, x2, y2, radius] = [x1, y1, x2, y2, radius].map(Number);
     if (!finite([x1, y1, x2, y2, radius])) return;
     if (radius < 0) throw new DOMException('The radius must not be negative.', 'IndexSizeError');
+    if (!isInvertibleTransform(this.transform)) return;
     if (!this.#current) { this.moveTo(x1, y1); return; }
     const [a, b, c, d] = this.transform;
     const det = a * d - b * c;
@@ -107,7 +115,7 @@ export class CanvasPath {
 
   rect(x, y, width, height) {
     [x, y, width, height] = [x, y, width, height].map(Number);
-    if (!finite([x, y, width, height, x + width, y + height])) return;
+    if (!finite([x, y, width, height, x + width, y + height]) || !isInvertibleTransform(this.transform)) return;
     this.moveTo(x, y);
     if (!width && !height) return;
     this.lineTo(x + width, y);
@@ -119,7 +127,7 @@ export class CanvasPath {
 
   roundRect(x, y, width, height, radii = 0) {
     [x, y, width, height] = [x, y, width, height].map(Number);
-    if (!finite([x, y, width, height, x + width, y + height])) return;
+    if (!finite([x, y, width, height, x + width, y + height]) || !isInvertibleTransform(this.transform)) return;
     const list = radii != null && typeof radii !== 'string' && typeof radii[Symbol.iterator] === 'function' ? [...radii] : [radii];
     if (list.length < 1 || list.length > 4) throw new RangeError('Expected one to four radii.');
     const pairs = list.map(value => {

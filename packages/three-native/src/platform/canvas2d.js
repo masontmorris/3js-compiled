@@ -5,7 +5,7 @@
 import { Event, EventTarget, defineHandlers } from './events.js';
 import { logOnce } from './dom.js';
 import { DOMMatrix } from './geometry.js';
-import { CanvasPath, IDENTITY, hasSegments, pathCommands, transformPath } from './canvas-path.js';
+import { CanvasPath, IDENTITY, hasSegments, isInvertibleTransform, pathCommands, transformPath } from './canvas-path.js';
 
 export { Path2D } from './canvas-path.js';
 
@@ -671,6 +671,7 @@ export class CanvasRenderingContext2D {
     const commands = pathCommands(pathOrRule);
     if (arguments.length > 1 && !commands) throw new TypeError('Expected a Path2D.');
     const winding = fillRule(commands ? rule : pathOrRule);
+    if (!isInvertibleTransform(this.#state.transform)) return;
     const path = commands ? transformPath(commands, this.#state.transform) : this.#path.commands.slice();
     if (path.some(command => !finite(...command))) return;
     this.#state.clips = [...this.#state.clips, { path, fillRule: winding }];
@@ -692,7 +693,7 @@ export class CanvasRenderingContext2D {
     return { width: state.lineWidth, miterLimit: state.miterLimit, join: state.lineJoin, cap: state.lineCap };
   }
   #drawPath(path, pathTransform, rule, stroke) {
-    if (!this.#drawable() || !hasSegments(path)) return;
+    if (!this.#drawable() || !isInvertibleTransform(this.#state.transform) || !hasSegments(path)) return;
     const draw = { path, pathTransform, fillRule: rule, style: this.#style(stroke ? 'strokeStyle' : 'fillStyle') };
     if (stroke) {
       draw.stroke = this.#strokeStyle();

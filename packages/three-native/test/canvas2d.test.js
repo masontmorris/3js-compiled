@@ -73,6 +73,45 @@ test('the current path records each segment in device space, independently of sa
   assert.equal(calls.length, afterResize);
 });
 
+test('a singular transform suppresses path building, drawing and clipping without changing Path2D', () => {
+  const ctx = context();
+  ctx.moveTo(1, 2);
+  ctx.lineTo(9, 2);
+  ctx.lineTo(9, 8);
+  ctx.clip();
+  ctx.setTransform(2, 3, 4, 6, 0, 0);
+  ctx.moveTo(3, 3);
+  ctx.lineTo(4, 4);
+  ctx.quadraticCurveTo(4, 4, 5, 5);
+  ctx.bezierCurveTo(4, 4, 5, 5, 6, 6);
+  ctx.arc(4, 4, 2, 0, Math.PI);
+  ctx.arcTo(4, 4, 5, 5, 2);
+  ctx.ellipse(4, 4, 2, 1, 0, 0, Math.PI);
+  ctx.rect(4, 4, 5, 5);
+  ctx.roundRect(4, 4, 5, 5, 1);
+  ctx.closePath();
+  const path = new Path2D();
+  path.moveTo(3, 4);
+  path.lineTo(8, 5);
+  const before = calls.length;
+  ctx.fill();
+  ctx.fill(path, 'evenodd');
+  ctx.stroke();
+  ctx.stroke(path);
+  ctx.strokeRect(4, 4, 5, 5);
+  ctx.clip();
+  ctx.clip(path, 'evenodd');
+  assert.equal(calls.length, before);
+  assert.throws(() => ctx.arc(0, 0, -1, 0, 1), { name: 'IndexSizeError' });
+  assert.throws(() => ctx.clip(path, 'invalid'), TypeError);
+  ctx.resetTransform();
+  ctx.fill();
+  assert.deepEqual(lastDraw().path, [[0, 1, 2], [1, 9, 2], [1, 9, 8], [4]]);
+  assert.deepEqual(lastDraw().style.clips, [{ path: [[0, 1, 2], [1, 9, 2], [1, 9, 8]], fillRule: 'nonzero' }]);
+  ctx.stroke(path);
+  assert.deepEqual(lastDraw().path, [[0, 3, 4], [1, 8, 5]]);
+});
+
 test('arcs and ellipses connect to the current subpath and sweep in the requested direction', () => {
   const ctx = context();
   ctx.moveTo(0, 0);
