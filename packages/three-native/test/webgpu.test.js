@@ -52,6 +52,8 @@ test('WebGPU canvases acquire one texture per frame and submit recorded work', a
     assert.equal(context.getConfiguration(), null);
     assert.throws(() => context.getCurrentTexture(), { name: 'InvalidStateError' });
     const format = gpu.getPreferredCanvasFormat();
+    assert.throws(() => context.configure({ device, format, usage: GPUTextureUsage.COPY_DST }), { name: 'NotSupportedError' });
+    assert.equal(context.getConfiguration(), null);
     context.configure({ device, format });
     const configuration = context.getConfiguration();
     assert.equal(configuration.device, device);

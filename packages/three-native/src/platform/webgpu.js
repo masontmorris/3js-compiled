@@ -545,6 +545,10 @@ export class RecordingCanvasContext {
       colorSpace = 'srgb', viewFormats = [], toneMapping = {} } = configuration;
     if (!(device instanceof RecordingDevice) || device.destroyed) throw new TypeError('Invalid canvas device');
     if (format !== surfaceFormat) throw new TypeError(`The native surface format is ${surfaceFormat}`);
+    const supportedUsage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC;
+    if (!Number.isInteger(usage) || usage <= 0 || (usage & supportedUsage) !== usage) {
+      throw new DOMException('The native canvas supports only RENDER_ATTACHMENT and COPY_SRC usage', 'NotSupportedError');
+    }
     if (device.context && device.context !== this) throw operationError('The native host supports one configured WebGPU canvas');
     if (viewFormats.length) throw new TypeError('Canvas texture view formats are not supported');
     if (this.configuration?.device !== device) this.unconfigure();
