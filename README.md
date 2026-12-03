@@ -12,6 +12,15 @@ Nothing runs yet. Windows comes first. Linux and Steam Deck come after.
 
 The `spikes` folder holds the experiments that chose this design, with their code and measurements. Start with `spikes/README.md`.
 
+## Running the host
+
+`host --entry <file>` allows JavaScript module imports, local asset reads, and local navigation
+within the entry file's directory. Files outside that directory are denied, including through
+symlinks. For trusted development setups that share assets across directories, pass
+`--content-root <dir>` to choose a containing directory for the entry and its dependencies.
+Choose the narrowest directory that contains the files your application needs. See
+[Building and running](docs/build.md) for more.
+
 ## License
 
 You can use this project under either of these licenses, at your option:
