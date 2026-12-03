@@ -79,6 +79,84 @@ The DOM overlay paints PNG, JPEG, and WebP images from the content root, data UR
 
 Overlay reuse and selector indexing reduced median host-thread CPU time per frame from 40.5 to 6.1 ms in the menu and from 37.9 to 29.7 ms in the race on Linux lavapipe; laptop DX12 performance is unverified. Remaining race hotspots include selector matching and computed style, JavaScript (~14 ms), and overlay paint (~6 ms). Separately, cross-document navigation via `location.assign` took about 3.4 s to the first rendered race frame, with 46 render pipelines recreated.
 
+Cross-document navigation replaces the JS realm and its WebGPU objects. The native executor is rebuilt on the existing native device and queue. A release, headless lavapipe baseline at `4b3dba2` measured the following wall-clock medians over three runs per route. The same-track route also used `location.assign`, not an in-document transition. “Other” is the remainder of assignment-to-render time after timed shader and pipeline creations, calculated per run.
+
+| Route | Click → render (ms) | Assign → render (ms) | Shader creates (count / ms) | Render pipeline creates (count / ms) | Compute pipeline creates (count / ms) | Other (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Crossover → Tower | 4092 | 3740 | 52 / 65 | 46 / 365 | 0 / 0 | 3279 |
+| Crossover → Crossover | 3325 | 2883 | 50 / 63 | 44 / 354 | 0 / 0 | 2468 |
+
+An out-of-tree shader/render pipeline cache prototype hit 45 shaders and 9 render pipelines on Tower and 44 shaders and 19 render pipelines on Crossover. In three interleaved control/candidate runs per route, assignment-to-render medians were **3623 → 3539 ms** on Tower and **3001 → 2820 ms** on Crossover. The ranges overlapped and each route had a slower candidate run than its paired control, so the cache was not kept. These software Vulkan measurements do not establish DX12 compilation cost or a laptop speedup. wgpu 30's built-in `PipelineCache` is Vulkan-only and cannot bound the size of an individual cache; it does not address the DX12 case. For a hardware follow-up, time the same routes with native creation counts and times on DX12 before choosing a cache design.
+
+The follow-up at `4495371` repeated both routes three times on release headless lavapipe. Assignment → first destination race render was **3950 ms** (3460–6155) on Tower and **3398 ms** (3008–4588) on Crossover. After subtracting timed native shader and pipeline creation per run, “other” was **3482 ms** (3024–4949) and **2952 ms** (2556–4099), respectively. These are host wall-clock medians, not CPU shares; nested stages overlap their parents and independently calculated medians need not sum.
+
+| Post-assignment stage (ms) | Crossover → Tower | Crossover → Crossover |
+| --- | ---: | ---: |
+| Native renderer excluding timed shader/pipeline creation, uploads and offscreen waits | 1236 | 876 |
+| JS frame callbacks | 1204 | 1360 |
+| JS event-loop turns and module/asset continuations | 658 | 622 |
+| Explicit offscreen GPU waits | 43 | 41 |
+| Platform shims | 17.9 | 18.5 |
+| GPU buffer/texture queue writes | 15 | 14 |
+| New isolate/context startup | 6.9 | 7.0 |
+| Old realm destruction and worker shutdown | 4 | 5 |
+| Entry synchronous evaluation | 4.2 | 4.4 |
+| Host bootstrap script | 0.7 | 0.7 |
+
+The first host rAF arrived after 330/346 ms (Tower/same-track), or 139/148 ms measured from the end of old-realm teardown. The app reported its race scene ready after 897/873 ms. The biggest JS turn took 1170/1325 ms. No audio decodes were observed, and explicit host timer waits were below 0.01 ms. The source app's fade precedes assignment and is outside these numbers. The trace does not separately attribute all V8 idle samples to waits or tasks.
+
+**Module evidence.** The host used V8's inspector CPU profiler to capture only the navigation window (one sample profile per route), rather than the Node `--cpu-prof` wrapper. Its top named scripts by sampled self time were:
+
+| Rank | Tower script and sampled ms | Crossover script and sampled ms |
+| --- | --- | --- |
+| 1 | app bundle 1297 | app bundle 1430 |
+| 2 | commands.js 53.1 | commands.js 63.6 |
+| 3 | dom.js 32.7 | dom.js 31.1 |
+| 4 | canvas2d.js 25.9 | webgpu.js 29.6 |
+| 5 | 01_core.js 25.6 | canvas2d.js 20.6 |
+| 6 | webgpu.js 18.2 | overlay-layout.js 16.3 |
+| 7 | overlay-layout.js 9.6 | images.js 10.8 |
+| 8 | images.js 8.6 | 01_core.js 10.4 |
+| 9 | index.js 5.9 | css-values.js 7.5 |
+| 10 | css-values.js 4.0 | canvas-path.js 5.4 |
+
+This is execution attribution through the first race render, not a compile/eval table. The file-module fetch medians were 0.404/0.396 ms for the app bundle, 0.049/0.048 ms for the pace worker, and 0.041/0.042 ms for the race entry. V8 function-event logs captured initial per-script parse events (e.g. destination dom.js 3.046/3.017 ms and source Tower app-bundle parse 89.738 ms), but did not capture the destination app-bundle parse event. Its destination compile and evaluation costs are therefore not isolated. Measuring dynamic import settlement alone would include top-level asynchronous work.
+
+The ten largest captured destination parse events, from one V8 log per route (ms; not total compilation):
+
+| Rank | Tower script and parse ms | Crossover script and parse ms |
+| --- | --- | --- |
+| 1 | dom.js 3.046 | dom.js 3.017 |
+| 2 | canvas2d.js 1.736 | canvas2d.js 1.723 |
+| 3 | webgpu.js 1.690 | webgpu.js 1.698 |
+| 4 | audio.js 1.544 | audio.js 1.522 |
+| 5 | images.js 1.156 | images.js 1.172 |
+| 6 | 01_core.js 1.104 | 01_core.js 1.107 |
+| 7 | index.js 0.942 | events.js 1.020 |
+| 8 | events.js 0.887 | index.js 0.973 |
+| 9 | dom-methods.js 0.634 | commands.js 0.580 |
+| 10 | overlay-layout.js 0.623 | overlay-layout.js 0.525 |
+
+**Assets.** Image-decode request spans covered 338/282 ms, and file reads covered 113/121 ms after merging overlaps within each category. In a second trace, the sum of the five instrumented image worker decodes was 23.3 ms on each route (median of its three controls), much smaller than request elapsed time. The elapsed difference includes dispatch and when JS could resume; it is not a decoded-cache savings estimate.
+
+| Resource / stage | Tower median (ms) | Crossover median (ms) |
+| --- | ---: | ---: |
+| Race GLB fetch | 28.7 | 31.9 |
+| Environment HDR fetch (different file per route) | 28.4 | 30.0 |
+| Grass JPEG fetch | 12.6 | 12.5 |
+| Grass JPEG native decode request | 51.4 | 56.5 |
+| Colormap PNG fetch | 5.8 | 5.1 |
+| 512×512, 12,371-byte image decode request (grouped by size, not URL) | 6.5 | 6.0 |
+| Race GLB parse completion (one detailed run per route, four matched requests) | 15.3 | 9.1 |
+
+GLTF parse-to-callback time includes dependent work; some parses lacked a matched completion in the window. Individual texture decode and upload were not correlated to URLs. Native replay measurements include texture/view work and submit, not just uploads. The local artifact index is `~/work/perf/nav-other-report.tsv`; `nav-other-baseline-*.log`, `nav-other-detail-*.log`, `nav-other-profile-*.json` and `isolate-*-nav-other-v8-*.v8log` in that directory hold the raw traces.
+
+**Hypotheses and hillclimb.**
+
+1. Repeated system font resolution is a generic Canvas2D target on Linux: the pilot skipped 24 of 27 destination font lookups (roughly 260–350 ms of lookup wall time in the first pair). A follow-up compared the same instrumented release binary with a bounded Fontconfig result cache scoped to a single document (control) or a window (candidate), without sharing JS/font-face objects. Three interleaved control/candidate runs per route yielded **3549 → 3422 ms** on Tower and **3077 → 3006 ms** on Crossover. The ranges overlapped, one Tower pair regressed, and one same-track candidate took 6545 ms. The cache was reverted; no runtime code or new tests are retained.
+2. Profile initial native texture/view creation and queue submission on hardware before trying to smooth scheduling: native replay was a large measured bucket on lavapipe, but the host timer probe did not find a comparable intentional post-assignment delay.
+3. Measure full destination V8 compile time before trying source-keyed code caching. Fetch is too small to justify a module I/O optimization, and code caching cannot bypass evaluating a new realm. Decoded asset reuse is lower priority here: measured image worker work was far smaller than its asynchronous request time.
+
 Round 2 used a fresh merged-main reference and measured host-thread CPU time, excluding GPU wait. Each p50/p95 pair below is the median of three release runs on Linux lavapipe (111 warm menu frames or 107 warm Crossover race frames per run, no driving input or ghosts, low quality, bloom off, DPR 0.5). The initial baseline and the start of the later interleaved row-copy trial are separate measurements, not interchangeable references.
 
 | Build / comparison | Race p50/p95 (ms) | Menu p50/p95 (ms) |
