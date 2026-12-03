@@ -91,6 +91,23 @@ The CSS change cut race layout p50 from 9.163 to 7.502 ms without caching select
 
 To reproduce, build Driftline with `VITE_BASE=./ make build`. For the capture only, insert an inline module before the app module in `dist/index.html` that calls `history.replaceState(null, '', '?quality=low&bloom=0')` and sets `devicePixelRatio = 0.5`. Run the host with `--entry <driftline>/dist/index.html --content-root <driftline>/dist --headless 24 --capture driftline.png` and select the lavapipe ICD with `VK_DRIVER_FILES`. The image regression `headless_captures_dom_images_and_css_backgrounds` checks final capture pixels on lavapipe and WARP in CI.
 
+### Round 3: overlay layout and JavaScript attribution
+
+On merged main (`952dc5b`), race host-thread CPU time was **28.884/33.541 ms** p50/p95: JS callbacks 13.403/16.165 ms, overlay style/layout 7.461/7.950 ms, and paint 6.136/6.936 ms. Menu total was 6.084/35.113 ms. Elapsed-weighted V8 samples attributed roughly 50% of JS callbacks to Driftline, 18% to Three.js, 12% to the WebGPU recorder/backend, and 20% to other platform/native calls. Applying those weights to the callback median gives about 6.76, 2.38, 1.63, and 2.64 ms respectively, not separately measured component medians. Recorder self samples were highest in `commands.js:append`.
+
+| Paired comparison | Race p50/p95 (ms) | Menu p50/p95 (ms) |
+| --- | ---: | ---: |
+| Merged-main control for style reuse | 28.975 / 32.187 | 5.732 / 38.294 |
+| Reuse computed styles across text updates | 27.951 / 47.873 | 5.771 / 30.220 |
+| Style reuse remeasured as text-cache control | 28.070 / 45.931 | 5.447 / 29.517 |
+| Style reuse plus bounded text-width cache | 27.491 / 46.319 | 5.359 / 28.838 |
+| Style and text caches remeasured as recorder control | 27.303 / 46.794 | 5.466 / 30.204 |
+| Style and text caches plus recorder-owned payloads | 26.486 / 30.390 | 5.148 / 26.919 |
+
+Each comparison interleaved three release runs per build on Linux lavapipe with four worker threads, using the same warm workloads as round 2. All runs rendered the expected frames with zero app maps or errors. The paired controls are separate measurements, not interchangeable baselines. Style reuse lowered race layout p50 from 7.429 to 6.409 ms; text-width caching lowered it from 6.333 to 5.445 ms against its own control. The recorder skips a second copy of internally allocated payloads and still snapshots inputs to public `append`; race JS p50 fell from 13.687 to 13.182 ms. Race total p50 ranges were disjoint in all three comparisons; menu ranges overlapped. Race p95 varied considerably and regressed in the style-cache trial. This is not a DX12 FPS measurement.
+
+All three builds matched the deterministic menu reference (`AE=0`) and the main-branch HUD painter on every checked race frame (116 for style reuse, 125 each with text caching and the recorder change). Early style and text trials used stale embedded JavaScript and were discarded. No paint change was kept: the profile pointed to rectangle fills, but did not isolate a cheaper path with equivalent fractional coverage, alpha blending and clipping. Reproduction and decision records are in `~/work/perf/ROUND3-BASELINE.md` and `~/work/perf/decision.tsv`.
+
 ## Xbox Series X GDKX status (reported as of 2026-12-03)
 
 Blocked on Microsoft Partner Center company business vetting / D-U-N-S. The public PC GDK lacks the console extensions. Free Xbox Dev Mode/UWP is possible, but skip throwaway UWP packaging unless Mason explicitly needs it.
