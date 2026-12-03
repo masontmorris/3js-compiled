@@ -14,7 +14,10 @@ use std::sync::Arc;
 use vello_cpu::{
     Pixmap, PixmapMut, RenderContext, RenderMode, Resources,
     color::{AlphaColor, Srgb},
-    kurbo::{Affine, BezPath, Cap, Join, PathEl, Rect, Stroke},
+    kurbo::{
+        self, Affine, BezPath, Cap, Join, ParamCurveNearest, PathEl, Point, Rect, Shape, Stroke,
+        StrokeOpts,
+    },
     peniko::{self, Extend, Fill, Gradient, ImageQuality, ImageSampler},
 };
 
@@ -106,7 +109,7 @@ impl From<FillRule> for Fill {
     }
 }
 
-#[derive(Deserialize, Clone, Copy, Debug)]
+#[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct StrokeStyle {
     pub width: f64,
@@ -114,6 +117,10 @@ pub struct StrokeStyle {
     pub join: LineJoin,
     #[serde(default)]
     pub cap: LineCap,
+    #[serde(default)]
+    pub dash: Vec<f64>,
+    #[serde(default)]
+    pub dash_offset: f64,
 }
 
 #[derive(Deserialize, Clone, Copy, Debug)]
@@ -133,20 +140,44 @@ pub enum LineCap {
     Square,
 }
 
-impl From<StrokeStyle> for Stroke {
-    fn from(style: StrokeStyle) -> Self {
-        Stroke::new(style.width)
-            .with_join(match style.join {
+impl StrokeStyle {
+    fn to_stroke(&self, dash_scale: f64) -> Stroke {
+        let mut stroke = Stroke::new(self.width)
+            .with_join(match self.join {
                 LineJoin::Miter => Join::Miter,
                 LineJoin::Round => Join::Round,
                 LineJoin::Bevel => Join::Bevel,
             })
-            .with_caps(match style.cap {
+            .with_caps(match self.cap {
                 LineCap::Butt => Cap::Butt,
                 LineCap::Round => Cap::Round,
                 LineCap::Square => Cap::Square,
             })
-            .with_miter_limit(style.miter_limit)
+            .with_miter_limit(self.miter_limit)
+            .with_dashes(0.0, self.dash.iter().map(|&length| length * dash_scale));
+        if !matches!(self.cap, LineCap::Butt) {
+            for pair in stroke.dash_pattern.as_chunks_mut::<2>().0 {
+                if pair[0] == 0.0 && pair[1] > 0.0 {
+                    pair[0] = (pair[1] * 0.5).min(1e-6);
+                    pair[1] -= pair[0];
+                }
+            }
+        }
+        let mut period = stroke.dash_pattern.iter().sum::<f64>();
+        if !stroke.dash_pattern.len().is_multiple_of(2) {
+            period *= 2.0;
+        }
+        let offset = self.dash_offset * dash_scale;
+        if period.is_finite()
+            && period > 0.0
+            && offset.is_finite()
+            && stroke.dash_pattern.iter().all(|&length| length >= 0.0)
+        {
+            stroke.dash_offset = offset.rem_euclid(period);
+        } else {
+            stroke.dash_pattern.clear();
+        }
+        stroke
     }
 }
 
@@ -234,6 +265,81 @@ fn gradient(kind: Gradient, stops: &[Stop]) -> Gradient {
 
 fn affine(transform: [f64; 6]) -> Affine {
     Affine::new(transform)
+}
+
+fn contains_point(path: &BezPath, point: Point, rule: FillRule) -> bool {
+    if !path.is_finite() || !point.is_finite() {
+        return false;
+    }
+    let winding = path.winding(point);
+    let inside = match rule {
+        FillRule::NonZero => winding != 0,
+        FillRule::EvenOdd => winding % 2 != 0,
+    };
+    inside
+        || path
+            .segments()
+            .any(|segment| segment.nearest(point, 1e-9).distance_sq <= 1e-18)
+}
+
+pub fn point_in_path(
+    path: &BezPath,
+    path_transform: [f64; 6],
+    point: Point,
+    rule: FillRule,
+) -> bool {
+    let mut closed = BezPath::new();
+    let mut needs_close = false;
+    for el in path.iter() {
+        if matches!(el, PathEl::MoveTo(_)) && needs_close {
+            closed.close_path();
+        }
+        needs_close = !matches!(el, PathEl::MoveTo(_) | PathEl::ClosePath);
+        closed.push(el);
+    }
+    if needs_close {
+        closed.close_path();
+    }
+    contains_point(&(affine(path_transform) * closed), point, rule)
+}
+
+pub fn point_in_stroke(
+    path: &BezPath,
+    path_transform: [f64; 6],
+    transform: [f64; 6],
+    point: Point,
+    style: &StrokeStyle,
+) -> bool {
+    let Some((user_path, inverse, stroke)) =
+        stroke_geometry(path, path_transform, transform, style)
+    else {
+        return false;
+    };
+    let user_point = inverse * point;
+    if !user_point.is_finite() {
+        return false;
+    }
+    let outline = kurbo::stroke(&user_path, &stroke, &StrokeOpts::default(), 0.01);
+    contains_point(&outline, user_point, FillRule::NonZero)
+}
+
+fn stroke_geometry(
+    path: &BezPath,
+    path_transform: [f64; 6],
+    transform: [f64; 6],
+    style: &StrokeStyle,
+) -> Option<(BezPath, Affine, Stroke)> {
+    let ctm = affine(transform);
+    let inverse = ctm.inverse();
+    let stroke = style.to_stroke(1.0);
+    if !ctm.is_finite() || !inverse.is_finite() || !stroke.is_finite() || stroke.width <= 0.0 {
+        return None;
+    }
+    // The outline uses the current user-space pen, even for path points recorded under older transforms.
+    let user_path = (inverse * affine(path_transform)) * path;
+    user_path
+        .is_finite()
+        .then_some((user_path, inverse, stroke))
 }
 
 /// Whether the transform only moves, so pixel snapping and the fast paths apply.
@@ -417,19 +523,13 @@ impl Painter {
         style: &Style,
         path: &BezPath,
         transform: [f64; 6],
-        stroke: StrokeStyle,
+        stroke: &StrokeStyle,
     ) {
-        let ctm = affine(style.transform);
-        let inverse = ctm.inverse();
-        let stroke = Stroke::from(stroke);
-        if !ctm.is_finite() || !inverse.is_finite() || !stroke.is_finite() || stroke.width <= 0.0 {
+        let Some((user_path, _, stroke)) =
+            stroke_geometry(path, transform, style.transform, stroke)
+        else {
             return;
-        }
-        // The outline uses the current user-space pen, even for path points recorded under older transforms.
-        let user_path = (inverse * affine(transform)) * path;
-        if !user_path.is_finite() {
-            return;
-        }
+        };
         self.begin_draw(surface, style);
         self.set_paint(&style.paint);
         self.context.set_stroke(stroke);
@@ -593,7 +693,7 @@ impl Painter {
                 (x, y),
                 x_scale,
                 style,
-                stroke,
+                stroke.as_ref(),
                 level,
             );
         }
@@ -609,7 +709,7 @@ impl Painter {
         (x, y): (f64, f64),
         x_scale: f64,
         style: &Style,
-        stroke: Option<StrokeStyle>,
+        stroke: Option<&StrokeStyle>,
         level: usize,
     ) {
         let face = fonts.get(run.instance.face);
@@ -724,7 +824,22 @@ impl Painter {
         let glyph_transform = (glyph_x_scale != 1.0 || glyph_y_scale != 1.0)
             .then(|| Affine::scale_non_uniform(glyph_x_scale, glyph_y_scale));
         if let Some(s) = stroke {
-            self.context.set_stroke(s.into());
+            let [a, b, c, d, _, _] =
+                (to_layer * glyph_transform.unwrap_or(Affine::IDENTITY)).as_coeffs();
+            // Glifo absorbs positive uniform scales into the font size. Vello adjusts the width, but not the dashes.
+            const GLYPH_SCALE_TOLERANCE: f64 = 1.0 / 4096.0;
+            let dash_scale = if size > 0.0
+                && a > 0.0
+                && d > 0.0
+                && (a - d).abs() <= GLYPH_SCALE_TOLERANCE
+                && b.abs() <= GLYPH_SCALE_TOLERANCE
+                && c.abs() <= GLYPH_SCALE_TOLERANCE
+            {
+                f64::from(size * d as f32 / size)
+            } else {
+                1.0
+            };
+            self.context.set_stroke(s.to_stroke(dash_scale));
         }
         let mut builder = self
             .context
@@ -1082,6 +1197,107 @@ mod tests {
     }
 
     #[test]
+    fn a_dashed_stroke_leaves_gaps_shifted_by_the_offset() {
+        let mut painter = Painter::default();
+        let style = Style {
+            paint: Paint::Color {
+                rgba: [0.0, 0.0, 0.0, 1.0],
+            },
+            alpha: 1.0,
+            transform: IDENTITY,
+            clips: vec![],
+        };
+        let mut path = BezPath::new();
+        path.move_to((0.0, 1.0));
+        path.line_to((16.0, 1.0));
+        for (dash, dash_offset, expected) in [
+            (vec![4.0, 4.0], 0.0, [255, 255, 255, 255, 0, 0, 0, 0]),
+            (vec![4.0, 4.0], 2.0, [255, 255, 0, 0, 0, 0, 255, 255]),
+            (vec![0.0, 0.0], 2.0, [255; 8]),
+        ] {
+            let mut pixels = [0; 16 * 2 * 4];
+            let stroke = StrokeStyle {
+                width: 2.0,
+                miter_limit: 10.0,
+                join: LineJoin::Miter,
+                cap: LineCap::Butt,
+                dash,
+                dash_offset,
+            };
+            painter.stroke_path(
+                &mut surface(&mut pixels, 16, 2),
+                &style,
+                &path,
+                IDENTITY,
+                &stroke,
+            );
+            assert_eq!(
+                pixels.as_chunks::<4>().0[..8]
+                    .iter()
+                    .map(|p| p[3])
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn zero_length_dashes_draw_dots_with_round_or_square_caps() {
+        let mut painter = Painter::default();
+        let style = Style {
+            paint: Paint::Color {
+                rgba: [0.0, 0.0, 0.0, 1.0],
+            },
+            alpha: 1.0,
+            transform: IDENTITY,
+            clips: vec![],
+        };
+        let mut path = BezPath::new();
+        path.move_to((0.0, 2.0));
+        path.line_to((20.0, 2.0));
+        for (cap, expected) in [
+            (LineCap::Round, 255),
+            (LineCap::Square, 255),
+            (LineCap::Butt, 0),
+        ] {
+            let mut pixels = [0; 20 * 4 * 4];
+            let stroke = StrokeStyle {
+                width: 4.0,
+                miter_limit: 10.0,
+                join: LineJoin::Miter,
+                cap,
+                dash: vec![0.0, 8.0],
+                dash_offset: 0.0,
+            };
+            painter.stroke_path(
+                &mut surface(&mut pixels, 20, 4),
+                &style,
+                &path,
+                IDENTITY,
+                &stroke,
+            );
+            let row = &pixels.as_chunks::<4>().0[20..40];
+            for x in [0, 8, 16] {
+                assert_eq!(row[x][3], expected, "{cap:?} at x={x}");
+                assert_eq!(
+                    point_in_stroke(
+                        &path,
+                        IDENTITY,
+                        IDENTITY,
+                        Point::new(x as f64, 2.0),
+                        &stroke
+                    ),
+                    expected != 0,
+                    "{cap:?} hit at x={x}"
+                );
+            }
+            for x in [4, 12] {
+                assert_eq!(row[x][3], 0, "{cap:?} gap at x={x}");
+            }
+        }
+    }
+
+    #[test]
     fn a_linear_gradient_runs_between_its_stops() {
         let mut painter = Painter::default();
         let mut pixels = vec![0u8; 16 * 4];
@@ -1113,5 +1329,40 @@ mod tests {
         let reds: Vec<u8> = pixels.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
         assert!(reds.windows(2).all(|pair| pair[0] < pair[1]), "{reds:?}");
         assert!(reds[0] < 16 && reds[15] > 239, "{reds:?}");
+    }
+
+    #[test]
+    fn a_radial_gradient_runs_from_its_inner_circle_to_its_outer_circle() {
+        let mut painter = Painter::default();
+        let mut pixels = [0; 17 * 4];
+        let style = Style {
+            paint: Paint::Radial {
+                from: [8.5, 0.5, 0.0],
+                to: [8.5, 0.5, 8.0],
+                stops: vec![
+                    Stop {
+                        offset: 0.0,
+                        rgba: [1.0, 0.0, 0.0, 1.0],
+                    },
+                    Stop {
+                        offset: 1.0,
+                        rgba: [0.0, 0.0, 1.0, 1.0],
+                    },
+                ],
+            },
+            alpha: 1.0,
+            transform: IDENTITY,
+            clips: vec![],
+        };
+        painter.fill_rect(
+            &mut surface(&mut pixels, 17, 1),
+            &style,
+            Rect::new(0.0, 0.0, 17.0, 1.0),
+        );
+        let row = pixels.as_chunks::<4>().0;
+        assert!(row[8][0] > 230 && row[8][2] < 25, "{:?}", row[8]);
+        assert!(row[16][2] > 230 && row[16][0] < 25, "{:?}", row[16]);
+        assert!(row[12][0] > 100 && row[12][2] > 100, "{:?}", row[12]);
+        assert!(row.iter().all(|pixel| pixel[3] == 255));
     }
 }

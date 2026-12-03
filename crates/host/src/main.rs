@@ -20,8 +20,26 @@ use threejsc_gpu::FrameLimits;
 use threejsc_host::{
     platform::{events as input, gamepads::Gamepads},
     script::{PointerAction, Step},
-    worker::Worker,
+    worker::{SHUTDOWN_TIMEOUT, Worker},
 };
+
+struct RenderThread {
+    worker: Worker<Frame, Rendered>,
+    window: Option<Arc<sdl3::video::WindowContext>>,
+}
+
+impl Drop for RenderThread {
+    fn drop(&mut self) {
+        if let Err(error) = self.worker.close() {
+            eprintln!("{error:#}");
+        }
+        if self.worker.has_thread() {
+            // SDL must destroy the window on this thread, but wgpu can still be using its raw
+            // handles after a driver stall. In that case let process exit reclaim the window.
+            std::mem::forget(self.window.take());
+        }
+    }
+}
 
 /// The refresh interval in ms of the display the window is on, or 0 when SDL reports no rate.
 fn display_interval(window: &sdl3::video::Window) -> f64 {
@@ -304,10 +322,12 @@ fn finish(
 }
 /// Runs the entry module's script with no window, GPU or input until its top level finishes, for at most 30 seconds,
 /// then `frames` more frames, for tests of the platform shims. Each frame's GPU command stream is dropped.
-fn headless(options: &Options, frames: u32, gpu_frame_limits: FrameLimits) -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+fn headless(
+    options: &Options,
+    frames: u32,
+    runtime: &tokio::runtime::Runtime,
+    gpu_frame_limits: FrameLimits,
+) -> Result<()> {
     let _entered = runtime.enter();
     let log = open_log(options.log.as_deref())?;
     let page = Page {
@@ -319,7 +339,7 @@ fn headless(options: &Options, frames: u32, gpu_frame_limits: FrameLimits) -> Re
     let mut game = Game::open(
         &options.entry,
         log,
-        &runtime,
+        runtime,
         options.scene.as_deref(),
         (1280, 720),
         None,
@@ -351,7 +371,7 @@ fn headless(options: &Options, frames: u32, gpu_frame_limits: FrameLimits) -> Re
     if let Some(mut colors) = colors {
         colors.flush()?;
     }
-    Ok(())
+    game.close()
 }
 
 fn gpu_frame_limits() -> Result<FrameLimits> {
@@ -376,8 +396,21 @@ fn main() -> Result<()> {
     let options = options()?;
     let gpu_frame_limits = gpu_frame_limits()?;
     options.jit.apply(options.print_v8_flags);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = run_mode(&options, &runtime, gpu_frame_limits);
+    runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
+    result
+}
+
+fn run_mode(
+    options: &Options,
+    runtime: &tokio::runtime::Runtime,
+    gpu_frame_limits: FrameLimits,
+) -> Result<()> {
     if let Some(frames) = options.headless {
-        return headless(&options, frames, gpu_frame_limits);
+        return headless(options, frames, runtime, gpu_frame_limits);
     }
     let steps = if let Some(path) = &options.script {
         threejsc_host::script::parse(
@@ -393,7 +426,7 @@ fn main() -> Result<()> {
         }
     }
     let log_file = open_log(options.log.as_deref())?;
-    run(&options, &steps, &log_file, gpu_frame_limits).inspect_err(|error| {
+    run(options, &steps, &log_file, runtime, gpu_frame_limits).inspect_err(|error| {
         let _ = log(&log_file, &format!("host failed: {error:#}"));
     })
 }
@@ -401,6 +434,7 @@ fn run(
     options: &Options,
     steps: &[Step],
     log_file: &Log,
+    runtime: &tokio::runtime::Runtime,
     gpu_frame_limits: FrameLimits,
 ) -> Result<()> {
     let mut csv = options
@@ -415,9 +449,6 @@ fn run(
             "frame,cpu_ms,interval_ms,render_cpu_ms,latency_ms,handed_at_ms,acquire_start_at_ms,acquired_at_ms"
         )?;
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
     let _entered = runtime.enter();
     // Gamepads keep reporting while the window is in the background, as Edge reads them while the page is visible.
     sdl3::hint::set("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1");
@@ -457,7 +488,7 @@ fn run(
     let mut game = Game::open(
         &options.entry,
         log_file.clone(),
-        &runtime,
+        runtime,
         options.scene.as_deref(),
         css,
         Some((&target.adapter_limits(), target.adapter_features())),
@@ -484,13 +515,13 @@ fn run(
     }
     let clock = game.clock_origin();
     let progress = Arc::new(RenderProgress::default());
-    game.set_render_progress(progress.clone());
+    game.set_render_progress(progress.clone())?;
     let initializing = progress.clone();
     let rendering = progress.clone();
     // With vsync off the swap chain presents at once, so an acquire that waits does so for the
     // GPU, not for a display refresh, and paces nothing.
     let vsync = options.vsync;
-    let mut render = Worker::spawn(
+    let worker = Worker::spawn_with_shutdown(
         "render",
         move || Renderer::new(target, gpu_frame_limits).inspect_err(|_| initializing.finish()),
         move |renderer, frame| {
@@ -503,7 +534,12 @@ fn run(
             rendering.finish();
             rendered
         },
+        Renderer::shutdown,
     )?;
+    let mut render = RenderThread {
+        worker,
+        window: Some(window.context()),
+    };
     let mut events = sdl.event_pump().map_err(anyhow::Error::msg)?;
     let mut index = 0;
     let mut wait = 0u64;
@@ -735,8 +771,8 @@ fn run(
         // they do, and the wait counts as waiting for the render thread, not as the frame's work.
         let commands = game.take_commands();
         let submitted = Instant::now();
-        game.idle()?;
-        let rendered = render.submit(Frame {
+        game.idle(render.worker.job_time_left())?;
+        let rendered = render.worker.submit(Frame {
             index: frame,
             generation: game.generation(),
             started,
@@ -761,10 +797,11 @@ fn run(
         frame += 1;
         wait = wait.saturating_sub(1);
     }
-    if let Some(rendered) = render.close()? {
+    if let Some(rendered) = render.worker.close()? {
         let row = row.take().expect("a rendered frame has a game-thread row");
         finish(&mut game, log_file, csv.as_mut(), row, rendered, clock)?;
     }
+    game.close()?;
     if let Some(csv) = &mut csv {
         csv.flush()?;
     }

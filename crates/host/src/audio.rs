@@ -26,6 +26,8 @@ use threejsc_audio::graph::{
 use threejsc_audio::record::Recorder;
 use threejsc_audio::web_audio_api::context::BaseAudioContext;
 
+use crate::worker::SHUTDOWN_TIMEOUT;
+
 /// The audio options from the command line.
 #[derive(Clone, Default)]
 pub struct Options {
@@ -42,7 +44,6 @@ pub struct Audio {
     graph: Graph,
     ended: Option<UnboundedReceiver<Id>>,
     output: Option<Output>,
-    // Keeps the default-device follower thread alive.
     followed: Option<threejsc_audio::device::Followed>,
     // The batches op_audio_batch has run, and the commands in them.
     batched: (u64, u64),
@@ -79,13 +80,21 @@ impl Recording {
         }
         Ok(())
     }
+
+    pub fn close(&self) -> std::io::Result<()> {
+        if let Some(mut recorder) = self.recorder.take() {
+            let summary = recorder.finish_timeout(SHUTDOWN_TIMEOUT);
+            self.log(format!("audio: recorder finished: {summary:?}"));
+            summary?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Recording {
     fn drop(&mut self) {
-        if let Some(mut recorder) = self.recorder.get_mut().take() {
-            let summary = recorder.finish();
-            self.log(format!("audio: recorder finished: {summary:?}"));
+        if let Err(error) = self.close() {
+            eprintln!("audio: {error}");
         }
     }
 }
@@ -159,13 +168,12 @@ impl Audio {
                             .unwrap_or(0)
                     );
                     sink.lock().unwrap().push(line)
-                });
-            let contexts = Arc::downgrade(&followed);
+                })
+                .map_err(fail)?;
+            let register = followed.registration();
             self.followed = Some(followed);
             Some(Box::new(move |context| {
-                if let Some(contexts) = contexts.upgrade() {
-                    contexts.lock().unwrap().push(Arc::downgrade(context));
-                }
+                register(context);
                 if let Some(log) = &log {
                     for line in lines.lock().unwrap().drain(..) {
                         log(line);
@@ -206,11 +214,25 @@ impl Audio {
     fn get(&mut self) -> Result<&mut Graph, JsErrorBox> {
         Ok(&mut self.graph)
     }
+
+    pub fn close(&mut self) -> std::io::Result<()> {
+        let output = self.output.take();
+        if let Some(mut followed) = self.followed.take() {
+            followed.close(SHUTDOWN_TIMEOUT)
+        } else {
+            if output.is_some() {
+                self.graph.close_online_contexts();
+            }
+            Ok(())
+        }
+    }
 }
 
 impl Drop for Audio {
     fn drop(&mut self) {
-        self.graph.close_online_contexts();
+        if let Err(error) = self.close() {
+            eprintln!("audio: {error}");
+        }
     }
 }
 

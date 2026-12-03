@@ -4,6 +4,7 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::{
+    cell::RefCell,
     fs::{self, OpenOptions, TryLockError},
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
@@ -11,6 +12,8 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
+
+use crate::worker::{SHUTDOWN_TIMEOUT, join_until};
 
 const WRITE_INTERVAL: Duration = Duration::from_millis(100);
 const LOCK_SUFFIX: &str = ".lock";
@@ -65,8 +68,8 @@ impl IntoIterator for Entries {
 }
 
 pub struct Store {
-    changes: Option<Sender<Change>>,
-    writer: Option<JoinHandle<()>>,
+    changes: RefCell<Option<Sender<Change>>>,
+    writer: RefCell<Option<JoinHandle<()>>>,
 }
 
 /// The default `localStorage` file for the game whose entry module is `entry`:
@@ -263,26 +266,36 @@ impl Store {
             .context("start storage writer")?;
         Ok((
             Self {
-                changes: Some(changes),
-                writer: Some(writer),
+                changes: RefCell::new(Some(changes)),
+                writer: RefCell::new(Some(writer)),
             },
             entries,
         ))
     }
 
     pub fn change(&self, change: Change) {
-        if let Some(changes) = &self.changes {
+        if let Some(changes) = self.changes.borrow().as_ref() {
             let _ = changes.send(change);
         }
+    }
+
+    pub fn close(&self) -> Result<()> {
+        self.changes.take();
+        let mut writer = self.writer.take();
+        join_until(
+            &mut writer,
+            Instant::now() + SHUTDOWN_TIMEOUT,
+            "storage writer",
+        )?;
+        Ok(())
     }
 }
 
 impl Drop for Store {
     /// Writes the last changes and waits for the writer to finish.
     fn drop(&mut self) {
-        self.changes = None;
-        if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
+        if let Err(error) = self.close() {
+            eprintln!("{error:#}");
         }
     }
 }
