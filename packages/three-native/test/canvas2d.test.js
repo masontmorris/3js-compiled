@@ -26,6 +26,8 @@ const canvasHost = {
     }
   },
   clearRect: (...args) => calls.push(['clearRect', args[3]]),
+  fillPath: (...args) => calls.push(['fillPath', args[3]]),
+  strokePath: (...args) => calls.push(['strokePath', args[3]]),
   drawImage: (...args) => calls.push(['drawImage', args[4]]),
   text: (...args) => calls.push(['text', args[3]]),
   measure: request => ({ width: request.text.length }),
@@ -33,6 +35,209 @@ const canvasHost = {
 };
 setCanvasHost(canvasHost);
 const context = () => new Document({}).createElement('canvas').getContext('2d');
+const lastDraw = () => calls.at(-1)[1];
+
+test('the current path records each segment in device space, independently of save and restore', () => {
+  const ctx = context();
+  const initial = calls.length;
+  ctx.lineTo(1, 2);
+  ctx.closePath();
+  ctx.fill();
+  assert.equal(calls.length, initial);
+  ctx.save();
+  ctx.translate(3, 4);
+  ctx.quadraticCurveTo(1, 1, 2, 2);
+  ctx.restore();
+  ctx.bezierCurveTo(4, 5, 6, 7, 8, 9);
+  ctx.lineTo(NaN, 0);
+  ctx.closePath();
+  ctx.lineTo(3, 8);
+  ctx.scale(2, 3);
+  ctx.lineWidth = 4;
+  ctx.lineCap = 'square';
+  ctx.lineJoin = 'bevel';
+  ctx.stroke();
+  const draw = lastDraw();
+  assert.deepEqual(draw.path, [[0, 1, 2], [2, 4, 5, 5, 6], [3, 4, 5, 6, 7, 8, 9], [4], [0, 1, 2], [1, 3, 8]]);
+  assert.deepEqual(draw.pathTransform, [1, 0, 0, 1, 0, 0]);
+  assert.deepEqual(draw.style.transform, [2, 0, 0, 3, 0, 0]);
+  assert.deepEqual(draw.stroke, { width: 4, cap: 'square', join: 'bevel', miterLimit: 10 });
+  ctx.strokeRect(2, 3, 0, 5);
+  assert.deepEqual(lastDraw().path, [[0, 2, 3], [1, 2, 8]]);
+  ctx.stroke();
+  assert.deepEqual(lastDraw().path, draw.path);
+  ctx.canvas.width = 0;
+  const afterResize = calls.length;
+  ctx.rect(0, 0, 2, 2);
+  ctx.fill();
+  assert.equal(calls.length, afterResize);
+});
+
+test('a singular transform suppresses path building, drawing and clipping without changing Path2D', () => {
+  const ctx = context();
+  ctx.moveTo(1, 2);
+  ctx.lineTo(9, 2);
+  ctx.lineTo(9, 8);
+  ctx.clip();
+  ctx.setTransform(2, 3, 4, 6, 0, 0);
+  ctx.moveTo(3, 3);
+  ctx.lineTo(4, 4);
+  ctx.quadraticCurveTo(4, 4, 5, 5);
+  ctx.bezierCurveTo(4, 4, 5, 5, 6, 6);
+  ctx.arc(4, 4, 2, 0, Math.PI);
+  ctx.arcTo(4, 4, 5, 5, 2);
+  ctx.ellipse(4, 4, 2, 1, 0, 0, Math.PI);
+  ctx.rect(4, 4, 5, 5);
+  ctx.roundRect(4, 4, 5, 5, 1);
+  ctx.closePath();
+  const path = new Path2D();
+  path.moveTo(3, 4);
+  path.lineTo(8, 5);
+  const before = calls.length;
+  ctx.fill();
+  ctx.fill(path, 'evenodd');
+  ctx.stroke();
+  ctx.stroke(path);
+  ctx.strokeRect(4, 4, 5, 5);
+  ctx.clip();
+  ctx.clip(path, 'evenodd');
+  assert.equal(calls.length, before);
+  assert.throws(() => ctx.arc(0, 0, -1, 0, 1), { name: 'IndexSizeError' });
+  assert.throws(() => ctx.clip(path, 'invalid'), TypeError);
+  ctx.resetTransform();
+  ctx.fill();
+  assert.deepEqual(lastDraw().path, [[0, 1, 2], [1, 9, 2], [1, 9, 8], [4]]);
+  assert.deepEqual(lastDraw().style.clips, [{ path: [[0, 1, 2], [1, 9, 2], [1, 9, 8]], fillRule: 'nonzero' }]);
+  ctx.stroke(path);
+  assert.deepEqual(lastDraw().path, [[0, 3, 4], [1, 8, 5]]);
+});
+
+test('arcs and ellipses connect to the current subpath and sweep in the requested direction', () => {
+  const ctx = context();
+  ctx.moveTo(0, 0);
+  ctx.arc(5, 5, 4, 0, Math.PI / 2);
+  ctx.fill();
+  const path = lastDraw().path;
+  assert.deepEqual(path.slice(0, 2), [[0, 0, 0], [1, 9, 5]]);
+  assert.deepEqual(path[2].slice(-2), [5, 9]);
+  ctx.beginPath();
+  ctx.setTransform(2, 0, 1, 3, 1, 2);
+  ctx.ellipse(0, 0, 4, 2, Math.PI / 2, 0, -3 * Math.PI, true);
+  ctx.fill();
+  const ellipse = lastDraw().path;
+  assert.equal(ellipse.filter(([verb]) => verb === 3).length, 4);
+  const near = (actual, expected) => assert.ok(actual.every((v, i) => Math.abs(v - expected[i]) < 1e-10), actual);
+  near(ellipse[0].slice(1), [5, 14]);
+  near(ellipse[1].slice(-2), [5, 2]);
+  assert.deepEqual(ellipse.at(-1).slice(-2), ellipse[0].slice(1));
+  ctx.beginPath();
+  ctx.arc(5, 5, 4, 0, -2 * Math.PI);
+  ctx.fill();
+  assert.equal(lastDraw().path.filter(([verb]) => verb === 3).length, 4);
+  assert.throws(() => ctx.arc(0, 0, -1, 0, 1), { name: 'IndexSizeError' });
+  assert.throws(() => ctx.ellipse(0, 0, 2, -1, 0, 0, 1), { name: 'IndexSizeError' });
+});
+
+test('arcTo uses tangent points under the current transform and handles degenerate corners', () => {
+  const ctx = context();
+  ctx.moveTo(0, 0);
+  ctx.scale(2, 3);
+  ctx.arcTo(10, 0, 10, 10, 2);
+  ctx.arcTo(10, 10, 10, 20, 3);
+  ctx.arcTo(12, 10, 13, 10, 0);
+  ctx.stroke();
+  const [, tangent, curve, straight, zero] = lastDraw().path;
+  assert.deepEqual(tangent, [1, 16, 0]);
+  assert.ok(Math.abs(curve.at(-1) - 6) < 1e-10);
+  assert.equal(curve.at(-2), 20);
+  assert.deepEqual(straight, [1, 20, 30]);
+  assert.deepEqual(zero, [1, 24, 30]);
+  assert.throws(() => ctx.arcTo(0, 0, 1, 1, -1), { name: 'IndexSizeError' });
+});
+
+test('arcTo treats collinear points as a line even after rotation', () => {
+  const ctx = context();
+  const angle = 0.3;
+  ctx.rotate(angle);
+  ctx.moveTo(1, 2);
+  ctx.arcTo(17, 24, 9, 13, 4);
+  ctx.stroke();
+  const c = Math.cos(angle), s = Math.sin(angle);
+  assert.deepEqual(lastDraw().path, [[0, c - 2 * s, s + 2 * c], [1, 17 * c - 24 * s, 17 * s + 24 * c]]);
+});
+
+test('roundRect scales oversized radii and reflects rounded corners with negative dimensions', () => {
+  const ctx = context();
+  ctx.roundRect(10, 5, -8, 4, [{ x: 6, y: 3 }, 6]);
+  ctx.fill();
+  const path = lastDraw().path;
+  assert.equal(path[0][0], 0);
+  assert.ok(Math.abs(path[0][1] - 22 / 3) < 1e-10);
+  assert.equal(path[0][2], 5);
+  assert.equal(path.filter(([verb]) => verb === 3).length, 4);
+  assert.deepEqual(path.slice(-2), [[4], [0, 10, 5]]);
+  assert.throws(() => ctx.roundRect(0, 0, 10, 10, []), RangeError);
+  assert.throws(() => ctx.roundRect(0, 0, 10, 10, { x: -1, y: 0 }), RangeError);
+  ctx.beginPath();
+  const before = calls.length;
+  ctx.roundRect(0, 0, 10, 10, Infinity);
+  ctx.fill();
+  assert.equal(calls.length, before);
+});
+
+test('Path2D parses SVG commands, copies independently and appends under a matrix', () => {
+  const ctx = context();
+  const original = new Path2D('m1 2 3 4H8v2 c1 2 3 4 5 6 s2 3 4 5 q1 2 3 4 t5 6 S1 2 3 4 a4 4 0 0110 4z M2 3L4 5 nonsense');
+  const copy = new Path2D(original);
+  original.lineTo(40, 50);
+  ctx.translate(2, 1);
+  ctx.fill(copy, 'evenodd');
+  assert.equal(lastDraw().fillRule, 'evenodd');
+  assert.deepEqual(lastDraw().pathTransform, [1, 0, 0, 1, 2, 1]);
+  const commands = lastDraw().path;
+  assert.deepEqual(commands.slice(0, 9), [[0, 1, 2], [1, 4, 6], [1, 8, 6], [1, 8, 8],
+    [3, 9, 10, 11, 12, 13, 14], [3, 15, 16, 15, 17, 17, 19], [2, 18, 21, 20, 23], [2, 22, 25, 25, 29],
+    [3, 25, 29, 1, 2, 3, 4]]);
+  assert.deepEqual(commands.at(-4).slice(-2), [13, 8]);
+  assert.deepEqual(commands.slice(-3), [[4], [0, 2, 3], [1, 4, 5]]);
+  const combined = new Path2D();
+  combined.addPath(copy, { m11: 2, e: 10, f: 7 });
+  combined.addPath(combined);
+  ctx.stroke(combined);
+  const appended = lastDraw().path;
+  assert.equal(appended.length, commands.length * 2);
+  assert.deepEqual(appended[0], [0, 12, 9]);
+  assert.throws(() => combined.addPath(copy, { a: 2, m11: 3 }), TypeError);
+  assert.throws(() => ctx.fill(copy, 'invalid'), TypeError);
+});
+
+test('clip snapshots geometry, intersects while saved, and resets on resize', () => {
+  const ctx = context();
+  ctx.rect(0, 0, 30, 30);
+  ctx.clip();
+  ctx.lineTo(200, 200);
+  ctx.save();
+  const path = new Path2D('M0 0H10V10Z');
+  ctx.translate(3, 4);
+  ctx.clip(path, 'evenodd');
+  path.lineTo(100, 200);
+  ctx.beginPath();
+  ctx.fillRect(0, 0, 10, 10);
+  const clips = lastDraw().style.clips;
+  assert.deepEqual(clips, [
+    { path: [[0, 0, 0], [1, 30, 0], [1, 30, 30], [1, 0, 30], [4], [0, 0, 0]], fillRule: 'nonzero' },
+    { path: [[0, 3, 4], [1, 13, 4], [1, 13, 14], [4]], fillRule: 'evenodd' },
+  ]);
+  ctx.restore();
+  ctx.clearRect(0, 0, 10, 10);
+  assert.deepEqual(lastDraw().style.clips, clips.slice(0, 1));
+  ctx.clip(new Path2D());
+  ctx.fillRect(0, 0, 10, 10);
+  assert.deepEqual(lastDraw().style.clips.at(-1).path, []);
+  ctx.canvas.width = ctx.canvas.width;
+  ctx.fillRect(0, 0, 10, 10);
+  assert.deepEqual(lastDraw().style.clips, []);
+});
 
 test('fillStyle keeps and serializes colors as Edge does', () => {
   const ctx = context();

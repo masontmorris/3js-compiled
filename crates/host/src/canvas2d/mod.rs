@@ -10,7 +10,7 @@ mod text;
 
 use deno_core::{OpState, op2};
 use deno_error::JsErrorBox;
-use paint::{Painter, StrokeStyle, Style, Surface};
+use paint::{FillRule, Painter, Path, StrokeStyle, Style, Surface};
 use serde::{Deserialize, Serialize};
 use text::FontSpec;
 use vello_cpu::kurbo::Rect;
@@ -88,8 +88,59 @@ fn op_canvas2d_clear_rect(
     let [x, y, w, h] = draw.rect;
     state.borrow_mut::<Canvas2d>().painter.clear_rect(
         &mut surface,
-        draw.style.transform,
+        &draw.style,
         Rect::new(x, y, x + w, y + h),
+    );
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PathDraw {
+    path: Path,
+    path_transform: [f64; 6],
+    style: Style,
+    fill_rule: FillRule,
+    stroke: Option<StrokeStyle>,
+}
+
+#[op2]
+fn op_canvas2d_fill_path(
+    state: &mut OpState,
+    #[buffer] pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    #[serde] draw: PathDraw,
+) -> Result<(), JsErrorBox> {
+    let mut surface = surface(pixels, width, height)?;
+    state.borrow_mut::<Canvas2d>().painter.fill_path(
+        &mut surface,
+        &draw.style,
+        &draw.path.0,
+        draw.path_transform,
+        draw.fill_rule,
+    );
+    Ok(())
+}
+
+#[op2]
+fn op_canvas2d_stroke_path(
+    state: &mut OpState,
+    #[buffer] pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    #[serde] draw: PathDraw,
+) -> Result<(), JsErrorBox> {
+    let mut surface = surface(pixels, width, height)?;
+    let stroke = draw
+        .stroke
+        .ok_or_else(|| JsErrorBox::type_error("missing canvas stroke style"))?;
+    state.borrow_mut::<Canvas2d>().painter.stroke_path(
+        &mut surface,
+        &draw.style,
+        &draw.path.0,
+        draw.path_transform,
+        stroke,
     );
     Ok(())
 }
@@ -302,6 +353,8 @@ deno_core::extension!(
         op_canvas2d_font_load,
         op_canvas2d_fill_rect,
         op_canvas2d_clear_rect,
+        op_canvas2d_fill_path,
+        op_canvas2d_stroke_path,
         op_canvas2d_draw_image,
         op_canvas2d_text,
         op_canvas2d_measure,
@@ -313,7 +366,33 @@ pub use canvas2d_ext as extension;
 
 #[cfg(test)]
 mod boundary_tests {
-    use deno_core::{JsRuntime, RuntimeOptions};
+    use deno_core::{JsRuntime, ModuleSpecifier, RuntimeOptions};
+    use std::rc::Rc;
+
+    #[test]
+    fn canvas_paths_rasterize_through_the_host() {
+        let entry = ModuleSpecifier::parse("threejsc:/canvas-path-test.js").unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut runtime = JsRuntime::new(RuntimeOptions {
+                    extensions: vec![super::extension::init()],
+                    module_loader: Some(Rc::new(crate::platform::Loader::new())),
+                    ..Default::default()
+                });
+                let module = runtime
+                    .load_main_es_module_from_code(&entry, include_str!("path-test.js"))
+                    .await
+                    .unwrap();
+                let evaluation = runtime.mod_evaluate(module);
+                runtime
+                    .with_event_loop_future(Box::pin(evaluation), Default::default())
+                    .await
+                    .unwrap();
+            });
+    }
 
     #[test]
     fn overflowing_image_rectangle_returns_a_type_error() {
