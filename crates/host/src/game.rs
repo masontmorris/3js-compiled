@@ -20,6 +20,7 @@ use std::{
     time::Instant,
 };
 use threejsc_clear_probe::{ClearColor, FRAME_CALLBACKS, clear_ext};
+use threejsc_gpu::{DecodeError, FrameBudget, FrameLimits};
 use threejsc_host::audio::{Audio, Recording};
 use threejsc_host::{canvas2d, platform};
 
@@ -29,6 +30,8 @@ struct State {
     // A stream the page submitted outside a frame's callbacks, at its top level, from an event or from a timer, which
     // runs before the frame's own stream, as a browser's queue runs a page's work in the order the page submits it.
     carried: Option<Vec<u8>>,
+    gpu_budget: FrameBudget,
+    gpu_rejection: Option<DecodeError>,
     readbacks: HashMap<u32, Vec<u8>>,
     start: Instant,
     log: Log,
@@ -266,13 +269,35 @@ fn op_wait(state: &mut OpState, until: f64, render: bool) -> bool {
 }
 
 #[op2(fast)]
-fn op_gpu_submit(state: &mut OpState, #[buffer] bytes: &[u8]) -> bool {
+fn op_gpu_submit(state: &mut OpState, #[buffer] bytes: &[u8]) -> Result<(), JsErrorBox> {
     let state = state.borrow_mut::<State>();
-    if state.commands.is_some() {
-        return false;
+    if let Some(error) = state.gpu_rejection {
+        return Err(JsErrorBox::generic(error.to_string()));
     }
-    state.commands = Some(bytes.to_vec());
-    true
+    if state.commands.is_some() {
+        return Err(JsErrorBox::generic(
+            "Only one GPU command stream is allowed per frame",
+        ));
+    }
+    let copy = state.gpu_budget.add_stream(bytes).and_then(|()| {
+        let mut commands = Vec::new();
+        commands
+            .try_reserve_exact(bytes.len())
+            .map_err(|_| DecodeError::Allocation)?;
+        commands.extend_from_slice(bytes);
+        Ok(commands)
+    });
+    match copy {
+        Ok(commands) => {
+            state.commands = Some(commands);
+            Ok(())
+        }
+        Err(error) => {
+            state.carried = None;
+            state.gpu_rejection = Some(error);
+            Err(JsErrorBox::generic(error.to_string()))
+        }
+    }
 }
 /// Moves the stream submitted since the last frame, before its callbacks, ahead of the stream they submit.
 #[op2(fast)]
@@ -282,7 +307,8 @@ fn op_gpu_carry(state: &mut OpState) {
 }
 #[op2(fast)]
 fn op_gpu_submitted(state: &mut OpState) -> bool {
-    state.borrow::<State>().commands.is_some()
+    let state = state.borrow::<State>();
+    state.commands.is_some() || state.gpu_rejection.is_some()
 }
 /// Never completes, so the runtime always has work pending and does not report an entry module
 /// that awaits frames or timers as stalled.
@@ -348,6 +374,7 @@ struct WindowState {
     recording: Rc<Recording>,
     limits: Option<wgpu::Limits>,
     features: Option<wgpu::Features>,
+    gpu_frame_limits: FrameLimits,
     display_interval: Option<f64>,
     vsync: Option<bool>,
     frame_pacing: Option<f64>,
@@ -360,6 +387,7 @@ pub struct Page {
     pub storage: Option<PathBuf>,
     pub ratio: f64,
     pub screen: (u32, u32),
+    pub gpu_frame_limits: FrameLimits,
     pub audio: threejsc_host::audio::Options,
 }
 impl Default for Page {
@@ -369,6 +397,7 @@ impl Default for Page {
             storage: None,
             ratio: 1.0,
             screen: (1920, 1080),
+            gpu_frame_limits: FrameLimits::default(),
             // Tests render audio with no device, so they never play through the machine's speakers.
             audio: threejsc_host::audio::Options {
                 device: Some("none".into()),
@@ -417,6 +446,7 @@ impl<'a> Game<'a> {
             recording: Rc::new(Recording::new(audio)),
             limits: adapter.map(|(limits, _)| limits.clone()),
             features: adapter.map(|(_, features)| features),
+            gpu_frame_limits: page.gpu_frame_limits,
             display_interval: None,
             vsync: None,
             frame_pacing: None,
@@ -498,6 +528,8 @@ impl<'a> Game<'a> {
         js.op_state().borrow_mut().put(State {
             commands: None,
             carried: None,
+            gpu_budget: FrameBudget::new(window.gpu_frame_limits),
+            gpu_rejection: None,
             readbacks: HashMap::new(),
             start: Instant::now(),
             log: Rc::clone(&window.log),
@@ -681,6 +713,8 @@ impl<'a> Game<'a> {
         let state = self.js.op_state();
         let mut state = state.borrow_mut();
         let state = state.borrow_mut::<State>();
+        state.gpu_budget.reset();
+        state.gpu_rejection = None;
         state
             .carried
             .take()
@@ -1616,6 +1650,68 @@ mod tests {
         let output = std::fs::read_to_string(&log_path)?;
         assert_eq!(frames, [vec![1, 2], vec![3, 4]], "{output}");
         assert!(!output.contains("failed"), "{output}");
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_gpu_frames_drop_carried_and_callback_work_and_reset_the_budget() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let dir = tempfile::tempdir()?;
+        let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/counter.js");
+        for (gpu_frame_limits, message) in [
+            (
+                FrameLimits {
+                    bytes: 28,
+                    records: 2,
+                },
+                "GPU command stream exceeds the per-frame byte limit of 28 bytes (56 bytes)",
+            ),
+            (
+                FrameLimits {
+                    bytes: 56,
+                    records: 1,
+                },
+                "GPU command stream exceeds the per-frame record limit of 1 records (2 records)",
+            ),
+        ] {
+            let log_path = dir.path().join("gpu-frame.log");
+            let log = Rc::new(RefCell::new(File::create(&log_path)?));
+            let page = Page {
+                gpu_frame_limits,
+                ..Page::default()
+            };
+            let mut game = Game::open(entry, log, &runtime, None, (1280, 720), None, &page)?;
+            game.js.execute_script(
+                "test:gpu-cap",
+                format!(
+                    "const stream = new Uint8Array(28);
+                    stream.set([51, 74, 83, 67]);
+                    const view = new DataView(stream.buffer);
+                    view.setUint16(4, {}, true);
+                    view.setUint32(8, stream.length, true);
+                    view.setUint32(16, 1, true);
+                    view.setUint16(20, 26, true);
+                    submitGpuCommands(stream);
+                    globalThis.__gpuFrameEnd = () => submitGpuCommands(stream);",
+                    threejsc_gpu::VERSION,
+                ),
+            )?;
+            game.frame()?;
+            assert!(game.take_commands().is_empty());
+            let output = std::fs::read_to_string(&log_path)?;
+            assert!(output.contains(message), "{output}");
+
+            game.js.execute_script(
+                "test:next-frame",
+                "delete globalThis.__gpuFrameEnd; submitGpuCommands(stream);",
+            )?;
+            game.frame()?;
+            let commands = game.take_commands();
+            assert_eq!(commands.len(), 1);
+            assert_eq!(threejsc_gpu::decode(&commands[0])?.records.len(), 1);
+        }
         Ok(())
     }
 
