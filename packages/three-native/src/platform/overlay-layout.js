@@ -1,4 +1,4 @@
-import { parseColor, parseFont } from './canvas2d.js';
+import { parseColor } from './canvas2d.js';
 
 export const OVERLAY_MEASURE = Symbol('overlayMeasure');
 const SKIP = new Set(['head', 'link', 'meta', 'script', 'style', 'template', 'title']);
@@ -7,8 +7,7 @@ const rect = (x, y, width, height) => ({ x, y, width, height });
 const positioned = style => style.position === 'absolute' || style.position === 'fixed';
 const relative = style => style.position === 'relative';
 const flex = style => style.display === 'flex' || style.display === 'inline-flex';
-const viewportCanvas = element => element.localName === 'canvas' && !positioned(element.style)
-  && !element.style.width && !element.style.height;
+const viewportCanvas = (element, style) => element.localName === 'canvas' && !positioned(style) && !style.width && !style.height;
 const nonnegative = value => Math.max(0, value ?? 0);
 
 export function viewport(document) {
@@ -29,44 +28,33 @@ function length(value, basis, view) {
   }
 }
 
-function sides(shorthand, ...longhands) {
-  const [t, r = t, b = t, l = r] = shorthand.trim().split(/\s+/);
-  return [t, r, b, l].map((value, i) => longhands[i] || value);
-}
-
-function computed(element, parent, relativeTo, view) {
-  const style = element.style;
-  const visibility = style.visibility || parent.visibility;
-  const pointerEvents = style.pointerEvents || parent.pointerEvents;
-  const shorthand = style.font && parseFont(style.font);
+function computed(style, relativeTo, view) {
+  const visibility = style.visibility || 'visible';
+  const pointerEvents = style.pointerEvents || 'auto';
   const text = {
-    fontSize: length(style.fontSize, parent.text.fontSize, view) || shorthand?.size || parent.text.fontSize,
-    fontFamily: style.fontFamily || (shorthand
-      ? shorthand.families.map(({ name, quoted }) => quoted ? JSON.stringify(name) : name).join(', ')
-      : parent.text.fontFamily),
-    fontStyle: style.fontStyle || shorthand?.style || parent.text.fontStyle,
-    fontWeight: style.fontWeight || shorthand?.weight || parent.text.fontWeight,
-    color: parseColor(style.color) && style.color !== 'currentcolor' ? style.color : parent.text.color,
+    fontSize: length(style.fontSize, INITIAL_TEXT.fontSize, view) ?? INITIAL_TEXT.fontSize,
+    fontFamily: style.fontFamily || INITIAL_TEXT.fontFamily,
+    fontStyle: style.fontStyle || INITIAL_TEXT.fontStyle,
+    fontWeight: style.fontWeight || INITIAL_TEXT.fontWeight,
+    color: parseColor(style.color) && style.color !== 'currentcolor' ? style.color : INITIAL_TEXT.color,
   };
   const font = `${text.fontStyle} ${text.fontWeight} ${text.fontSize}px ${text.fontFamily}`;
   const lineHeight = /^\d*\.?\d+$/.test(style.lineHeight) ? Number(style.lineHeight) * text.fontSize
     : length(style.lineHeight, text.fontSize, view) ?? text.fontSize * 1.2;
-  const border = style.border.match(/(?:\([^)]*\)|[^\s(])+/g) ?? [];
-  const borderWidth = style.borderWidth || border.find(token => length(token, 0, view) !== null);
-  const borderStyle = style.borderStyle || border.find(token => token === 'none' || token === 'hidden' || token === 'solid');
-  const borderColor = style.borderColor || border.find(token => parseColor(token)) || text.color;
-  const padding = sides(style.padding, style.paddingTop, style.paddingRight, style.paddingBottom, style.paddingLeft)
+  const borderStyle = style.borderStyle.toLowerCase();
+  const color = value => value.toLowerCase() === 'currentcolor' ? text.color : value;
+  const borderColor = color(style.borderColor) || text.color;
+  const padding = [style.paddingTop, style.paddingRight, style.paddingBottom, style.paddingLeft]
     .map(value => nonnegative(length(value, relativeTo.width, view)));
-  const borders = sides(borderWidth ?? '', style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth)
+  const borders = [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth]
     .map(value => borderStyle && borderStyle !== 'none' && borderStyle !== 'hidden' ? nonnegative(length(value, 0, view)) : 0);
-  const background = style.backgroundColor || style.background;
-  const gap = style.gap.trim().split(/\s+/);
+  const background = color(style.backgroundColor);
   return {
     style, visibility, pointerEvents, text, font, lineHeight, padding, borders,
     background: parseColor(background)?.[3] ? background : null,
     borderColor: parseColor(borderColor)?.[3] ? borderColor : null,
-    rowGap: nonnegative(length(style.rowGap || gap[0], relativeTo.height, view)),
-    columnGap: nonnegative(length(style.columnGap || gap[1] || gap[0], relativeTo.width, view)),
+    rowGap: nonnegative(length(style.rowGap, relativeTo.height, view)),
+    columnGap: nonnegative(length(style.columnGap, relativeTo.width, view)),
   };
 }
 
@@ -94,17 +82,15 @@ function alignment(self, items) {
   return self && self !== 'auto' ? self : items || 'normal';
 }
 
-export function layoutOverlay(document) {
+export function layoutOverlay(document, styleFor) {
   const view = viewport(document);
   const boxes = new Map();
   const canvases = new Set();
   const paintOrder = [];
   const layers = [];
-  const initial = { text: INITIAL_TEXT, visibility: 'visible', pointerEvents: 'auto' };
-  const skip = element => SKIP.has(element.localName) || element.hidden || element.style.display === 'none';
-  function rememberCanvas(element, parent) {
-    const { visibility, pointerEvents } = element.style;
-    if ((visibility || parent.visibility) === 'visible' && (pointerEvents || parent.pointerEvents) !== 'none') canvases.add(element);
+  const skip = element => SKIP.has(element.localName) || element.hidden || styleFor(element).display === 'none';
+  function rememberCanvas(element, style) {
+    if ((!style.visibility || style.visibility === 'visible') && style.pointerEvents !== 'none') canvases.add(element);
   }
   const textBox = (node, style) => {
     const text = node.data.replace(/[\t\n\r\f ]+/g, ' ').trim();
@@ -113,12 +99,12 @@ export function layoutOverlay(document) {
     return { text, rect: rect(0, 0, width, style.lineHeight) };
   };
 
-  function size(element, parentStyle, basis, fill = {}) {
-    const computedStyle = computed(element, parentStyle, basis, view);
+  function size(element, basis, fill = {}) {
+    const computedStyle = computed(styleFor(element), basis, view);
     const { style, padding, borders } = computedStyle;
     const [top, right, bottom, left] = padding.map((value, i) => value + borders[i]);
     const horizontal = left + right, vertical = top + bottom;
-    const [t, r, b, l] = sides(style.inset, style.top, style.right, style.bottom, style.left);
+    const { top: t, right: r, bottom: b, left: l } = style;
     const borderBox = style.boxSizing === 'border-box';
     const outOfFlow = positioned(style);
     const x = axis(outOfFlow ? l : null, outOfFlow ? r : null, style.width, basis.width, horizontal, view, borderBox);
@@ -138,12 +124,13 @@ export function layoutOverlay(document) {
         const run = textBox(child, computedStyle);
         if (run) children.push(run);
       } else if (child.nodeType === 1 && !skip(child)) {
-        if (positioned(child.style)) floating.push(child);
-        else if (viewportCanvas(child)) rememberCanvas(child, computedStyle);
+        const childStyle = styleFor(child);
+        if (positioned(childStyle)) floating.push(child);
+        else if (viewportCanvas(child, childStyle)) rememberCanvas(child, childStyle);
         else {
-          const align = alignment(child.style.alignSelf, style.alignItems);
+          const align = alignment(childStyle.alignSelf, style.alignItems);
           const stretch = align === 'normal' || align === 'stretch';
-          children.push(size(child, computedStyle, available, {
+          children.push(size(child, available, {
             width: width !== null && (!isFlex || (column && stretch)),
             height: height !== null && isFlex && !column && stretch,
           }));
@@ -186,8 +173,8 @@ export function layoutOverlay(document) {
     }
     const children = box.children.map(child => ({ child, origin: box.rect }));
     for (const child of box.floating) {
-      const basis = child.style.position === 'fixed' ? view : containing;
-      children.push({ child: size(child, box.computed, basis), origin: basis });
+      const basis = styleFor(child).position === 'fixed' ? view : containing;
+      children.push({ child: size(child, basis), origin: basis });
     }
     for (const { child, origin } of children) {
       if (child.element) place(child, origin, containing, layer, flex(style) && !positioned(child.computed.style));
@@ -207,34 +194,33 @@ export function layoutOverlay(document) {
     }
   }
 
-  function discover(element, parent, y) {
+  function discover(element, y) {
     if (!element || skip(element)) return 0;
-    if (viewportCanvas(element)) {
-      rememberCanvas(element, parent);
+    const style = styleFor(element);
+    if (viewportCanvas(element, style)) {
+      rememberCanvas(element, style);
       return 0;
     }
-    const style = element.style;
     const floating = positioned(style);
     if (floating || relative(style) || flex(style)) {
-      const box = size(element, parent, view, { width: !floating && style.display !== 'inline-flex' });
+      const box = size(element, view, { width: !floating && style.display !== 'inline-flex' });
       place(box, floating ? view : rect(view.x, y, view.width, view.height), view, layers);
       return floating ? 0 : box.rect.height;
     }
-    const inherited = computed(element, parent, view, view);
-    if (element.localName === 'canvas') rememberCanvas(element, parent);
+    if (element.localName === 'canvas') rememberCanvas(element, style);
     let height = 0;
-    for (const child of element.children) height += discover(child, inherited, y + height);
+    for (const child of element.children) height += discover(child, y + height);
     return height;
   }
-  discover(document.documentElement, initial, view.y);
+  discover(document.documentElement, view.y);
   flatten(layers);
   return { boxes, paintOrder, canvases };
 }
 
-export function overlayHit(document, x, y) {
+export function overlayHit(document, x, y, styleFor) {
   const view = viewport(document);
   if (!(x >= 0 && x < view.width && y >= 0 && y < view.height)) return null;
-  const { paintOrder, canvases } = layoutOverlay(document);
+  const { paintOrder, canvases } = layoutOverlay(document, styleFor);
   for (let i = paintOrder.length - 1; i >= 0; i--) {
     const { element, computed, rect } = paintOrder[i];
     if (element && computed.pointerEvents !== 'none' && computed.visibility === 'visible'

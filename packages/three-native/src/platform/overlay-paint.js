@@ -1,4 +1,5 @@
 import { layoutOverlay, OVERLAY_MEASURE, viewport } from './overlay-layout.js';
+import { createStyleResolver } from './dom.js';
 
 const MAX_DIMENSION = 8192;
 
@@ -22,7 +23,7 @@ export function createOverlayPainter(document, submit) {
   return () => {
     const view = viewport(document);
     if (!(view.width > 0 && view.height > 0)) return;
-    const { paintOrder } = layoutOverlay(document);
+    const { paintOrder } = layoutOverlay(document, createStyleResolver(document));
     const visible = paintOrder.filter(({ text, computed, rect }) => computed.visibility === 'visible'
       && (text || computed.background || (computed.borderColor && computed.borders.some(Boolean)))
       && rect.width > 0 && rect.height > 0 && rect.x < view.width && rect.y < view.height

@@ -1,7 +1,7 @@
 // Installs the platform shims on the host's global object before the entry module runs, and turns the host's
 // input facts into DOM events. The host serves this module and its siblings as threejsc:/platform/.
 import * as events from './events.js';
-import { Document, DocumentFragment, Element, HTMLElement, HTMLCanvasElement, HTMLInputElement, HTMLTextAreaElement, Node, Text, DOMTokenList, CSSStyleDeclaration, setLog, logOnce } from './dom.js';
+import { Document, DocumentFragment, Element, HTMLElement, HTMLCanvasElement, HTMLInputElement, HTMLTextAreaElement, Node, Text, DOMTokenList, CSSStyleDeclaration, getComputedStyle, setLog, logOnce } from './dom.js';
 import { Gamepad, GamepadButton, GamepadEvent, GamepadHapticActuator, Gamepads } from './gamepad.js';
 import { Storage, storageEntries } from './storage.js';
 import { URL, URLSearchParams, Blob, File, Headers, Request, Response, fetch, HTMLImageElement, ImageBitmap, createImageBitmap, imageConstructor, setHost } from './images.js';
@@ -262,7 +262,7 @@ Object.assign(window, {
   Image: imageConstructor(document),
   Audio: audio.audioConstructor(document),
   matchMedia: query => new MediaQueryList(query),
-  getComputedStyle: element => element.style,
+  getComputedStyle,
   devicePixelRatio: config.ratio,
   outerWidth: window.innerWidth,
   outerHeight: window.innerHeight,
