@@ -42,6 +42,7 @@ struct Options {
     audio_out: Option<PathBuf>,
     /// Runs the entry module with no window or GPU until its top level finishes, then this many frames.
     headless: Option<u32>,
+    dump_clear_colors: Option<PathBuf>,
 }
 fn options() -> Result<Options> {
     let mut args = std::env::args().skip(1);
@@ -55,6 +56,7 @@ fn options() -> Result<Options> {
     let mut audio_device = None;
     let mut audio_out = None;
     let mut headless = None;
+    let mut dump_clear_colors = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--entry" => entry = Some(args.next().context("--entry needs a path")?),
@@ -84,10 +86,20 @@ fn options() -> Result<Options> {
                         .parse()?,
                 )
             }
+            "--dump-clear-colors" => {
+                dump_clear_colors = Some(
+                    args.next()
+                        .context("--dump-clear-colors needs a file")?
+                        .into(),
+                );
+            }
             _ => bail!("unknown argument: {arg}"),
         }
     }
     let entry: String = entry.context("--entry is required")?;
+    if dump_clear_colors.is_some() && headless.is_none() {
+        bail!("--dump-clear-colors requires --headless");
+    }
     let storage = storage.or_else(|| {
         std::env::var_os("LOCALAPPDATA").map(|home| {
             threejsc_host::platform::storage::default_path(Path::new(&entry), Path::new(&home))
@@ -104,6 +116,7 @@ fn options() -> Result<Options> {
         audio_device,
         audio_out,
         headless,
+        dump_clear_colors,
     })
 }
 fn log(log: &Log, message: &str) -> Result<()> {
@@ -254,9 +267,22 @@ fn headless(options: &Options, frames: u32) -> Result<()> {
         game.take_commands();
         std::thread::sleep(Duration::from_millis(1));
     }
+    let mut colors = options
+        .dump_clear_colors
+        .as_ref()
+        .map(|path| File::create(path).with_context(|| format!("create {}", path.display())))
+        .transpose()?
+        .map(BufWriter::new);
     for _ in 0..frames {
-        game.frame()?;
+        let clear = game.frame()?;
         game.take_commands();
+        if let Some(colors) = &mut colors {
+            serde_json::to_writer(&mut *colors, &clear)?;
+            writeln!(colors)?;
+        }
+    }
+    if let Some(mut colors) = colors {
+        colors.flush()?;
     }
     Ok(())
 }
