@@ -92,7 +92,7 @@ impl Compositor {
                 entry_point: None,
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format,
+                    format: format.remove_srgb_suffix(),
                     blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -112,12 +112,12 @@ impl Compositor {
         }
     }
 
-    pub fn encode(
+    pub fn encode<'a>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::Texture,
+        targets: impl IntoIterator<Item = &'a wgpu::Texture>,
         frame: &OverlayFrame,
     ) {
         let size = frame.extent();
@@ -165,23 +165,30 @@ impl Compositor {
             },
             size,
         );
-        let view = target.create_view(&Default::default());
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("DOM overlay"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, group, &[]);
-        pass.draw(0..3, 0..1);
+        for target in targets {
+            // Canvas2D supplies premultiplied sRGB bytes. Blend against the stored bytes, even
+            // when the game pass used an sRGB view, so captures agree across surface formats.
+            let view = target.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(target.format().remove_srgb_suffix()),
+                ..Default::default()
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("DOM overlay"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, group, &[]);
+            pass.draw(0..3, 0..1);
+        }
     }
 }
 
@@ -198,5 +205,92 @@ mod tests {
         assert_eq!(frame.dimensions(), (2, 1));
         assert_eq!(frame.at(0, 0), [64, 32, 0, 128]);
         assert_eq!(frame.at(1, 0), [0, 0, 0, 0]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a Vulkan software adapter (Mesa lavapipe)"]
+    fn overlay_capture_bytes_match_on_unorm_and_srgb_targets() {
+        use std::time::Instant;
+        use threejsc_gpu::{GPU_TIMEOUT, map_buffer};
+        use wgpu::{TextureFormat, TextureUsages};
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))
+        .expect("a Vulkan software adapter is required for overlay readback");
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let overlay = OverlayFrame::new(1, 1, &[64, 32, 16, 128]).unwrap();
+        let size = overlay.extent();
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 12,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut compositor = Compositor::new(&device, TextureFormat::Rgba8UnormSrgb);
+        let mut offset = 0;
+        for (format, count) in [
+            (TextureFormat::Rgba8Unorm, 1),
+            (TextureFormat::Rgba8UnormSrgb, 2),
+        ] {
+            let targets: Vec<_> = (0..count)
+                .map(|_| {
+                    let target = device.create_texture(&wgpu::TextureDescriptor {
+                        label: None,
+                        size,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage: TextureUsages::COPY_DST
+                            | TextureUsages::COPY_SRC
+                            | TextureUsages::RENDER_ATTACHMENT,
+                        view_formats: &[TextureFormat::Rgba8Unorm],
+                    });
+                    queue.write_texture(
+                        target.as_image_copy(),
+                        &[64, 64, 64, 255],
+                        Default::default(),
+                        size,
+                    );
+                    target
+                })
+                .collect();
+            compositor.encode(&device, &queue, &mut encoder, &targets, &overlay);
+            for target in targets {
+                encoder.copy_texture_to_buffer(
+                    target.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &readback,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset,
+                            ..Default::default()
+                        },
+                    },
+                    size,
+                );
+                offset += 4;
+            }
+        }
+        queue.submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        map_buffer(
+            &device,
+            slice,
+            wgpu::MapMode::Read,
+            Instant::now() + GPU_TIMEOUT,
+        )
+        .unwrap();
+        for pixel in slice.get_mapped_range().unwrap().chunks_exact(4) {
+            assert_eq!(pixel, [96, 64, 48, 255]);
+        }
     }
 }
