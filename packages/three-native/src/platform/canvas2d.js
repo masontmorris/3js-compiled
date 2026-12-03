@@ -471,7 +471,7 @@ const UNSUPPORTED_DEFAULTS = { shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)', s
 const COMPOSITE = new Set(['source-over', 'source-in', 'source-out', 'source-atop', 'destination-over', 'destination-in', 'destination-out', 'destination-atop', 'lighter', 'copy', 'xor', 'multiply', 'screen', 'overlay', 'darken', 'lighten', 'color-dodge', 'color-burn', 'hard-light', 'soft-light', 'difference', 'exclusion', 'hue', 'saturation', 'color', 'luminosity']);
 
 // Calls a game might make that this canvas does not draw: each logs its name once and returns undefined.
-const NOT_IMPLEMENTED = ['isPointInPath', 'isPointInStroke', 'createPattern', 'drawFocusIfNeeded'];
+const NOT_IMPLEMENTED = ['createPattern', 'drawFocusIfNeeded'];
 
 export class CanvasRenderingContext2D {
   #canvas;
@@ -677,6 +677,26 @@ export class CanvasRenderingContext2D {
     if (path !== undefined && !commands) throw new TypeError('Expected a Path2D.');
     this.#drawPath(commands ?? this.#path.commands, commands ? this.#state.transform : IDENTITY, 'nonzero', true);
   }
+  isPointInPath(pathOrX, xOrY, yOrRule, rule) {
+    const commands = pathCommands(pathOrX);
+    if (arguments.length < (commands ? 3 : 2)) throw new TypeError('Expected x and y coordinates.');
+    return this.#hitPath(commands, commands ? xOrY : pathOrX, commands ? yOrRule : xOrY, fillRule(commands ? rule : yOrRule), false);
+  }
+  isPointInStroke(pathOrX, xOrY, y) {
+    const commands = pathCommands(pathOrX);
+    if (arguments.length < (commands ? 3 : 2)) throw new TypeError('Expected x and y coordinates.');
+    return this.#hitPath(commands, commands ? xOrY : pathOrX, commands ? y : xOrY, 'nonzero', true);
+  }
+  #hitPath(commands, x, y, rule, stroke) {
+    x = Number(x);
+    y = Number(y);
+    const path = commands ?? this.#path.commands;
+    const { transform } = this.#state;
+    if (!host || !finite(x, y) || !isInvertibleTransform(transform) || !hasSegments(path)) return false;
+    const query = { path, pathTransform: commands ? transform : IDENTITY, transform, fillRule: rule, x, y };
+    if (!stroke) return host.pointInPath(query);
+    return host.pointInStroke({ ...query, stroke: this.#strokeStyle() });
+  }
   clip(pathOrRule, rule) {
     const commands = pathCommands(pathOrRule);
     if (arguments.length > 1 && !commands) throw new TypeError('Expected a Path2D.');
@@ -860,6 +880,6 @@ export class CanvasRenderingContext2D {
 for (const name of NOT_IMPLEMENTED) {
   CanvasRenderingContext2D.prototype[name] = function () {
     logOnce(`CanvasRenderingContext2D.${name} is not implemented`);
-    return name === 'createPattern' ? null : name.startsWith('isPointIn') ? false : undefined;
+    return name === 'createPattern' ? null : undefined;
   };
 }

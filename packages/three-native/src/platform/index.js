@@ -80,6 +80,8 @@ setCanvasHost({
   fillRect: (pixels, width, height, draw) => ops.op_canvas2d_fill_rect(pixels, width, height, draw),
   fillPath: (pixels, width, height, draw) => ops.op_canvas2d_fill_path(pixels, width, height, draw),
   strokePath: (pixels, width, height, draw) => ops.op_canvas2d_stroke_path(pixels, width, height, draw),
+  pointInPath: query => ops.op_canvas2d_point_in_path(query),
+  pointInStroke: query => ops.op_canvas2d_point_in_stroke(query),
   clearRect: (pixels, width, height, draw) => ops.op_canvas2d_clear_rect(pixels, width, height, draw),
   drawImage: (pixels, width, height, image, draw) => ops.op_canvas2d_draw_image(pixels, width, height, image, draw),
   text: (pixels, width, height, draw) => ops.op_canvas2d_text(pixels, width, height, draw),

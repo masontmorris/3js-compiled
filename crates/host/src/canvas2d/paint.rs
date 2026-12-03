@@ -14,7 +14,10 @@ use std::sync::Arc;
 use vello_cpu::{
     Pixmap, PixmapMut, RenderContext, RenderMode, Resources,
     color::{AlphaColor, Srgb},
-    kurbo::{Affine, BezPath, Cap, Join, PathEl, Rect, Stroke},
+    kurbo::{
+        self, Affine, BezPath, Cap, Join, ParamCurveNearest, PathEl, Point, Rect, Shape, Stroke,
+        StrokeOpts,
+    },
     peniko::{self, Extend, Fill, Gradient, ImageQuality, ImageSampler},
 };
 
@@ -250,6 +253,81 @@ fn affine(transform: [f64; 6]) -> Affine {
     Affine::new(transform)
 }
 
+fn contains_point(path: &BezPath, point: Point, rule: FillRule) -> bool {
+    if !path.is_finite() || !point.is_finite() {
+        return false;
+    }
+    let winding = path.winding(point);
+    let inside = match rule {
+        FillRule::NonZero => winding != 0,
+        FillRule::EvenOdd => winding % 2 != 0,
+    };
+    inside
+        || path
+            .segments()
+            .any(|segment| segment.nearest(point, 1e-9).distance_sq <= 1e-18)
+}
+
+pub fn point_in_path(
+    path: &BezPath,
+    path_transform: [f64; 6],
+    point: Point,
+    rule: FillRule,
+) -> bool {
+    let mut closed = BezPath::new();
+    let mut needs_close = false;
+    for el in path.iter() {
+        if matches!(el, PathEl::MoveTo(_)) && needs_close {
+            closed.close_path();
+        }
+        needs_close = !matches!(el, PathEl::MoveTo(_) | PathEl::ClosePath);
+        closed.push(el);
+    }
+    if needs_close {
+        closed.close_path();
+    }
+    contains_point(&(affine(path_transform) * closed), point, rule)
+}
+
+pub fn point_in_stroke(
+    path: &BezPath,
+    path_transform: [f64; 6],
+    transform: [f64; 6],
+    point: Point,
+    style: &StrokeStyle,
+) -> bool {
+    let Some((user_path, inverse, stroke)) =
+        stroke_geometry(path, path_transform, transform, style)
+    else {
+        return false;
+    };
+    let user_point = inverse * point;
+    if !user_point.is_finite() {
+        return false;
+    }
+    let outline = kurbo::stroke(&user_path, &stroke, &StrokeOpts::default(), 0.01);
+    contains_point(&outline, user_point, FillRule::NonZero)
+}
+
+fn stroke_geometry(
+    path: &BezPath,
+    path_transform: [f64; 6],
+    transform: [f64; 6],
+    style: &StrokeStyle,
+) -> Option<(BezPath, Affine, Stroke)> {
+    let ctm = affine(transform);
+    let inverse = ctm.inverse();
+    let stroke = Stroke::from(style);
+    if !ctm.is_finite() || !inverse.is_finite() || !stroke.is_finite() || stroke.width <= 0.0 {
+        return None;
+    }
+    // The outline uses the current user-space pen, even for path points recorded under older transforms.
+    let user_path = (inverse * affine(path_transform)) * path;
+    user_path
+        .is_finite()
+        .then_some((user_path, inverse, stroke))
+}
+
 /// Whether the transform only moves, so pixel snapping and the fast paths apply.
 fn translation(transform: [f64; 6]) -> Option<(f64, f64)> {
     (transform[0] == 1.0 && transform[1] == 0.0 && transform[2] == 0.0 && transform[3] == 1.0)
@@ -433,17 +511,11 @@ impl Painter {
         transform: [f64; 6],
         stroke: &StrokeStyle,
     ) {
-        let ctm = affine(style.transform);
-        let inverse = ctm.inverse();
-        let stroke = Stroke::from(stroke);
-        if !ctm.is_finite() || !inverse.is_finite() || !stroke.is_finite() || stroke.width <= 0.0 {
+        let Some((user_path, _, stroke)) =
+            stroke_geometry(path, transform, style.transform, stroke)
+        else {
             return;
-        }
-        // The outline uses the current user-space pen, even for path points recorded under older transforms.
-        let user_path = (inverse * affine(transform)) * path;
-        if !user_path.is_finite() {
-            return;
-        }
+        };
         self.begin_draw(surface, style);
         self.set_paint(&style.paint);
         self.context.set_stroke(stroke);

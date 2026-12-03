@@ -13,7 +13,7 @@ use deno_error::JsErrorBox;
 use paint::{FillRule, Painter, Path, StrokeStyle, Style, Surface};
 use serde::{Deserialize, Serialize};
 use text::FontSpec;
-use vello_cpu::kurbo::Rect;
+use vello_cpu::kurbo::{Point, Rect};
 
 pub use fonts::Fonts;
 
@@ -143,6 +143,42 @@ fn op_canvas2d_stroke_path(
         &stroke,
     );
     Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PathHit {
+    path: Path,
+    path_transform: [f64; 6],
+    transform: [f64; 6],
+    fill_rule: FillRule,
+    x: f64,
+    y: f64,
+    stroke: Option<StrokeStyle>,
+}
+
+#[op2]
+fn op_canvas2d_point_in_path(#[serde] query: PathHit) -> bool {
+    paint::point_in_path(
+        &query.path.0,
+        query.path_transform,
+        Point::new(query.x, query.y),
+        query.fill_rule,
+    )
+}
+
+#[op2]
+fn op_canvas2d_point_in_stroke(#[serde] query: PathHit) -> Result<bool, JsErrorBox> {
+    let stroke = query
+        .stroke
+        .ok_or_else(|| JsErrorBox::type_error("missing canvas stroke style"))?;
+    Ok(paint::point_in_stroke(
+        &query.path.0,
+        query.path_transform,
+        query.transform,
+        Point::new(query.x, query.y),
+        &stroke,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -355,6 +391,8 @@ deno_core::extension!(
         op_canvas2d_clear_rect,
         op_canvas2d_fill_path,
         op_canvas2d_stroke_path,
+        op_canvas2d_point_in_path,
+        op_canvas2d_point_in_stroke,
         op_canvas2d_draw_image,
         op_canvas2d_text,
         op_canvas2d_measure,

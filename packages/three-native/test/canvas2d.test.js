@@ -28,6 +28,8 @@ const canvasHost = {
   clearRect: (...args) => calls.push(['clearRect', args[3]]),
   fillPath: (...args) => calls.push(['fillPath', args[3]]),
   strokePath: (...args) => calls.push(['strokePath', args[3]]),
+  pointInPath: query => { calls.push(['pointInPath', query]); return true; },
+  pointInStroke: query => { calls.push(['pointInStroke', query]); return true; },
   drawImage: (...args) => calls.push(['drawImage', args[4]]),
   text: (...args) => calls.push(['text', args[3]]),
   measure: request => ({ width: request.text.length }),
@@ -98,6 +100,30 @@ test('line dashes normalize odd iterable sequences and are saved with the offset
   ctx.reset();
   assert.deepEqual(ctx.getLineDash(), []);
   assert.equal(ctx.lineDashOffset, 0);
+});
+
+test('hit tests keep the query point in device space and select the requested path', () => {
+  const ctx = context();
+  assert.equal(ctx.isPointInPath(4, 5), false);
+  assert.equal(ctx.isPointInStroke(new Path2D(), 4, 5), false);
+  ctx.translate(3, 4);
+  ctx.rect(0, 0, 10, 10);
+  const path = new Path2D();
+  path.rect(1, 2, 3, 4);
+  ctx.scale(2, 3);
+  assert.equal(ctx.isPointInPath('4', 5, 'evenodd'), true);
+  assert.deepEqual(lastDraw().path[0], [0, 3, 4]);
+  assert.deepEqual(lastDraw().pathTransform, [1, 0, 0, 1, 0, 0]);
+  assert.deepEqual([lastDraw().x, lastDraw().y, lastDraw().fillRule], [4, 5, 'evenodd']);
+  assert.equal(ctx.isPointInStroke(path, 5, 10), true);
+  assert.deepEqual(lastDraw().path[0], [0, 1, 2]);
+  assert.deepEqual(lastDraw().pathTransform, [2, 0, 0, 3, 3, 4]);
+  const count = calls.length;
+  assert.equal(ctx.isPointInPath(path, Infinity, 5), false);
+  assert.equal(ctx.isPointInStroke(4, NaN), false);
+  assert.throws(() => ctx.isPointInPath(path, 4, 5, 'unknown'), TypeError);
+  assert.throws(() => ctx.isPointInStroke(path, 4), TypeError);
+  assert.equal(calls.length, count);
 });
 
 test('a singular transform suppresses path building, drawing and clipping without changing Path2D', () => {
