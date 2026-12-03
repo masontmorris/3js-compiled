@@ -11,6 +11,8 @@ const sent = {
   date: new Date(4100),
 };
 sent.cycle = sent;
+const blob = new Blob([new Uint8Array([0, 127, 255])], { type: 'application/octet-stream' });
+sent.attachments = new Map([[blob, [blob, new File(['worker file'], 'notes.txt', { type: 'text/plain', lastModified: 42 })]]]);
 const reply = new Promise(resolve => { classic.onmessage = resolve; });
 classic.postMessage(sent);
 sent.binary[0] = 0;
@@ -22,11 +24,15 @@ try {
 }
 const event = await reply;
 check(event instanceof MessageEvent && event.target === classic && event.isTrusted, 'message event');
-const { payload, sum, name, isolated } = event.data;
+const { payload, sum, name, isolated, attachmentTypes } = event.data;
 check(isolated && name === 'classic' && sum === 42, 'classic scope, name or importScripts');
 check(payload === payload.cycle && payload.binary instanceof Uint8Array && payload.binary[0] === 18, 'cyclic clone or snapshot');
 check(payload.map instanceof Map && payload.map.get(1) instanceof Set && payload.map.get(1).has(2n), 'Map or Set clone');
 check(payload.date instanceof Date && payload.date.getTime() === 4100, 'date clone');
+const [[blobKey, [blobValue, file]]] = payload.attachments;
+check(attachmentTypes && blobKey === blobValue && blobKey instanceof Blob && blobKey.type === blob.type, 'nested Blob clone or identity');
+check(String(new Uint8Array(await blobKey.arrayBuffer())) === '0,127,255', 'Blob bytes');
+check(file instanceof File && file.name === 'notes.txt' && file.type === 'text/plain' && file.lastModified === 42 && await file.text() === 'worker file', 'File clone');
 classic.terminate();
 classic.terminate();
 

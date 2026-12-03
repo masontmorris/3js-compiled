@@ -1,5 +1,5 @@
 import * as events from './events.js';
-import { Blob, URL, URLSearchParams, objectURLText } from './images.js';
+import { Blob, File, URL, URLSearchParams, objectURLText } from './images.js';
 import { dispatchMessage, serializeMessage } from './workers.js';
 
 const core = Deno.core;
@@ -39,7 +39,7 @@ Object.assign(scope, {
   self: scope,
   name: config.name,
   location: new URL(config.href),
-  Blob, URL, URLSearchParams,
+  Blob, File, URL, URLSearchParams,
   Event: events.Event, EventTarget: events.EventTarget, ErrorEvent: events.ErrorEvent, MessageEvent: events.MessageEvent,
   DOMException: class DOMException extends Error {
     constructor(message = '', name = 'Error') { super(message); this.name = String(name); }

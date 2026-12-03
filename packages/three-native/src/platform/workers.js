@@ -1,8 +1,9 @@
 import { asHost, defineHandlers, ErrorEvent, EventTarget, MessageEvent, trusted } from './events.js';
-import { objectURLText } from './images.js';
+import { objectURLText, registerBlobClones } from './images.js';
 
 const core = Deno.core;
 const ops = core.ops;
+registerBlobClones(core);
 
 function cloneError(message) {
   return new DOMException(message, 'DataCloneError');
@@ -17,7 +18,7 @@ export function serializeMessage(value, options) {
 export function dispatchMessage(target, bytes) {
   let event;
   try {
-    event = new MessageEvent('message', { data: core.deserialize(bytes) });
+    event = new MessageEvent('message', { data: core.deserialize(bytes, { deserializers: core.getCloneableDeserializers() }) });
   } catch {
     event = new MessageEvent('messageerror');
   }

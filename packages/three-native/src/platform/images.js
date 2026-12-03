@@ -273,6 +273,21 @@ export class File extends Blob {
   }
 }
 
+export function registerBlobClones(core) {
+  const brand = core.hostObjectBrand;
+  Object.defineProperty(Blob.prototype, brand, {
+    value() { return { type: 'Blob', mime: this.type, bytes: this[BYTES] }; },
+  });
+  Object.defineProperty(File.prototype, brand, {
+    value() {
+      return { type: 'File', mime: this.type, bytes: this[BYTES], name: this.name, lastModified: this.lastModified };
+    },
+  });
+  core.registerCloneableResource('Blob', ({ mime, bytes }) => Blob.of(bytes, mime));
+  core.registerCloneableResource('File', ({ mime, bytes, name, lastModified }) =>
+    new File([bytes], name, { type: mime, lastModified }));
+}
+
 export class Headers {
   #map = new Map();
   constructor(init) {
