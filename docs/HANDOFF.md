@@ -189,13 +189,13 @@ All three builds matched the deterministic menu reference (`AE=0`) and the main-
 
 ### Round 5: large-window overlay paint
 
-Mason's DX12 log showed maximized race windows with **87–89 ms overlay paint** and **6.2 ms bridge/upload** at p50, versus **8–11 ms paint** in some smaller-window windows. The following are Linux lavapipe release measurements from host base `6f68b88` and Driftline `efeedc5`, not DX12 FPS. The production headless command fixes its size at 1280×720; the out-of-tree probe distinguished physical target size from the CSS viewport and supplied DPR. Rows below are medians of the per-run medians of post-startup `--log` window p50s (wall milliseconds, not pooled frame percentiles).
+Mason's DX12 log showed periods associated with the maximized race window in his account at **87–89 ms overlay paint** and **6.2 ms bridge/upload** p50, versus **8–11 ms paint** in some periods associated with a smaller window. The log does not record window dimensions or exact resize times, so those size associations come from Mason's account rather than a verified correlation to each timing window. The following are Linux lavapipe release measurements from host base `6f68b88` and Driftline `efeedc5`, not DX12 FPS. The production headless command fixes its size at 1280×720; the out-of-tree probe distinguished physical target size from the CSS viewport and supplied DPR. Rows below are medians of the per-run medians of post-startup `--log` window p50s (wall milliseconds, not pooled frame percentiles).
 
 | Physical size / DPR | Workload | Build | Paint | Bridge + upload | Total frame |
 | --- | --- | --- | ---: | ---: | ---: |
 | 640×360 / 1 | Race | Baseline | 12.61 | 0.34 | 583.84 |
 | 640×360 / 1 | Menu | Baseline | 0.00 | 0.00 | 178.70 |
-| 640×360 / 1 | Race | Cropped rasterization, one paired run | 3.22 | 0.35 | 252.41 |
+| 640×360 / 1 | Race | Cropped rasterization, one paired run | 3.22 | 0.36 | 291.96 |
 | 2560×1440 / 1.25 | Race | Paired control | 88.37 | 2.56 | 2574.57 |
 | 2560×1440 / 1.25 | Race | Cropped solid-color rasterization | 13.65 | 2.96 | 2516.00 |
 | 2560×1440 / 1.25 | Menu | Paired control | 0.00 | 0.00 | 1667.61 |
@@ -203,7 +203,7 @@ Mason's DX12 log showed maximized race windows with **87–89 ms overlay paint**
 | 3840×2160 / 1.5 | Race | Baseline | 216.68 | 9.07 | 2929.43 |
 | 3840×2160 / 1.5 | Menu | Baseline | 0.00 | 0.00 | 2882.10 |
 
-The 2560×1440 trial used three interleaved runs per build and workload. Race paint ranges did not overlap (86.37–161.38 ms versus 13.49–18.26 ms); total-frame and menu total ranges overlapped. Software GPU replay dominated the whole frame. Zero menu medians mean the overlay was cached for most sampled frames, not that repaint work was free. Concurrent CPU work increased spread; the data support a paint improvement, not a repeatable FPS gain or an upload improvement. The 640×360 candidate row is one paired control/candidate run with 24 requested frames; its values are the median of post-startup log-window p50s, not an N=3 benchmark. The corresponding control was **6.89 / 0.41 / 315.70 ms** for paint/upload/total.
+The 2560×1440 trial used three interleaved runs per build and workload. Race paint ranges did not overlap (86.37–161.38 ms versus 13.49–18.26 ms); total-frame and menu total ranges overlapped. Software GPU replay dominated the whole frame. Zero menu medians mean the overlay was cached for most sampled frames, not that repaint work was free. Concurrent CPU work increased spread; the data support a paint improvement, not a repeatable FPS gain or an upload improvement. The 640×360 row is one control/candidate pair, each with 24 requested frames; its values are the last post-startup log-window p50 from that run, not an N=3 benchmark. The candidate was **3.219 / 0.356 / 291.961 ms** (paint/upload/total), and control was **6.888 / 0.405 / 315.695 ms**. Earlier preliminary summary values from different window selection were superseded.
 
 For scale context, the 640×360 race baseline paint was 7.11, 12.61 and 13.21 ms across its three runs (median **12.61 ms**); bridge/upload was 0.30–0.36 ms (median **0.34 ms**). At 3840×2160 / DPR 1.5, race paint was 208.22–342.90 ms (median **216.68 ms**) and bridge/upload 7.29–10.23 ms (median **9.07 ms**). Pixel area is 24× larger there. At 640×360, whole-frame medians were 366–607 ms, and at 2560×1440 they were 1,801–2,800 ms. Those anomalously large totals reflect CPU contention/software GPU replay and are not application frame-rate estimates.
 
