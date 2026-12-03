@@ -293,7 +293,7 @@ Object.assign(window, {
 // HTML's update-the-rendering step: IntersectionObserver checks its targets after each frame's callbacks and delivers
 // an entry in a task before the next frame.
 const hostFrame = globalThis.__hostFrame;
-const paintOverlay = createOverlayPainter(document, (width, height, bytes) => ops.op_overlay_frame(width, height, bytes));
+const paintOverlay = createOverlayPainter(document, ops.op_overlay_frame, ops.op_overlay_clear);
 let pendingOverlayImages;
 globalThis.__hostPaintOverlay = () => { pendingOverlayImages = paintOverlay(); };
 globalThis.__hostWaitForOverlayImages = () => pendingOverlayImages?.size ? Promise.allSettled(pendingOverlayImages) : null;
