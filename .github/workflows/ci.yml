@@ -21,6 +21,10 @@ jobs:
   rust:
     runs-on: windows-latest
     timeout-minutes: 90
+    env:
+      V8_RELEASE: v150.4.0
+      V8_ASSET: rusty_v8_simdutf_release_x86_64-pc-windows-msvc.lib.gz
+      V8_SHA256: f231f82cbacb9aefe6d9af57e6df2e8959a40e001f79306485133e3c075b98f0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
@@ -31,7 +35,29 @@ jobs:
           cache: npm
       # The host's tests bundle the example scenes with esbuild and the patched three.js.
       - run: npm ci
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/${{ env.V8_ASSET }}
+          key: rusty-v8-${{ env.V8_RELEASE }}-${{ env.V8_ASSET }}-${{ env.V8_SHA256 }}
+      - name: Verify the pinned rusty_v8 archive
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.lock -Pattern '^name = "v8"$' -Context 0,1).Context.PostContext
+          if ($version -ne ('version = "' + $env:V8_RELEASE.Substring(1) + '"')) {
+            throw "Update the rusty_v8 archive pin to match Cargo.lock"
+          }
+          $archive = Join-Path $env:RUNNER_TEMP $env:V8_ASSET
+          if (-not (Test-Path -LiteralPath $archive)) {
+            $url = "https://github.com/denoland/rusty_v8/releases/download/$env:V8_RELEASE/$env:V8_ASSET"
+            curl.exe --fail --silent --show-error --location --output $archive $url
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download $url" }
+          }
+          $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+          if ($actual -ne $env:V8_SHA256) { throw "rusty_v8 SHA-256 mismatch: $actual" }
+          "RUSTY_V8_ARCHIVE=$archive" >> $env:GITHUB_ENV
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: rusty-v8-${{ env.V8_SHA256 }}
       - run: cargo clippy --locked --workspace -- -D warnings
       # These two assert thread wake-ups within a fraction of a millisecond, which a shared runner
       # cannot promise. docs/testing.md lists what CI leaves out.

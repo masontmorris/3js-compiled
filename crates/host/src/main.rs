@@ -30,6 +30,25 @@ fn display_interval(window: &sdl3::video::Window) -> f64 {
         .map_or(0.0, |mode| 1000.0 / f64::from(mode.refresh_rate))
 }
 
+#[derive(Clone, Copy, Default)]
+enum JitPolicy {
+    #[default]
+    Default,
+    Jitless,
+}
+
+impl JitPolicy {
+    fn apply(self, print_flags: bool) {
+        let flags = match (self, print_flags) {
+            (Self::Default, false) => return,
+            (Self::Default, true) => "--print-flag-values",
+            (Self::Jitless, false) => "--jitless",
+            (Self::Jitless, true) => "--jitless --print-flag-values",
+        };
+        deno_core::v8::V8::set_flags_from_string(flags);
+    }
+}
+
 struct Options {
     entry: String,
     scene: Option<String>,
@@ -40,6 +59,8 @@ struct Options {
     vsync: bool,
     audio_device: Option<String>,
     audio_out: Option<PathBuf>,
+    jit: JitPolicy,
+    print_v8_flags: bool,
     /// Runs the entry module with no window or GPU until its top level finishes, then this many frames.
     headless: Option<u32>,
     dump_clear_colors: Option<PathBuf>,
@@ -55,6 +76,8 @@ fn options() -> Result<Options> {
     let mut vsync = true;
     let mut audio_device = None;
     let mut audio_out = None;
+    let mut jit = JitPolicy::default();
+    let mut print_v8_flags = false;
     let mut headless = None;
     let mut dump_clear_colors = None;
     while let Some(arg) = args.next() {
@@ -73,6 +96,8 @@ fn options() -> Result<Options> {
                 }
             }
             "--novsync" => vsync = false,
+            "--jitless" => jit = JitPolicy::Jitless,
+            "--print-v8-flags" => print_v8_flags = true,
             "--audio-device" => {
                 audio_device = Some(args.next().context("--audio-device needs a device name")?);
             }
@@ -115,6 +140,8 @@ fn options() -> Result<Options> {
         vsync,
         audio_device,
         audio_out,
+        jit,
+        print_v8_flags,
         headless,
         dump_clear_colors,
     })
@@ -289,6 +316,7 @@ fn headless(options: &Options, frames: u32) -> Result<()> {
 
 fn main() -> Result<()> {
     let options = options()?;
+    options.jit.apply(options.print_v8_flags);
     if let Some(frames) = options.headless {
         return headless(&options, frames);
     }
