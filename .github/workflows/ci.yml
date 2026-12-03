@@ -73,6 +73,29 @@ jobs:
       - env:
           WGPU_BACKEND: dx12
         run: cargo test --locked -p threejsc-gpu --lib --test replay -- --ignored --test-threads 1
+      - name: Release build smoke check (Windows)
+        shell: pwsh
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: 0
+        run: |
+          cargo build --locked --release --bins
+          if ($LASTEXITCODE -ne 0) { throw "release build failed with exit code $LASTEXITCODE" }
+          $smokeDir = Join-Path $env:RUNNER_TEMP "host-release-smoke"
+          if (Test-Path -LiteralPath $smokeDir) { Remove-Item -LiteralPath $smokeDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $smokeDir | Out-Null
+          $hostExe = Resolve-Path "target/release/host.exe"
+          $entry = Resolve-Path "examples/clear.js"
+          Push-Location $smokeDir
+          try {
+            & $hostExe --entry $entry --headless 3
+            if ($LASTEXITCODE -ne 0) { throw "release host smoke check failed with exit code $LASTEXITCODE" }
+            if (Test-Path -LiteralPath "host.log") { throw "unexpected default host.log created" }
+            if (Test-Path -LiteralPath "frames.csv") { throw "unexpected default frames.csv created" }
+          } finally {
+            Pop-Location
+          }
+          & target/release/threejsc-clear-probe.exe --clear-js --frames 3
+          if ($LASTEXITCODE -ne 0) { throw "release clear-probe smoke check failed with exit code $LASTEXITCODE" }
 
   clear-probe:
     runs-on: ubuntu-latest

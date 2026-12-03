@@ -74,6 +74,8 @@ struct Options {
     scene: Option<String>,
     script: Option<PathBuf>,
     record: Option<PathBuf>,
+    log: Option<PathBuf>,
+    frames_csv: Option<PathBuf>,
     storage: Option<PathBuf>,
     hash: String,
     vsync: bool,
@@ -86,12 +88,17 @@ struct Options {
     dump_clear_colors: Option<PathBuf>,
 }
 fn options() -> Result<Options> {
-    let mut args = std::env::args().skip(1);
+    parse_options(std::env::args().skip(1))
+}
+fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options> {
+    let mut args = args.into_iter();
     let mut entry = None;
     let mut content_root = None;
     let mut scene = None;
     let mut script = None;
     let mut record = None;
+    let mut log = None;
+    let mut frames_csv = None;
     let mut storage = None;
     let mut hash = String::new();
     let mut vsync = true;
@@ -116,6 +123,10 @@ fn options() -> Result<Options> {
             "--hash" => hash = args.next().context("--hash needs a fragment")?,
             "--script" => script = Some(args.next().context("--script needs a path")?.into()),
             "--record" => record = Some(args.next().context("--record needs a directory")?.into()),
+            "--log" => log = Some(args.next().context("--log needs a file")?.into()),
+            "--frames-csv" => {
+                frames_csv = Some(args.next().context("--frames-csv needs a file")?.into());
+            }
             "--vsync" => {
                 vsync = match args.next().as_deref() {
                     Some("on") => true,
@@ -153,6 +164,9 @@ fn options() -> Result<Options> {
     if dump_clear_colors.is_some() && headless.is_none() {
         bail!("--dump-clear-colors requires --headless");
     }
+    if frames_csv.is_some() && headless.is_some() {
+        bail!("--frames-csv is not supported with --headless");
+    }
     let storage = storage.or_else(|| {
         std::env::var_os("LOCALAPPDATA").map(|home| {
             threejsc_host::platform::storage::default_path(Path::new(&entry), Path::new(&home))
@@ -164,6 +178,8 @@ fn options() -> Result<Options> {
         scene,
         script,
         record,
+        log,
+        frames_csv,
         storage,
         hash,
         vsync,
@@ -175,8 +191,16 @@ fn options() -> Result<Options> {
         dump_clear_colors,
     })
 }
+fn open_log(path: Option<&Path>) -> Result<Log> {
+    let file = path
+        .map(|path| File::create(path).with_context(|| format!("create {}", path.display())))
+        .transpose()?;
+    Ok(Rc::new(RefCell::new(file)))
+}
 fn log(log: &Log, message: &str) -> Result<()> {
-    writeln!(log.borrow_mut(), "{message}")?;
+    if let Some(file) = log.borrow_mut().as_mut() {
+        writeln!(file, "{message}")?;
+    }
     println!("{message}");
     Ok(())
 }
@@ -233,7 +257,7 @@ struct Row {
 fn finish(
     game: &mut Game<'_>,
     log_file: &Log,
-    csv: &mut impl Write,
+    csv: Option<&mut BufWriter<File>>,
     row: Row,
     rendered: Rendered,
     clock: Instant,
@@ -278,20 +302,22 @@ fn finish(
     if !responses.is_empty() && rendered.generation == game.generation() {
         game.gpu_responses(responses, readbacks)?;
     }
-    let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
-    let at = |instant: Instant| ms(instant.saturating_duration_since(clock));
-    writeln!(
-        csv,
-        "{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}",
-        rendered.index,
-        ms(row.cpu),
-        ms(row.interval),
-        ms(rendered.cpu),
-        ms(rendered.latency),
-        at(row.handed),
-        at(rendered.acquire.0),
-        at(rendered.acquire.1)
-    )?;
+    if let Some(csv) = csv {
+        let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
+        let at = |instant: Instant| ms(instant.saturating_duration_since(clock));
+        writeln!(
+            csv,
+            "{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}",
+            rendered.index,
+            ms(row.cpu),
+            ms(row.interval),
+            ms(rendered.cpu),
+            ms(rendered.latency),
+            at(row.handed),
+            at(rendered.acquire.0),
+            at(rendered.acquire.1)
+        )?;
+    }
     Ok(())
 }
 /// Runs the entry module's script with no window, GPU or input until its top level finishes, for at most 30 seconds,
@@ -303,7 +329,7 @@ fn headless(
     gpu_frame_limits: FrameLimits,
 ) -> Result<()> {
     let _entered = runtime.enter();
-    let log: Log = Rc::new(RefCell::new(File::create("host.log")?));
+    let log = open_log(options.log.as_deref())?;
     let page = Page {
         content_root: options.content_root.clone(),
         hash: options.hash.clone(),
@@ -399,7 +425,7 @@ fn run_mode(
             bail!("record directory must be empty: {}", dir.display());
         }
     }
-    let log_file = Rc::new(RefCell::new(File::create("host.log")?));
+    let log_file = open_log(options.log.as_deref())?;
     run(options, &steps, &log_file, runtime, gpu_frame_limits).inspect_err(|error| {
         let _ = log(&log_file, &format!("host failed: {error:#}"));
     })
@@ -411,11 +437,18 @@ fn run(
     runtime: &tokio::runtime::Runtime,
     gpu_frame_limits: FrameLimits,
 ) -> Result<()> {
-    let mut csv = BufWriter::new(File::create("frames.csv")?);
-    writeln!(
-        csv,
-        "frame,cpu_ms,interval_ms,render_cpu_ms,latency_ms,handed_at_ms,acquire_start_at_ms,acquired_at_ms"
-    )?;
+    let mut csv = options
+        .frames_csv
+        .as_ref()
+        .map(|path| File::create(path).with_context(|| format!("create {}", path.display())))
+        .transpose()?
+        .map(BufWriter::new);
+    if let Some(csv) = &mut csv {
+        writeln!(
+            csv,
+            "frame,cpu_ms,interval_ms,render_cpu_ms,latency_ms,handed_at_ms,acquire_start_at_ms,acquired_at_ms"
+        )?;
+    }
     let _entered = runtime.enter();
     // Gamepads keep reporting while the window is in the background, as Edge reads them while the page is visible.
     sdl3::hint::set("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1");
@@ -753,7 +786,7 @@ fn run(
         let render_wait = submitted.elapsed();
         if let Some(rendered) = rendered {
             let row = row.take().expect("a rendered frame has a game-thread row");
-            finish(&mut game, log_file, &mut csv, row, rendered, clock)?;
+            finish(&mut game, log_file, csv.as_mut(), row, rendered, clock)?;
         }
         row = Some(Row {
             cpu: started.elapsed() - render_wait,
@@ -766,10 +799,12 @@ fn run(
     }
     if let Some(rendered) = render.worker.close()? {
         let row = row.take().expect("a rendered frame has a game-thread row");
-        finish(&mut game, log_file, &mut csv, row, rendered, clock)?;
+        finish(&mut game, log_file, csv.as_mut(), row, rendered, clock)?;
     }
     game.close()?;
-    csv.flush()?;
+    if let Some(csv) = &mut csv {
+        csv.flush()?;
+    }
     log(log_file, &format!("closed after {frame} frames"))?;
     Ok(())
 }
@@ -795,6 +830,54 @@ mod tests {
             css_scale(2.0, 2.0),
             1.0,
             "a window whose coordinates are points has a pixel density"
+        );
+    }
+
+    #[test]
+    fn options_leave_log_and_frames_csv_unset_by_default() -> Result<()> {
+        let parsed = parse_options(["--entry", "examples/clear.js"].map(String::from))?;
+        assert!(parsed.log.is_none());
+        assert!(parsed.frames_csv.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn options_parse_log_and_frames_csv_paths() -> Result<()> {
+        let parsed = parse_options(
+            [
+                "--entry",
+                "examples/clear.js",
+                "--log",
+                "out/host.log",
+                "--frames-csv",
+                "out/frames.csv",
+            ]
+            .map(String::from),
+        )?;
+        assert_eq!(parsed.log, Some(PathBuf::from("out/host.log")));
+        assert_eq!(parsed.frames_csv, Some(PathBuf::from("out/frames.csv")));
+        Ok(())
+    }
+
+    #[test]
+    fn options_reject_frames_csv_in_headless_mode() {
+        let err = parse_options(
+            [
+                "--entry",
+                "examples/clear.js",
+                "--headless",
+                "1",
+                "--frames-csv",
+                "frames.csv",
+            ]
+            .map(String::from),
+        )
+        .err()
+        .expect("frames-csv should be rejected in headless mode");
+        assert!(
+            err.to_string()
+                .contains("--frames-csv is not supported with --headless"),
+            "unexpected error: {err}"
         );
     }
 }

@@ -65,7 +65,7 @@ for (const [i, mode] of order.entries()) {
   // Its duration outlasts the host's timeout, and a stop line ends it a short tail after the host exits.
   const loopback = mode === 'on' ? spawn(loopbackExe, [device, String(seconds + 125), join(dir, 'loopback.wav')], { stdio: ['pipe', 'inherit', 'inherit'] }) : null;
   const recorded = loopback && new Promise(r => loopback.on('exit', r));
-  await runHost('examples/audio/stress.js', mode === 'off' ? 'audio=off' : '', dir, { frames: seconds * fps, audioOut: mode === 'on', timeoutMs: (seconds + 120) * 1000 });
+  await runHost('examples/audio/stress.js', mode === 'off' ? 'audio=off' : '', dir, { frames: seconds * fps, args: ['--frames-csv', 'frames.csv'], audioOut: mode === 'on', timeoutMs: (seconds + 120) * 1000 });
   if (loopback) setTimeout(() => stopRecorder(loopback), 2000);
   running = false;
   await watch;

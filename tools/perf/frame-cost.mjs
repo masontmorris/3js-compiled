@@ -239,7 +239,7 @@ async function native(run, capture, baseline) {
     { type: 'wait', frames: options.warmup + options.frames + 30 },
     { type: 'close' },
   ]));
-  const child = spawn(options.host, ['--entry', entry, '--content-root', root, '--scene', options.scene, '--script', 'steps.json', '--vsync', 'off'], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(options.host, ['--entry', entry, '--content-root', root, '--scene', options.scene, '--script', 'steps.json', '--vsync', 'off', '--log', 'host.log', '--frames-csv', 'frames.csv'], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
   const mark = marks();
   child.stdout.resume();
   createInterface({ input: child.stderr }).on('line', line => mark.line(line));

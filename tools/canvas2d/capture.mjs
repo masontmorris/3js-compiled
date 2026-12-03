@@ -46,7 +46,7 @@ async function runNative() {
       });
     }
     const pallyNative = pathToFileURL(fonts).href + '/';
-    const child = spawn(host, ['--entry', resolve('examples/canvas2d/index.js'), '--content-root', resolve('.'), '--scene', scene, '--hash', `pally=${pallyNative}`, '--script', script], { cwd: dir, stdio: 'inherit' });
+    const child = spawn(host, ['--entry', resolve('examples/canvas2d/index.js'), '--content-root', resolve('.'), '--scene', scene, '--hash', `pally=${pallyNative}`, '--script', script, '--log', 'host.log'], { cwd: dir, stdio: 'inherit' });
     const timer = setTimeout(() => child.kill(), 300_000);
     const code = await new Promise(done => child.on('exit', done));
     clearTimeout(timer);
