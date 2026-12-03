@@ -74,6 +74,18 @@ A promise rejected with no handler fires a trusted, cancelable `unhandledrejecti
 
 `crypto.getRandomValues()` and `crypto.randomUUID()` read the operating system's random source, with Edge's errors for a non-integer array and for more than 65,536 bytes. `crypto.subtle` is not implemented.
 
+## Dedicated workers
+
+`new Worker(url, { type, name })` runs classic scripts (the default) or ES modules on separate threads with isolated JavaScript globals and no DOM. Resolve paths relative to the host entry script, or pass a `blob:` URL from `URL.createObjectURL()`. A worker takes a snapshot of its blob in the constructor, so the page can immediately revoke the URL. File-backed modules can import relative modules, and classic workers can load scripts with `importScripts()`.
+
+`postMessage()` makes a structured clone in either direction, including cyclic objects, maps, sets, dates and typed arrays. Receive messages with `onmessage` or `addEventListener('message', ...)`. The host delivers replies and uncaught worker errors on the game thread during its event loop. `terminate()` discards pending replies; `self.close()` discards queued incoming work but preserves replies already sent. The host interrupts workers at shutdown and bounds the time it waits for them to exit.
+
+When module evaluation first yields at a top-level await, incoming messages can be delivered; register a listener before yielding because messages delivered without one are discarded.
+
+Workers can start nested workers. Blob URLs are shared across the page and its workers until revoked, and a classic worker can pass them to `importScripts()`. A worker's blob URLs are revoked when it closes or is terminated, even if it already sent the URLs in a reply. Send the `Blob` itself with `postMessage()` to keep the data after the worker exits.
+
+Transfer lists, shared memory, `SharedWorker`, service workers and network scripts are not supported.
+
 ## Known differences from Edge 157
 
 None is reached by three.js or folio.
@@ -103,6 +115,6 @@ None is reached by three.js or folio.
 - Audio, `Audio` and `XMLHttpRequest`, which E7 adds ("Play sound through Web Audio (E7)" in plan PR #4).
 - HTML parsing, stylesheets, layout beyond the inline-style rule above, hit testing below the canvas, and `getComputedStyle`, which returns the inline style.
 - Touch events, `visibilitychange`, pointer lock, fullscreen, text input and IME composition.
-- Workers, `WebSocket`, network `fetch`, response streams, and `crypto.subtle`.
+- `WebSocket`, network `fetch`, response streams, and `crypto.subtle`.
 - EXIF orientation, `createImageBitmap` resizing and color conversion of an image element's pixels with `'none'`, and video sources for images.
 - WebP decodes about 2.3 times slower than in Edge: 41.5 ms against 18.1 ms for folio's 20 largest WebP files (swarm lane P at 9652f72).

@@ -169,6 +169,76 @@ fn content_root_confines_fetch_import_and_navigation() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn workers_inherit_the_content_root_for_script_loads() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("content");
+    fs::create_dir_all(root.join("nested"))?;
+    fs::write(dir.path().join("outside.js"), "postMessage('outside');")?;
+    fs::write(root.join("helper.js"), "globalThis.asset = 'inside';")?;
+    fs::write(
+        root.join("nested/classic.js"),
+        r#"
+        importScripts('../helper.js');
+        for (const path of ['../missing.js', '../../outside.js']) {
+          try {
+            importScripts(path);
+            throw new Error(`unexpectedly loaded ${path}`);
+          } catch (error) {
+            if (error.name !== 'NetworkError') throw error;
+          }
+        }
+        const child = new Worker('../../outside.js', { type: 'module' });
+        child.onmessage = () => { throw new Error('nested worker escaped the root'); };
+        child.onerror = event => {
+          event.preventDefault();
+          if (!event.message.includes('outside the content root')) throw new Error(event.message);
+          postMessage(asset);
+          close();
+        };
+        "#,
+    )?;
+    fs::write(
+        root.join("nested/module.js"),
+        r#"
+        import '../helper.js';
+        try {
+          await import('../../outside.js');
+          throw new Error('module worker escaped the root');
+        } catch (error) {
+          if (!String(error).includes('outside the content root')) throw error;
+        }
+        postMessage(asset);
+        close();
+        "#,
+    )?;
+    let entry = root.join("entry.js");
+    fs::write(
+        &entry,
+        r#"
+        for (const type of ['classic', 'module']) {
+          const result = path => new Promise(resolve => {
+            const worker = new Worker(path, { type });
+            worker.onmessage = event => resolve(event.data);
+            worker.onerror = event => { event.preventDefault(); resolve(event.message); };
+          });
+          const inside = await result(`./nested/${type}.js`);
+          if (inside !== 'inside') throw new Error(inside);
+          const outside = await result('../outside.js');
+          if (!outside.includes('outside the content root')) throw new Error(outside);
+          const missing = await result('./missing.js');
+          if (!missing.includes('missing.js') || missing.includes('outside the content root'))
+            throw new Error(missing);
+        }
+        console.log('worker root checks ran');
+        "#,
+    )?;
+    assert_success(run_content(dir.path(), &entry, &[])?);
+    let log = fs::read_to_string(dir.path().join("host.log"))?;
+    assert!(log.contains("worker root checks ran"), "{log}");
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn content_root_rejects_symlink_escapes() -> anyhow::Result<()> {

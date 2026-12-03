@@ -20,9 +20,10 @@ use std::{
     time::Instant,
 };
 use threejsc_clear_probe::{ClearColor, FRAME_CALLBACKS, clear_ext};
+use threejsc_gpu::{DecodeError, FrameBudget, FrameLimits};
 use threejsc_host::audio::{Audio, Recording};
 use threejsc_host::platform::content_root::ContentRoot;
-use threejsc_host::{canvas2d, platform};
+use threejsc_host::{canvas2d, platform, web_worker};
 
 pub type Log = Rc<RefCell<File>>;
 struct State {
@@ -30,11 +31,31 @@ struct State {
     // A stream the page submitted outside a frame's callbacks, at its top level, from an event or from a timer, which
     // runs before the frame's own stream, as a browser's queue runs a page's work in the order the page submits it.
     carried: Option<Vec<u8>>,
+    gpu_budget: FrameBudget,
+    gpu_failure: Option<GpuFailure>,
     readbacks: HashMap<u32, Vec<u8>>,
     start: Instant,
     log: Log,
     render: Option<Arc<RenderProgress>>,
     navigation: Option<Navigation>,
+}
+
+struct GpuFailure {
+    error: DecodeError,
+    notified: bool,
+}
+
+impl State {
+    fn fail_gpu(&mut self, error: DecodeError) {
+        if self.gpu_failure.is_none() {
+            self.gpu_failure = Some(GpuFailure {
+                error,
+                notified: false,
+            });
+            self.carried = None;
+            self.commands = None;
+        }
+    }
 }
 
 struct Navigation {
@@ -271,13 +292,36 @@ fn op_wait(state: &mut OpState, until: f64, render: bool) -> bool {
 }
 
 #[op2(fast)]
-fn op_gpu_submit(state: &mut OpState, #[buffer] bytes: &[u8]) -> bool {
+fn op_gpu_submit(state: &mut OpState, #[buffer] bytes: &[u8]) -> Result<(), JsErrorBox> {
     let state = state.borrow_mut::<State>();
-    if state.commands.is_some() {
-        return false;
+    if let Some(failure) = &state.gpu_failure {
+        return Err(JsErrorBox::generic(failure.error.to_string()));
     }
-    state.commands = Some(bytes.to_vec());
-    true
+    if state.commands.is_some() {
+        return Err(JsErrorBox::generic(
+            "Only one GPU command stream is allowed per frame",
+        ));
+    }
+    let copy = state.gpu_budget.add_stream(bytes).and_then(|()| {
+        let mut commands = Vec::new();
+        commands
+            .try_reserve_exact(bytes.len())
+            .map_err(|_| DecodeError::Allocation)?;
+        commands.extend_from_slice(bytes);
+        Ok(commands)
+    });
+    match copy {
+        Ok(commands) => {
+            state.commands = Some(commands);
+            Ok(())
+        }
+        Err(error) => {
+            if fatal_gpu_error(error) {
+                state.fail_gpu(error);
+            }
+            Err(JsErrorBox::generic(error.to_string()))
+        }
+    }
 }
 /// Moves the stream submitted since the last frame, before its callbacks, ahead of the stream they submit.
 #[op2(fast)]
@@ -287,7 +331,15 @@ fn op_gpu_carry(state: &mut OpState) {
 }
 #[op2(fast)]
 fn op_gpu_submitted(state: &mut OpState) -> bool {
-    state.borrow::<State>().commands.is_some()
+    let state = state.borrow::<State>();
+    state.commands.is_some() || state.gpu_failure.is_some()
+}
+
+pub fn fatal_gpu_error(error: DecodeError) -> bool {
+    matches!(
+        error,
+        DecodeError::ByteLimit { .. } | DecodeError::RecordLimit { .. } | DecodeError::Allocation
+    )
 }
 /// Never completes, so the runtime always has work pending and does not report an entry module
 /// that awaits frames or timers as stalled.
@@ -354,6 +406,7 @@ struct WindowState {
     recording: Rc<Recording>,
     limits: Option<wgpu::Limits>,
     features: Option<wgpu::Features>,
+    gpu_frame_limits: FrameLimits,
     display_interval: Option<f64>,
     vsync: Option<bool>,
     frame_pacing: Option<f64>,
@@ -367,6 +420,7 @@ pub struct Page {
     pub storage: Option<PathBuf>,
     pub ratio: f64,
     pub screen: (u32, u32),
+    pub gpu_frame_limits: FrameLimits,
     pub audio: threejsc_host::audio::Options,
 }
 impl Default for Page {
@@ -377,6 +431,7 @@ impl Default for Page {
             storage: None,
             ratio: 1.0,
             screen: (1920, 1080),
+            gpu_frame_limits: FrameLimits::default(),
             // Tests render audio with no device, so they never play through the machine's speakers.
             audio: threejsc_host::audio::Options {
                 device: Some("none".into()),
@@ -444,6 +499,7 @@ impl<'a> Game<'a> {
             recording: Rc::new(Recording::new(audio)),
             limits: adapter.map(|(limits, _)| limits.clone()),
             features: adapter.map(|(_, features)| features),
+            gpu_frame_limits: page.gpu_frame_limits,
             display_interval: None,
             vsync: None,
             frame_pacing: None,
@@ -504,6 +560,7 @@ impl<'a> Game<'a> {
                 platform::extension::init(),
                 threejsc_host::audio::extension::init(),
                 canvas2d::extension::init(),
+                web_worker::main_ext::init(),
             ],
             ..Default::default()
         });
@@ -525,12 +582,17 @@ impl<'a> Game<'a> {
         js.op_state().borrow_mut().put(State {
             commands: None,
             carried: None,
+            gpu_budget: FrameBudget::new(window.gpu_frame_limits),
+            gpu_failure: None,
             readbacks: HashMap::new(),
             start: Instant::now(),
             log: Rc::clone(&window.log),
             render: window.render.clone(),
             navigation: None,
         });
+        js.op_state()
+            .borrow_mut()
+            .put(web_worker::Workers::default());
         js.execute_script("host:frame-callbacks", FRAME_CALLBACKS)?;
         js.execute_script("host:bootstrap", include_str!("bootstrap.js"))?;
         let scene = serde_json::to_string(&window.scene)?;
@@ -635,8 +697,12 @@ impl<'a> Game<'a> {
         Ok(())
     }
     pub fn event(&mut self, event: &serde_json::Value) -> Result<()> {
-        self.js
-            .execute_script("host:event", format!("__hostDispatch({event})"))?;
+        self.check_gpu_failure()?;
+        let result = self
+            .js
+            .execute_script("host:event", format!("__hostDispatch({event})"));
+        self.check_gpu_failure()?;
+        result?;
         if event["type"] == "resize" {
             if let (Some(width), Some(height)) = (
                 event["width"].as_u64().and_then(|n| u32::try_from(n).ok()),
@@ -675,8 +741,12 @@ impl<'a> Game<'a> {
         Ok(result.open(self.js.v8_isolate()).is_true())
     }
     pub fn frame(&mut self) -> Result<[f64; 4]> {
+        self.check_gpu_failure()?;
         self.navigate();
-        self.js.execute_script("host:frame", "__hostFrame()")?;
+        self.check_gpu_failure()?;
+        let result = self.js.execute_script("host:frame", "__hostFrame()");
+        self.check_gpu_failure()?;
+        result?;
         self.tick()?;
         Ok(self.clear_color())
     }
@@ -700,7 +770,10 @@ impl<'a> Game<'a> {
     /// Runs timers as they fall due until the render thread has caught up. The host calls it
     /// after it takes a frame's commands and before it hands the frame to the render thread.
     pub fn idle(&mut self) -> Result<()> {
-        self.js.execute_script("host:idle", "__hostIdle()")?;
+        self.check_gpu_failure()?;
+        let result = self.js.execute_script("host:idle", "__hostIdle()");
+        self.check_gpu_failure()?;
+        result?;
         self.tick()
     }
     /// The streams the page submitted for this frame, in the order it submitted them.
@@ -708,12 +781,42 @@ impl<'a> Game<'a> {
         let state = self.js.op_state();
         let mut state = state.borrow_mut();
         let state = state.borrow_mut::<State>();
+        state.gpu_budget.reset();
         state
             .carried
             .take()
             .into_iter()
             .chain(state.commands.take())
             .collect()
+    }
+    pub fn fail_gpu(&mut self, error: DecodeError) -> Result<()> {
+        self.js
+            .op_state()
+            .borrow_mut()
+            .borrow_mut::<State>()
+            .fail_gpu(error);
+        self.check_gpu_failure()
+    }
+    fn check_gpu_failure(&mut self) -> Result<()> {
+        let (error, notify) = {
+            let state = self.js.op_state();
+            let mut state = state.borrow_mut();
+            let Some(failure) = &mut state.borrow_mut::<State>().gpu_failure else {
+                return Ok(());
+            };
+            (
+                failure.error,
+                !std::mem::replace(&mut failure.notified, true),
+            )
+        };
+        if notify {
+            let message = serde_json::json!(error.to_string());
+            let _ = self.js.execute_script(
+                "host:gpu-failed",
+                format!("globalThis.__gpuFrameFailed?.(new Error({message})); Deno.core.ops.op_run_microtasks();"),
+            );
+        }
+        Err(error.into())
     }
     fn navigate(&mut self) {
         let pending = self
@@ -746,6 +849,7 @@ impl<'a> Game<'a> {
                 // so the old one is current while dropping it; then reenter the new one.
                 unsafe { js.v8_isolate().exit() };
                 self.evaluation = None;
+                self.shutdown_workers();
                 drop(std::mem::replace(&mut self.js, js));
                 unsafe { self.js.v8_isolate().enter() };
                 self.evaluation = Some(evaluation);
@@ -768,7 +872,8 @@ impl<'a> Game<'a> {
         Ok(storage.to_vec().into())
     }
     fn tick(&mut self) -> Result<()> {
-        self.runtime.block_on(async {
+        self.check_gpu_failure()?;
+        let result = self.runtime.block_on(async {
             tokio::task::yield_now().await;
             std::future::poll_fn(|cx| {
                 if let std::task::Poll::Ready(Err(error)) =
@@ -787,7 +892,22 @@ impl<'a> Game<'a> {
                 std::task::Poll::Ready(Ok(()))
             })
             .await
-        })
+        });
+        self.check_gpu_failure()?;
+        result
+    }
+    fn shutdown_workers(&mut self) {
+        self.js
+            .op_state()
+            .borrow_mut()
+            .borrow_mut::<web_worker::Workers>()
+            .shutdown();
+    }
+}
+
+impl Drop for Game<'_> {
+    fn drop(&mut self) {
+        self.shutdown_workers();
     }
 }
 
@@ -836,6 +956,16 @@ mod tests {
     /// returns its log.
     fn run_until_green(name: &str, entry: &str, scene: Option<&str>) -> Result<String> {
         run_paced(name, entry, scene, std::time::Duration::from_millis(1))
+    }
+
+    #[test]
+    fn workers_exchange_messages_and_errors_in_the_game_loop() -> Result<()> {
+        run_until_green(
+            "workers",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/workers.js"),
+            None,
+        )?;
+        Ok(())
     }
 
     /// Runs `entry` a frame every `period`, as a display's refresh paces them, until it turns
@@ -1643,6 +1773,71 @@ mod tests {
         let output = std::fs::read_to_string(&log_path)?;
         assert_eq!(frames, [vec![1, 2], vec![3, 4]], "{output}");
         assert!(!output.contains("failed"), "{output}");
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_gpu_frames_drop_queued_work_and_fail_the_game_even_if_caught() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let dir = tempfile::tempdir()?;
+        let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/counter.js");
+        for (gpu_frame_limits, message) in [
+            (
+                FrameLimits {
+                    bytes: 28,
+                    records: 2,
+                },
+                "GPU command stream exceeds the per-frame byte limit of 28 bytes (56 bytes)",
+            ),
+            (
+                FrameLimits {
+                    bytes: 56,
+                    records: 1,
+                },
+                "GPU command stream exceeds the per-frame record limit of 1 records (2 records)",
+            ),
+        ] {
+            let log = Rc::new(RefCell::new(File::create(
+                dir.path().join("gpu-frame.log"),
+            )?));
+            let page = Page {
+                gpu_frame_limits,
+                ..Page::default()
+            };
+            let mut game = Game::open(entry, log, &runtime, None, (1280, 720), None, &page)?;
+            game.js.execute_script(
+                "test:gpu-cap",
+                format!(
+                    "const stream = new Uint8Array(28);
+                    stream.set([51, 74, 83, 67]);
+                    const view = new DataView(stream.buffer);
+                    view.setUint16(4, {}, true);
+                    view.setUint32(8, stream.length, true);
+                    view.setUint32(16, 1, true);
+                    view.setUint16(20, 26, true);
+                    submitGpuCommands(stream);
+                    globalThis.__gpuFrameFailed = error => {{ globalThis.gpuFailure = error.message; }};
+                    globalThis.__gpuFrameEnd = () => {{
+                        try {{ submitGpuCommands(stream); }}
+                        catch (error) {{ globalThis.caught = error.message; }}
+                    }};",
+                    threejsc_gpu::VERSION,
+                ),
+            )?;
+            let error = game.frame().unwrap_err();
+            assert!(error.downcast_ref::<DecodeError>().is_some());
+            assert_eq!(error.to_string(), message);
+            assert!(game.take_commands().is_empty());
+            let quoted = serde_json::json!(message);
+            assert!(game.condition(&format!("caught === {quoted} && gpuFailure === caught"))?);
+            assert!(game.condition(
+                "(() => { try { submitGpuCommands(stream); } catch (error) { return error.message === gpuFailure; } })()"
+            )?);
+            assert_eq!(game.frame().unwrap_err().to_string(), message);
+            assert!(game.take_commands().is_empty());
+        }
         Ok(())
     }
 
