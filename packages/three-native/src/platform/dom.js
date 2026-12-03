@@ -870,17 +870,25 @@ export class Element extends Node {
   }
   get innerText() { return this.textContent; }
   set innerText(value) { this.textContent = value; }
-  getBoundingClientRect() {
-    if (!this.isConnected) return new DOMRect();
+  #layoutRect() {
+    if (!this.isConnected) return null;
     const styleFor = createStyleResolver(this.ownerDocument);
     const box = layoutOverlay(this.ownerDocument, styleFor).boxes.get(this);
     if (box) return new DOMRect(box.x, box.y, box.width, box.height);
-    if (!['canvas', 'body', 'html'].includes(this.localName)) return new DOMRect();
+    if (!['canvas', 'body', 'html'].includes(this.localName)) return null;
     for (let element = this; element; element = element.parentElement) {
-      if (element.hidden || styleFor(element).display === 'none') return new DOMRect();
+      if (element.hidden || styleFor(element).display === 'none') return null;
     }
     const { width, height } = viewport(this.ownerDocument);
     return new DOMRect(0, 0, width, height);
+  }
+  getBoundingClientRect() { return this.#layoutRect() ?? new DOMRect(); }
+  getClientRects() {
+    const rect = this.#layoutRect();
+    const list = rect ? [rect] : [];
+    return Object.defineProperty(list, 'item', {
+      value(index) { return list[index >>> 0] ?? null; },
+    });
   }
   get clientWidth() { return Math.round(this.getBoundingClientRect().width); }
   get clientHeight() { return Math.round(this.getBoundingClientRect().height); }
