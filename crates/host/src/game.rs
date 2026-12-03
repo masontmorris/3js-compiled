@@ -1201,6 +1201,11 @@ mod tests {
                       document.title === 'Overlay & HTML' &&
                       htmlScriptOrder.join(',') === 'inline:start,inline:end,external:start,external:end,last'"
                 )?);
+                assert!(game.condition(
+                    "htmlLifecycle.join(',') === 'loading,loading,document:DOMContentLoaded:interactive:true:last,window:DOMContentLoaded:interactive:true,window:load:complete:true'"
+                )?);
+            } else {
+                assert!(game.condition("document.readyState === 'complete'")?);
             }
             for (x, y) in [(46, 18), (2, 2)] {
                 for kind in ["pointerdown", "pointerup"] {

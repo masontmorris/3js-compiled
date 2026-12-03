@@ -13,6 +13,16 @@
       throw new Error('The document and stylesheet must be ready before modules run');
     }
     globalThis.htmlScriptOrder = ['inline:start'];
+    globalThis.htmlLifecycle = [document.readyState];
+    document.addEventListener('DOMContentLoaded', event => {
+      htmlLifecycle.push(`document:${event.type}:${document.readyState}:${event.isTrusted}:${htmlScriptOrder.at(-1)}`);
+    });
+    window.addEventListener('DOMContentLoaded', event => {
+      htmlLifecycle.push(`window:${event.type}:${document.readyState}:${event.target === document}`);
+    });
+    window.addEventListener('load', event => {
+      htmlLifecycle.push(`window:${event.type}:${document.readyState}:${event.isTrusted}`);
+    });
     await new Promise(resolve => requestAnimationFrame(resolve));
     htmlScriptOrder.push('inline:end');
   </script>
@@ -23,6 +33,6 @@
   <section id="hud"><div class="meter"></div><button>Hi</button><span></span></section>
   <div class="tint"></div>
   <template><script type="module">throw new Error('template script ran');</script></template>
-  <script type="module">htmlScriptOrder.push('last');</script>
+  <script type="module">htmlLifecycle.push(document.readyState); htmlScriptOrder.push('last');</script>
 </body>
 </html>

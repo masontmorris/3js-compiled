@@ -63,6 +63,7 @@ export function createHtmlLoader(document, registerInline, log) {
   }).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['rel', 'href'] });
 
   return async (markup, url) => {
+    document.readyState = 'loading';
     applyDocumentMarkup(document, markup);
     const scripts = document.querySelectorAll('script').filter(script => !script.closest('template'));
     const modules = scripts.filter(script => script.getAttribute('type')?.trim().toLowerCase() === 'module');
@@ -77,5 +78,9 @@ export function createHtmlLoader(document, registerInline, log) {
       if (src !== null && !src.trim()) throw new TypeError('An HTML module script has an empty src.');
       await import(src === null ? inline[index++] : localUrl(src, url));
     }
+    document.readyState = 'interactive';
+    document.dispatchEvent(trusted(new Event('DOMContentLoaded', { bubbles: true })));
+    document.readyState = 'complete';
+    document.defaultView.dispatchEvent(trusted(new Event('load')));
   };
 }
