@@ -511,6 +511,35 @@ test('an element whose inline style fixes its box measures that box, as in Edge 
   assert.equal(box('width:100px;height:50px'), '0,0,0,0,0,0,0,0', 'a box in the flow needs layout, which the stand-in does not do');
 });
 
+test('getClientRects exposes the layout box, including zero-area boxes, but not hidden or detached boxes', () => {
+  const { window, document } = page();
+  const wrapper = document.createElement('div');
+  const button = document.createElement('button');
+  button.style.cssText = 'position:fixed;left:10.5px;top:20px;width:0;height:30px';
+  wrapper.append(button);
+  assert.equal(button.getClientRects().length, 0);
+  document.body.append(wrapper);
+
+  const rects = button.getClientRects();
+  assert.equal(rects.length, 1);
+  assert.deepEqual(rects[0].toJSON(), button.getBoundingClientRect().toJSON());
+  assert.deepEqual([rects[0].x, rects[0].y, rects[0].width, rects[0].height], [10.5, 20, 0, 30]);
+  assert.equal(rects.item(0), rects[0]);
+  assert.equal(rects.item(1), null);
+  assert.deepEqual([...rects], [rects[0]]);
+
+  const seen = [];
+  window.addEventListener('keydown', () => seen.push(button.getClientRects().length));
+  const router = new InputRouter(window, document);
+  router.key({ type: 'keydown', code: 'ArrowDown', key: 'ArrowDown' });
+  wrapper.hidden = true;
+  router.key({ type: 'keydown', code: 'ArrowDown', key: 'ArrowDown' });
+  wrapper.hidden = false;
+  wrapper.style.display = 'none';
+  router.key({ type: 'keydown', code: 'ArrowDown', key: 'ArrowDown' });
+  assert.deepEqual(seen, [1, 0, 0]);
+});
+
 test('click events floor their coordinates, and implicit release fires lostpointercapture right after pointerup', () => {
   const { window, document } = page();
   const canvas = document.createElement('canvas');
