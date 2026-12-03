@@ -194,3 +194,17 @@ test('relative block siblings stack in flow without reserving their visual offse
   assert.deepEqual(bounds(document.getElementById('third')), [0, 46, 80, 20]);
   assert.deepEqual(bounds(document.getElementById('fixed')), [0, 2, 8, 8]);
 });
+
+test('inline style assignment and setProperty trim z-index before hit testing', () => {
+  const { document, window } = page();
+  document.body.innerHTML = `<button id="high" style="position:fixed;width:20px;height:20px"></button>
+    <button id="low" style="position:fixed;width:20px;height:20px;z-index:1"></button>`;
+  const high = document.getElementById('high');
+  const router = new InputRouter(window, document);
+  high.style.zIndex = ' 5 ';
+  assert.equal(high.style.zIndex, '5');
+  assert.equal(router.hit(5, 5), high);
+  high.style.setProperty('z-index', '\t 6 ');
+  assert.equal(high.style.getPropertyValue('z-index'), '6');
+  assert.equal(router.hit(5, 5), high);
+});

@@ -126,7 +126,11 @@ export class CSSStyleDeclaration {
   setProperty(name, value, priority = '') {
     name = String(name);
     if (value === null || value === '') return void this.removeProperty(name);
-    this[DECLARATIONS].set(name.startsWith('--') ? name : name.toLowerCase(), { value: String(value), priority: priority === 'important' ? 'important' : '' });
+    const custom = name.startsWith('--');
+    const text = String(value);
+    const normalized = custom ? text : text.trim();
+    if (!normalized) return;
+    this[DECLARATIONS].set(custom ? name : name.toLowerCase(), { value: normalized, priority: priority === 'important' ? 'important' : '' });
     this[REFLECT_STYLE]();
   }
   getPropertyValue(name) { return this[DECLARATIONS].get(String(name).startsWith('--') ? String(name) : String(name).toLowerCase())?.value ?? ''; }
