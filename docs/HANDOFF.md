@@ -69,9 +69,11 @@ target/debug/host --entry examples/clear.js --headless 4 --capture frame.png --c
 
 With #48, [`bborbe/driftline`](https://github.com/bborbe/driftline) renders a non-black 3D scene with stock `THREE.WebGPURenderer` on lavapipe; DX12 scene rendering was also reported. `Element.prototype.getClientRects()` is implemented.
 
-[#50](https://github.com/masontmorris/3js-compiled/pull/50) shows the Driftline campaign menu with readable text on Mesa lavapipe. DOM thumbnail images are not painted by this overlay path, and Windows menu presentation was not verified.
+[#50](https://github.com/masontmorris/3js-compiled/pull/50) shows the Driftline campaign menu with readable text on Mesa lavapipe. The live 3D start menu now also captures with track thumbnails on lavapipe; Windows menu presentation was not verified.
 
-To reproduce, build Driftline with `VITE_BASE=./ make build`. For the capture only, insert an inline module before the app module in `dist/index.html` that calls `history.replaceState(null, '', '?quality=low&bloom=0')` and sets `devicePixelRatio = 0.5`. Run the host with `--entry <driftline>/dist/index.html --content-root <driftline>/dist --headless 24 --capture driftline.png` and select the lavapipe ICD with `VK_DRIVER_FILES`.
+The DOM overlay paints PNG, JPEG, and WebP images from the content root, data URLs, and blob URLs. It also paints a single CSS `url(...)` background per element, with `object-fit` for image elements and `background-size` for backgrounds. Relative URLs in linked stylesheets resolve against the stylesheet. Canvas 2D can export PNG pixels to a data URL or blob for use as an image source. The overlay does not implement CSS gradients or multiple background layers.
+
+To reproduce, build Driftline with `VITE_BASE=./ make build`. For the capture only, insert an inline module before the app module in `dist/index.html` that calls `history.replaceState(null, '', '?quality=low&bloom=0')` and sets `devicePixelRatio = 0.5`. Run the host with `--entry <driftline>/dist/index.html --content-root <driftline>/dist --headless 24 --capture driftline.png` and select the lavapipe ICD with `VK_DRIVER_FILES`. The image regression `headless_captures_dom_images_and_css_backgrounds` checks final capture pixels on lavapipe and WARP in CI.
 
 ## Xbox Series X GDKX status (reported as of 2026-12-03)
 
