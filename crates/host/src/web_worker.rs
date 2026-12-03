@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use deno_core::{
     JsRuntime, ModuleSpecifier, OpState, RuntimeOptions, ToJsBuffer,
     error::{CoreError, CoreErrorKind, JsError},
@@ -281,29 +281,38 @@ impl Workers {
         }
     }
 
-    pub fn shutdown(&mut self) {
+    pub fn shutdown(&mut self) -> Result<()> {
+        self.shutdown_until(Instant::now() + SHUTDOWN)
+    }
+
+    fn shutdown_until(&mut self, deadline: Instant) -> Result<()> {
         self.object_urls.close();
         for worker in self.threads.values() {
             worker.terminate();
         }
-        let deadline = Instant::now() + SHUTDOWN;
         while !self.threads.is_empty() {
             self.reap();
-            if Instant::now() >= deadline {
-                // A thread in a native call may not reach a V8 interrupt before exit.
-                self.threads.clear();
+            if self.threads.is_empty() {
                 break;
             }
-            if !self.threads.is_empty() {
-                thread::sleep(Duration::from_millis(1));
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                // A thread in a native call may not reach a V8 interrupt before exit.
+                let stalled = self.threads.len();
+                self.threads.clear();
+                bail!("timed out shutting down {stalled} web worker(s)");
             }
+            thread::sleep(left.min(Duration::from_millis(1)));
         }
+        Ok(())
     }
 }
 
 impl Drop for Workers {
     fn drop(&mut self) {
-        self.shutdown();
+        if let Err(error) = self.shutdown() {
+            eprintln!("{error:#}");
+        }
     }
 }
 
@@ -551,12 +560,13 @@ fn run(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async {
-        let mut js = JsRuntime::new(RuntimeOptions {
+    let result = runtime.block_on(async {
+        let mut js = JsRuntime::try_new(RuntimeOptions {
             module_loader: Some(Rc::new(platform::Loader::new(content_root.clone()))),
             extensions: vec![scope_ext::init(), main_ext::init()],
             ..Default::default()
-        });
+        })
+        .context("initialize the web worker JavaScript runtime")?;
         {
             let mut control = stop.lock().unwrap();
             if control.sender.is_none() {
@@ -622,12 +632,15 @@ fn run(
             futures_util::future::Either::Left(_) => Ok(()),
             futures_util::future::Either::Right((result, _)) => result,
         };
-        js.op_state()
+        let shutdown = js
+            .op_state()
             .borrow_mut()
             .borrow_mut::<Workers>()
             .shutdown();
-        result
-    })
+        result.and(shutdown)
+    });
+    runtime.shutdown_timeout(SHUTDOWN);
+    result
 }
 
 #[cfg(test)]
@@ -659,7 +672,7 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         let started = Instant::now();
-        workers.shutdown();
+        workers.shutdown()?;
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(
             matches!(
@@ -670,5 +683,37 @@ mod tests {
         );
         assert!(workers.threads.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn shutdown_reports_a_worker_stuck_in_native_code() {
+        let mut workers = Workers::default();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (done, finished) = std::sync::mpsc::channel();
+        let thread = thread::spawn(move || {
+            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+            done.send(()).unwrap();
+        });
+        let (sender, mut stopped) = oneshot::channel();
+        let (messages, _) = mpsc::unbounded();
+        let object_urls = ObjectUrlOwner::new(workers.object_urls.registry.clone());
+        workers.threads.insert(
+            1,
+            Worker {
+                messages,
+                stop: Arc::new(Mutex::new(Stop {
+                    sender: Some(sender),
+                    isolate: None,
+                })),
+                thread,
+                object_urls,
+            },
+        );
+        let error = workers.shutdown_until(Instant::now()).unwrap_err();
+        assert_eq!(error.to_string(), "timed out shutting down 1 web worker(s)");
+        assert_eq!(stopped.try_recv().unwrap(), Some(()));
+        assert!(workers.threads.is_empty());
+        release.send(()).unwrap();
+        finished.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 }

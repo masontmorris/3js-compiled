@@ -1,9 +1,10 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex},
+    time::Instant,
 };
 
-use crate::{FrameLimits, decode_frame};
+use crate::{FrameLimits, GPU_TIMEOUT, decode_frame, map_buffer};
 
 struct Buffer {
     raw: wgpu::Buffer,
@@ -618,6 +619,7 @@ impl Executor {
         self.surface = None;
         self.next = None;
         self.surface_used = false;
+        let deadline = Instant::now() + GPU_TIMEOUT;
         let mut responses = Vec::new();
         for (index, stream) in streams.iter().enumerate() {
             let records = &stream.records;
@@ -629,7 +631,7 @@ impl Executor {
                 let result = if record.opcode == 26 && last && command + 1 == records.len() {
                     self.submit(record.payload, trailer.take())
                 } else {
-                    self.execute(record.opcode, record.payload)
+                    self.execute(record.opcode, record.payload, deadline)
                 };
                 let uncaptured = std::mem::take(&mut *self.uncaptured.lock().unwrap());
                 let (response, error) = match result {
@@ -1293,7 +1295,12 @@ impl Executor {
         }
     }
 
-    fn execute(&mut self, opcode: u16, payload: &[u8]) -> Result<Option<Response>, String> {
+    fn execute(
+        &mut self,
+        opcode: u16,
+        payload: &[u8],
+        deadline: Instant,
+    ) -> Result<Option<Response>, String> {
         match opcode {
             1 => {
                 if payload.len() < 20 {
@@ -1417,15 +1424,7 @@ impl Executor {
                     return Err(error.to_string());
                 }
                 let slice = staging.slice(..);
-                let (tx, rx) = mpsc::channel();
-                slice.map_async(wgpu::MapMode::Read, move |result| {
-                    let _ = tx.send(result);
-                });
-                self.device
-                    .poll(wgpu::PollType::wait_indefinitely())
-                    .map_err(|e| e.to_string())?;
-                rx.recv()
-                    .map_err(|e| e.to_string())?
+                map_buffer(&self.device, slice, wgpu::MapMode::Read, deadline)
                     .map_err(|e| e.to_string())?;
                 let data = slice
                     .get_mapped_range()
@@ -1721,15 +1720,7 @@ impl Executor {
                     return Err(error.to_string());
                 }
                 let slice = staging.slice(..);
-                let (tx, rx) = mpsc::channel();
-                slice.map_async(wgpu::MapMode::Read, move |result| {
-                    let _ = tx.send(result);
-                });
-                self.device
-                    .poll(wgpu::PollType::wait_indefinitely())
-                    .map_err(|e| e.to_string())?;
-                rx.recv()
-                    .map_err(|e| e.to_string())?
+                map_buffer(&self.device, slice, wgpu::MapMode::Read, deadline)
                     .map_err(|e| e.to_string())?;
                 let data = slice.get_mapped_range().map_err(|e| e.to_string())?;
                 let mut bytes = Vec::with_capacity(row_bytes as usize * height as usize);
@@ -3010,18 +3001,10 @@ impl Executor {
                     Vec::new()
                 } else {
                     let slice = buffer.raw.slice(offset..offset + len);
-                    let (tx, rx) = mpsc::channel();
-                    slice.map_async(mode, move |result| {
-                        let _ = tx.send(result);
-                    });
-                    self.device
-                        .poll(wgpu::PollType::wait_indefinitely())
-                        .map_err(|e| e.to_string())?;
-                    rx.recv()
-                        .map_err(|e| e.to_string())?
-                        .map_err(|e| e.to_string())?;
+                    map_buffer(&self.device, slice, mode, deadline).map_err(|e| e.to_string())?;
                     slice
                         .get_mapped_range()
+                        .inspect_err(|_| buffer.raw.unmap())
                         .map_err(|e| e.to_string())?
                         .to_vec()
                 };

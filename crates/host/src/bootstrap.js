@@ -205,7 +205,7 @@ function frameDueAt(interval) {
 let shareLeft = 3.3;
 // Runs timers while the host waits for the render thread to catch up before it hands over the next frame: each timer as
 // it falls due, until the render thread has caught up, as a browser runs its tasks while it waits to render.
-globalThis.__hostIdle = () => runTimers(Infinity, -Infinity, -Infinity, false);
+globalThis.__hostIdle = timeout => runTimers(performance.now() + timeout, -Infinity, -Infinity, false);
 const frameTimestamp = () => performance.now();
 const frameCheckpoint = () => ops.op_run_microtasks();
 // Runs the due timers and then the frame's callbacks, each with its promise jobs after it, as HTML does. At the end

@@ -6,6 +6,7 @@ pub mod device;
 pub mod graph;
 pub mod record;
 mod resample;
+mod shutdown;
 
 pub use web_audio_api;
 
