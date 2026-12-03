@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { URL as ShimURL, Blob as ShimBlob, fetch as shimFetch, createImageBitmap, setHost, PIXELS, HTMLImageElement } from '../src/platform/images.js';
+import { URL as ShimURL, Blob as ShimBlob, Request, fetch as shimFetch, createImageBitmap, setHost, PIXELS, HTMLImageElement } from '../src/platform/images.js';
 import { Document } from '../src/platform/dom.js';
 import { Storage } from '../src/platform/storage.js';
 import { Gamepads } from '../src/platform/gamepad.js';
@@ -40,6 +40,38 @@ test('fetch reads blob, data and file URLs, and a missing file answers 404', asy
   const missing = await shimFetch('assets/none.png');
   assert.deepEqual([missing.status, missing.ok, missing.statusText], [404, false, 'Not Found']);
   await assert.rejects(shimFetch('https://example.com/a.png'), TypeError);
+});
+
+test('fetch and Request resolve root-relative URLs from the content root', async () => {
+  for (const [contentRoot, path] of [['file:///game/', '/game'], ['file:///C:/game/', 'C:/game']]) {
+    globalThis.location = { href: `${contentRoot}nested/index.js` };
+    setHost({ contentRoot, readFile: async file => file === `${path}/assets/a.bin` ? new Uint8Array([42]) : null });
+    const response = await shimFetch('/assets/a.bin');
+    assert.equal(response.url, `${contentRoot}assets/a.bin`);
+    assert.deepEqual([...await response.bytes()], [42]);
+    assert.equal(new Request('./assets/a.bin').url, `${contentRoot}nested/assets/a.bin`);
+    assert.equal(new Request('file:///outside/a.bin').url, 'file:///outside/a.bin');
+  }
+  assert.equal(new Request('/D:/outside/a.bin').url, 'file:///D:/outside/a.bin');
+});
+
+test('markup and Image-style src assignments load from the content root', async () => {
+  const contentRoot = 'file:///C:/game/';
+  globalThis.location = { href: `${contentRoot}nested/index.html` };
+  setHost({
+    contentRoot,
+    readFile: async path => path === 'C:/game/assets/a.png' ? new Uint8Array([42]) : null,
+    decode: async () => ({ width: 2, height: 1, data: new Uint8Array(8) }),
+  });
+  const document = new Document({ addEventListener, dispatchEvent });
+  document.body.innerHTML = '<img src="/assets/a.png">';
+  const image = document.createElement('img');
+  image.src = '/assets/a.png';
+  for (const loaded of [document.querySelector('img'), image]) {
+    await loaded.decode();
+    assert.equal(loaded.currentSrc, `${contentRoot}assets/a.png`);
+    assert.equal(loaded.naturalWidth, 2);
+  }
 });
 
 test('an image element loads a blob URL, fires load, and keeps the decoded pixels', async () => {

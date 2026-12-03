@@ -40,7 +40,7 @@ window.dispatchEvent = event => events.dispatchEvent.call(window, event);
 events.defineHandlers(window, EVENT_HANDLERS.window.filter(type => type !== 'error'));
 
 const document = new Document(window);
-export const loadHtml = createHtmlLoader(document, ops.op_register_html_modules, message => ops.op_log(message));
+export const loadHtml = createHtmlLoader(document, config.contentRoot, ops.op_register_html_modules, message => ops.op_log(message));
 const savedPage = ops.op_navigation_data();
 const restored = savedPage && Deno.core.deserialize(savedPage.storage);
 const cookies = new CookieJar(restored?.cookies ?? config.cookies, new URL(config.href).pathname, () => Date.now(), saved => ops.op_cookies_save(JSON.stringify(saved)));
@@ -61,6 +61,7 @@ Object.defineProperty(window, '__hostNavigationStorage', {
 const savedHistory = savedPage && Deno.core.deserialize(savedPage.history);
 const navigation = createNavigation({
   href: config.href,
+  contentRoot: config.contentRoot,
   saved: savedHistory,
   serialize: value => Deno.core.serialize(value, { forStorage: true }),
   deserialize: value => Deno.core.deserialize(value, { forStorage: true }),
@@ -74,6 +75,7 @@ Object.defineProperties(window, {
 });
 if (savedHistory?.traverse) globalThis.__hostNavigationPopState = navigation.popState;
 setHost({
+  contentRoot: config.contentRoot,
   readFile: async path => {
     const bytes = await ops.op_read_file(path);
     return bytes ? new Uint8Array(bytes) : null;
