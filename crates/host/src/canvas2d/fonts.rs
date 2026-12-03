@@ -4,7 +4,9 @@
 use anyhow::{Context, Result};
 use harfrust::ShaperData;
 use skrifa::{FontRef, MetadataProvider, Tag, raw::TableProvider};
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+#[cfg(windows)]
+use std::path::PathBuf;
+use std::{collections::HashMap, sync::Arc};
 
 pub type FaceId = u32;
 
@@ -60,8 +62,10 @@ pub const STANDARD: &str = "times new roman";
 pub struct Fonts {
     faces: Vec<Face>,
     /// Windows font files by path, so the faces of one collection share their bytes.
+    #[cfg(windows)]
     files: HashMap<PathBuf, Arc<Vec<u8>>>,
     /// Windows faces by file, index and bold simulation.
+    #[cfg(windows)]
     installed: HashMap<(PathBuf, u32, bool), FaceId>,
     families: HashMap<(String, u16, bool), Option<FaceId>>,
     fallbacks: HashMap<(char, u16, bool), Option<FaceId>>,

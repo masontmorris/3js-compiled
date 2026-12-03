@@ -75,6 +75,7 @@ pub struct Surface<'a> {
 }
 
 /// A run's covered box on the surface and its coverage, which the caller blends in.
+#[cfg(windows)]
 type Coverage = ((u16, u16, u16, u16), Vec<u8>);
 
 /// Skia's glyph mask gamma for Edge on Windows, Windows' display gamma, fitted to Edge's canvas text
@@ -471,15 +472,6 @@ impl Painter {
         };
         let (glyph_x_scale, glyph_y_scale) = snapped.unwrap_or((x_scale, 1.0));
         let upright = snapped == Some((1.0, 1.0));
-        let matrix = match snapped {
-            Some((sx, sy)) => (!upright).then_some([sx as f32, 0.0, 0.0, sy as f32]),
-            None => Some([
-                (a * x_scale) as f32,
-                (b * x_scale) as f32,
-                c as f32,
-                d as f32,
-            ]),
-        };
         let glyphs: Vec<vello_cpu::Glyph> = run
             .glyphs
             .iter()
@@ -537,6 +529,15 @@ impl Painter {
                 run.instance.synthetic_bold,
             )
         {
+            let matrix = match snapped {
+                Some((sx, sy)) => (!upright).then_some([sx as f32, 0.0, 0.0, sy as f32]),
+                None => Some([
+                    (a * x_scale) as f32,
+                    (b * x_scale) as f32,
+                    c as f32,
+                    d as f32,
+                ]),
+            };
             let placed: Vec<(f64, f64)> = glyphs.iter().map(|g| (g.x as f64, g.y as f64)).collect();
             if let Some((area, coverage)) = self.dwrite_coverage(
                 surface,

@@ -522,9 +522,11 @@ pub fn ink_bounds(fonts: &Fonts, layout: &Layout, size: f32) -> Option<[f64; 4]>
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     const NUNITO: &[u8] = include_bytes!("../../../../examples/canvas2d/fonts/Nunito-wght.ttf");
 
     /// The face that draws "a" when the font list is a loaded Nunito face with `ranges`, then Courier New.
+    #[cfg(windows)]
     fn face_for_a(ranges: Option<Ranges>) -> (FaceId, FaceId) {
         let mut fonts = Fonts::default();
         let nunito = fonts.load(NUNITO).unwrap();
@@ -547,6 +549,7 @@ mod tests {
     }
 
     /// The chain for a loaded Nunito face limited to Cyrillic, then `rest`.
+    #[cfg(windows)]
     fn cyrillic_nunito_then(rest: Vec<Family>) -> (Fonts, Chain, FaceId) {
         let mut fonts = Fonts::default();
         let nunito = fonts.load(NUNITO).unwrap();
