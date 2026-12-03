@@ -515,8 +515,8 @@ fn run(
         }
         js.op_state().borrow_mut().put(Scope {
             inbox: Rc::new(AsyncMutex::new(inbox)),
-            stop: Arc::clone(&stop),
-            outbox: outbox.clone(),
+            stop,
+            outbox,
             start: Instant::now(),
         });
         js.op_state().borrow_mut().put(Workers::new(object_urls));
@@ -532,7 +532,7 @@ fn run(
             let evaluation = js.mod_evaluate(id);
             js.with_event_loop_future(Box::pin(evaluation), Default::default())
                 .await?;
-            let entry_evaluation = if *module {
+            if *module {
                 let id = match source {
                     Some(source) => {
                         js.load_main_es_module_from_code(url, source.clone())
@@ -540,24 +540,28 @@ fn run(
                     }
                     None => js.load_main_es_module(url).await?,
                 };
-                Some(js.mod_evaluate(id))
+                let evaluation = js.mod_evaluate(id);
+                js.execute_script("host:worker-start", "__workerStart();")?;
+                js.with_event_loop_future(Box::pin(evaluation), Default::default())
+                    .await?;
             } else {
                 let source = match source {
                     Some(source) => source.clone(),
                     None => read_script(url)?,
                 };
-                if let Err(error) = js.execute_script(url.to_string(), source) {
-                    if stop.lock().unwrap().sender.is_none() {
-                        return Ok(());
-                    }
-                    outbox.error(WorkerError::new(&error.into(), url));
-                }
-                None
-            };
-            js.execute_script("host:worker-start", "__workerStart();")?;
-            if let Some(evaluation) = entry_evaluation {
-                js.with_event_loop_future(Box::pin(evaluation), Default::default())
-                    .await?;
+                let entry = js.execute_script("host:worker-start", "__workerStart")?;
+                let start = {
+                    deno_core::scope!(scope, js);
+                    let entry = v8::Local::new(scope, entry)
+                        .try_cast::<v8::Function>()
+                        .ok()
+                        .context("worker bootstrap did not install its entrypoint")?;
+                    let entry = v8::Global::new(scope, entry);
+                    let source = v8::String::new(scope, &source).context("create worker source")?;
+                    let source = v8::Global::new(scope, v8::Local::<v8::Value>::from(source));
+                    JsRuntime::scoped_call_with_args(scope, &entry, &[source])
+                };
+                start.await?;
             }
             js.run_event_loop(Default::default()).await?;
             Ok(())

@@ -82,6 +82,37 @@ const afterStartupError = receive(bad);
 bad.postMessage('still listening');
 check((await afterStartupError).data === 'still listening', 'classic worker stopped after a top-level error');
 
+const startupErrorUrl = URL.createObjectURL(new Blob([`
+  self.onerror = (message, filename, line, column, error) =>
+    name === 'handler' && error instanceof Error && message.includes(error.message);
+  self.addEventListener('error', event => {
+    if (name === 'listener') event.preventDefault();
+    postMessage(event instanceof ErrorEvent && event.isTrusted && event.target === self && event.error instanceof Error
+      && event.filename === location.href && event.lineno > 0 && event.defaultPrevented ? event.error.message : 'invalid');
+  });
+  onmessage = () => { postMessage('drained'); close(); };
+  queueMicrotask(() => { throw new Error('microtask'); });
+  setTimeout(() => { throw new Error('timer'); }, 1);
+  throw new Error('startup');
+`]));
+for (const [type, name] of [['classic', 'handler'], ['module', 'listener']]) {
+  const worker = new Worker(startupErrorUrl, { type, name });
+  const uncanceled = [];
+  worker.onerror = event => { event.preventDefault(); uncanceled.push(event.message); };
+  const errors = await new Promise(resolve => {
+    const messages = [];
+    worker.onmessage = ({ data }) => {
+      messages.push(data);
+      if (messages.length === 3) resolve([...messages]);
+    };
+  });
+  const drained = receive(worker);
+  worker.postMessage(null);
+  check((await drained).data === 'drained', 'worker did not continue after reporting errors');
+  check(String(errors.sort()) === 'microtask,startup,timer' && uncanceled.length === 0, `worker ${type} errors: ${errors}; uncanceled: ${uncanceled}`);
+}
+URL.revokeObjectURL(startupErrorUrl);
+
 const sharedUrl = URL.createObjectURL(new Blob([`
   globalThis.importedValue = 21;
   if (name === 'nested') postMessage(importedValue);

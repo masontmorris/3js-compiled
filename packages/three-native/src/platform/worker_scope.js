@@ -113,9 +113,14 @@ Object.assign(scope, {
 });
 events.defineHandlers(scope, ['message', 'messageerror']);
 installWorkers(reportToOwner);
+core.setReportExceptionCallback(report);
 core.setUnhandledPromiseRejectionHandler((_promise, reason) => { if (!closing) report(reason); return true; });
-scope.__workerStart = () => {
+scope.__workerStart = source => {
   delete scope.__workerStart;
+  if (source !== undefined) {
+    const [, error] = core.evalContext(source, config.href);
+    if (error) report(error.thrown);
+  }
   (async () => {
     while (!closing) {
       const bytes = await ops.op_worker_receive();
