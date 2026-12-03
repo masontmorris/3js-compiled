@@ -2,6 +2,7 @@
 // input facts into DOM events. The host serves this module and its siblings as threejsc:/platform/.
 import * as events from './events.js';
 import { Document, DocumentFragment, Element, HTMLElement, HTMLCanvasElement, HTMLInputElement, HTMLLinkElement, HTMLTextAreaElement, Node, Text, DOMTokenList, CSSStyleDeclaration, getComputedStyle, setLog, logOnce } from './dom.js';
+import { HTMLCollection, HTMLOptGroupElement, HTMLOptionElement, HTMLOptionsCollection, HTMLSelectElement, createOptionConstructor } from './dom.js';
 import { Gamepad, GamepadButton, GamepadEvent, GamepadHapticActuator, Gamepads } from './gamepad.js';
 import { Storage, storageEntries } from './storage.js';
 import { URL, URLSearchParams, Blob, File, Headers, Request, Response, fetch, HTMLImageElement, ImageBitmap, createImageBitmap, imageConstructor, setHost } from './images.js';
@@ -245,6 +246,7 @@ const screen = {
 Object.assign(window, {
   ...Object.fromEntries(['Event', 'CustomEvent', 'ErrorEvent', 'PromiseRejectionEvent', 'UIEvent', 'FocusEvent', 'KeyboardEvent', 'MouseEvent', 'PointerEvent', 'WheelEvent', 'EventTarget'].map(name => [name, events[name]])),
   Node, Element, HTMLElement, HTMLCanvasElement, HTMLInputElement, HTMLLinkElement, HTMLTextAreaElement, HTMLImageElement, Text, Document,
+  HTMLCollection, HTMLOptGroupElement, HTMLOptionElement, HTMLOptionsCollection, HTMLSelectElement, Option: createOptionConstructor(document),
   DocumentFragment, DOMTokenList, CSSStyleDeclaration, Gamepad, GamepadButton, GamepadEvent, GamepadHapticActuator,
   MutationObserver, MutationRecord, NodeList, IntersectionObserver, IntersectionObserverEntry,
   Storage, URL, URLSearchParams, Blob, File, Headers, Request, Response, ImageBitmap, MediaQueryList, MediaQueryListEvent,
