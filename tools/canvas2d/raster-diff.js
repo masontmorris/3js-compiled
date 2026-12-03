@@ -1,7 +1,8 @@
 // Draws folio's canvases with the host's canvas 2D, headless, and compares each with Edge's PNG of the same canvas
 // from the rasterizer spike, inside the page: the mean RGBA difference as a fraction of full scale and the share
 // of pixels where a channel differs by more than 2 of 255. It needs no GPU.
-//   host --headless 1 --entry tools/canvas2d/raster-diff.js --hash refs=<file URL of the spike's edge folder>/
+//   host --headless 1 --entry tools/canvas2d/raster-diff.js --content-root <dir> --hash refs=<file URL of the spike's edge folder>/
+// Use a content root containing both the repository and the reference folder.
 import { FOLIO_CANVASES, TEXT_CANVAS_VARIANTS } from '../../examples/canvas2d/src/folio-canvases.js';
 
 const refs = new URLSearchParams(location.hash.slice(1)).get('refs');

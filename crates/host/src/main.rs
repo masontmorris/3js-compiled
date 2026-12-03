@@ -51,6 +51,7 @@ impl JitPolicy {
 
 struct Options {
     entry: String,
+    content_root: Option<PathBuf>,
     scene: Option<String>,
     script: Option<PathBuf>,
     record: Option<PathBuf>,
@@ -68,6 +69,7 @@ struct Options {
 fn options() -> Result<Options> {
     let mut args = std::env::args().skip(1);
     let mut entry = None;
+    let mut content_root = None;
     let mut scene = None;
     let mut script = None;
     let mut record = None;
@@ -83,6 +85,13 @@ fn options() -> Result<Options> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--entry" => entry = Some(args.next().context("--entry needs a path")?),
+            "--content-root" => {
+                content_root = Some(
+                    args.next()
+                        .context("--content-root needs a directory")?
+                        .into(),
+                );
+            }
             "--scene" => scene = Some(args.next().context("--scene needs a name")?),
             "--storage" => storage = Some(args.next().context("--storage needs a file")?.into()),
             "--hash" => hash = args.next().context("--hash needs a fragment")?,
@@ -132,6 +141,7 @@ fn options() -> Result<Options> {
     });
     Ok(Options {
         entry,
+        content_root,
         scene,
         script,
         record,
@@ -273,6 +283,7 @@ fn headless(options: &Options, frames: u32) -> Result<()> {
     let _entered = runtime.enter();
     let log: Log = Rc::new(RefCell::new(File::create("host.log")?));
     let page = Page {
+        content_root: options.content_root.clone(),
         hash: options.hash.clone(),
         ..Page::default()
     };
@@ -367,6 +378,7 @@ fn run(options: &Options, steps: &[Step], log_file: &Log) -> Result<()> {
         .and_then(|display| display.get_mode())
         .map_or((1920, 1080), |mode| (mode.w as u32, mode.h as u32));
     let page = Page {
+        content_root: options.content_root.clone(),
         hash: options.hash.clone(),
         storage: options.storage.clone(),
         ratio,

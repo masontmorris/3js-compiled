@@ -2,6 +2,7 @@
 //! `packages/three-native/src/platform`, which the host serves as `threejsc:/platform/`, and the ops they
 //! call to read files, decode images and persist `localStorage`.
 
+pub mod content_root;
 pub mod events;
 pub mod gamepads;
 pub mod images;
@@ -10,11 +11,14 @@ pub mod storage;
 use deno_core::{
     FastString, FsModuleLoader, JsBuffer, ModuleLoadOptions, ModuleLoadReferrer,
     ModuleLoadResponse, ModuleLoader, ModuleResolveResponse, ModuleSource, ModuleSourceCode,
-    ModuleSpecifier, ModuleType, OpState, ResolutionKind, ToJsBuffer, op2, resolve_import,
+    ModuleSpecifier, ModuleType, OpState, RequestedModuleType, ResolutionKind, ToJsBuffer, op2,
+    resolve_import, url::Url,
 };
 use deno_error::JsErrorBox;
 use serde::Serialize;
-use std::rc::Rc;
+use std::{cell::RefCell, io::ErrorKind, path::Path, rc::Rc};
+
+use content_root::{ContentRoot, Denied};
 
 /// The module that installs the shims, which the host evaluates before the entry module.
 pub const ENTRY: &str = "threejsc:/platform/index.js";
@@ -45,17 +49,11 @@ const MODULES: &[(&str, &str)] = modules!(
 );
 
 /// Loads the platform modules from the host binary and every other module from the file system.
-pub struct Loader(FsModuleLoader);
+pub struct Loader(ContentRoot);
 
 impl Loader {
-    pub fn new() -> Self {
-        Self(FsModuleLoader)
-    }
-}
-
-impl Default for Loader {
-    fn default() -> Self {
-        Self::new()
+    pub fn new(root: ContentRoot) -> Self {
+        Self(root)
     }
 }
 
@@ -75,8 +73,16 @@ impl ModuleLoader for Loader {
         referrer: Option<&ModuleLoadReferrer>,
         options: ModuleLoadOptions,
     ) -> ModuleLoadResponse {
-        if specifier.scheme() != "threejsc" {
-            return self.0.load(specifier, referrer, options);
+        match specifier.scheme() {
+            "file" => {
+                let specifier = specifier.clone();
+                let root = self.0.clone();
+                return ModuleLoadResponse::Async(Box::pin(async move {
+                    load_file_module(&root, &specifier, options.requested_module_type)
+                }));
+            }
+            "threejsc" => {}
+            _ => return FsModuleLoader.load(specifier, referrer, options),
         }
         let name = specifier.path().strip_prefix("/platform/").unwrap_or("");
         ModuleLoadResponse::Sync(
@@ -94,6 +100,48 @@ impl ModuleLoader for Loader {
                 .ok_or_else(|| JsErrorBox::type_error(format!("No platform module {specifier}"))),
         )
     }
+}
+
+fn load_file_module(
+    root: &ContentRoot,
+    specifier: &ModuleSpecifier,
+    requested: RequestedModuleType,
+) -> Result<ModuleSource, JsErrorBox> {
+    let path = specifier
+        .to_file_path()
+        .map_err(|()| JsErrorBox::type_error(format!("Invalid local module URL: {specifier}")))?;
+    let canonical = root
+        .check(&path)
+        .map_err(|error| JsErrorBox::type_error(format!("Cannot load {specifier}: {error}")))?;
+    let module_type = match path.extension().map(|ext| ext.to_ascii_lowercase()) {
+        Some(ext) if ext == "json" => ModuleType::Json,
+        Some(ext) if ext == "wasm" => ModuleType::Wasm,
+        Some(_) => match &requested {
+            RequestedModuleType::Other(ty) => ModuleType::Other(ty.clone()),
+            RequestedModuleType::Text => ModuleType::Text,
+            RequestedModuleType::Bytes => ModuleType::Bytes,
+            _ => ModuleType::JavaScript,
+        },
+        None => ModuleType::JavaScript,
+    };
+    if requested == RequestedModuleType::Json && module_type != ModuleType::Json {
+        return Err(JsErrorBox::type_error(format!(
+            "Expected a JSON module, but identified a {module_type} module.\n  Specifier: {specifier}"
+        )));
+    }
+    if module_type == ModuleType::Json && requested != RequestedModuleType::Json {
+        return Err(JsErrorBox::generic(
+            "Attempted to load JSON module without specifying \"type\": \"json\" attribute in the import statement.",
+        ));
+    }
+    let code = std::fs::read(canonical)
+        .map_err(|error| JsErrorBox::generic(format!("Cannot load {specifier}: {error}")))?;
+    Ok(ModuleSource::new(
+        module_type,
+        ModuleSourceCode::Bytes(code.into_boxed_slice().into()),
+        specifier,
+        None,
+    ))
 }
 
 #[derive(Serialize)]
@@ -127,11 +175,19 @@ async fn op_image_decode(#[buffer] bytes: JsBuffer, convert: bool) -> Result<Dec
 /// Reads a file on the blocking pool, or answers `null` when it does not exist.
 #[op2]
 #[serde]
-async fn op_read_file(#[string] path: String) -> Result<Option<ToJsBuffer>, JsErrorBox> {
-    match tokio::task::spawn_blocking(move || std::fs::read(path)).await {
+async fn op_read_file(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+) -> Result<Option<ToJsBuffer>, JsErrorBox> {
+    let root = state.borrow().borrow::<ContentRoot>().clone();
+    match tokio::task::spawn_blocking(move || {
+        std::fs::read(root.check(Path::new(&path))?).map_err(Denied::Io)
+    })
+    .await
+    {
         Ok(Ok(bytes)) => Ok(Some(bytes.into())),
-        Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Ok(Err(error)) => Err(JsErrorBox::generic(error.to_string())),
+        Ok(Err(Denied::Io(error))) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Ok(Err(error)) => Err(JsErrorBox::type_error(error.to_string())),
         Err(error) => Err(JsErrorBox::generic(error.to_string())),
     }
 }
@@ -155,12 +211,18 @@ fn op_random_fill(#[buffer] bytes: &mut [u8]) -> Result<(), JsErrorBox> {
 /// Opens an http or https URL in the default browser.
 #[op2(fast)]
 fn op_open_url(#[string] url: &str) -> Result<(), JsErrorBox> {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err(JsErrorBox::type_error(format!(
-            "not an http or https URL: {url}"
-        )));
-    }
-    sdl3::url::open_url(url).map_err(|error| JsErrorBox::generic(error.to_string()))
+    let url = browser_url(url)?;
+    sdl3::url::open_url(url.as_str()).map_err(|error| JsErrorBox::generic(error.to_string()))
+}
+
+fn browser_url(input: &str) -> Result<Url, JsErrorBox> {
+    Url::parse(input)
+        .ok()
+        .filter(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.host_str().is_some_and(|host| !host.is_empty())
+        })
+        .ok_or_else(|| JsErrorBox::type_error("not an http or https URL with a host"))
 }
 
 fn change(state: &OpState, change: storage::Change) {
@@ -195,3 +257,29 @@ deno_core::extension!(
     ]
 );
 pub use platform_ext as extension;
+
+#[cfg(test)]
+mod tests {
+    use super::browser_url;
+
+    #[test]
+    fn browser_launch_only_accepts_parsed_web_urls() {
+        assert_eq!(
+            browser_url("HTTPS://Example.COM/a b").unwrap().as_str(),
+            "https://example.com/a%20b"
+        );
+        assert!(browser_url("http://localhost:8080/").is_ok());
+        for url in [
+            "",
+            "/relative",
+            "https://",
+            "http://?",
+            "https://exa mple.com/",
+            "file:///tmp/test",
+            "javascript:alert(1)",
+            "data:text/plain,hello",
+        ] {
+            assert!(browser_url(url).is_err(), "{url}");
+        }
+    }
+}

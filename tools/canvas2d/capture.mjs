@@ -4,7 +4,7 @@
 // captures, a difference image and each side's `R` lines. Both sides use the GPU, so run it under the lease.
 //   node tools/canvas2d/capture.mjs --scene <name> --out <dir> [--frames 10] [--host <host.exe>] [--region x,y,w,h]...
 import { spawn } from 'node:child_process';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { PNG } from 'pngjs';
@@ -18,7 +18,6 @@ const frames = Number(option('--frames', '10'));
 const host = resolve(option('--host', process.env.THREEJSC_HOST ?? 'target/release/host.exe'));
 const regions = args.flatMap((arg, i) => (arg === '--region' ? [args[i + 1].split(',').map(Number)] : []));
 await mkdir(out, { recursive: true });
-const pallyNative = pathToFileURL(join(FOLIO, 'static/fonts/')).href;
 
 async function runEdge() {
   return withEdge(async (page, origin) => {
@@ -39,11 +38,20 @@ async function runNative() {
   await mkdir(dir, { recursive: true });
   const script = join(dir, 'steps.json');
   await writeFile(script, JSON.stringify([{ type: 'wait_for', expression: "(() => { if (globalThis.__sceneError) throw new Error(String(globalThis.__sceneError)); return !!globalThis.__sceneReady; })()", timeout_frames: 6000 }, { type: 'wait', frames }, { type: 'capture', path: join(out, `native-${scene}.png`) }, { type: 'wait', frames: 2 }, { type: 'close' }]));
-  const child = spawn(host, ['--entry', resolve('examples/canvas2d/index.js'), '--scene', scene, '--hash', `pally=${pallyNative}`, '--script', script], { cwd: dir, stdio: 'inherit' });
-  const timer = setTimeout(() => child.kill(), 300_000);
-  const code = await new Promise(done => child.on('exit', done));
-  clearTimeout(timer);
-  if (code !== 0) throw new Error(`host exited with ${code}`);
+  const fonts = await mkdtemp(resolve('.threejsc-canvas2d-fonts-'));
+  try {
+    for (const name of ['Pally-Regular.ttf', 'Pally-Medium.ttf', 'Pally-Bold.ttf']) {
+      await copyFile(join(FOLIO, 'static/fonts', name), join(fonts, name));
+    }
+    const pallyNative = pathToFileURL(fonts).href + '/';
+    const child = spawn(host, ['--entry', resolve('examples/canvas2d/index.js'), '--content-root', resolve('.'), '--scene', scene, '--hash', `pally=${pallyNative}`, '--script', script], { cwd: dir, stdio: 'inherit' });
+    const timer = setTimeout(() => child.kill(), 300_000);
+    const code = await new Promise(done => child.on('exit', done));
+    clearTimeout(timer);
+    if (code !== 0) throw new Error(`host exited with ${code}`);
+  } finally {
+    await rm(fonts, { recursive: true, force: true });
+  }
   const log = await readFile(join(dir, 'host.log'), 'utf8');
   return log.split(/\r?\n/).filter(line => line.startsWith('R ') || /error|not implemented/i.test(line));
 }
