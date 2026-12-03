@@ -291,11 +291,17 @@ installWorkers();
 // turns it into an error that stops the game. rejectionhandled, for a rejection handled later, is not implemented.
 Deno.core.setUnhandledPromiseRejectionHandler((promise, reason) => {
   const event = events.trusted(new events.PromiseRejectionEvent('unhandledrejection', { promise, reason, cancelable: true }));
-  try { window.dispatchEvent(event); } catch (error) { console.error(error?.stack ?? String(error)); }
+  try { window.dispatchEvent(event); } catch (error) {
+    const text = error?.stack ?? String(error);
+    console.error(text);
+    ops.op_uncaught_error?.(text);
+  }
   if (!event.defaultPrevented) {
     let text;
     try { text = reason instanceof Error ? reason.stack ?? String(reason) : String(reason); } catch { text = 'exception'; }
-    console.error(`Uncaught (in promise) ${text}`);
+    const message = `Uncaught (in promise) ${text}`;
+    console.error(message);
+    ops.op_uncaught_error?.(message);
   }
   return true;
 });
