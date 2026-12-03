@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CookieJar, Crypto, evaluateMedia, openWindow } from '../src/platform/window.js';
+import { CookieJar, Crypto, openWindow } from '../src/platform/window.js';
+import { evaluateMedia } from '../src/platform/media.js';
 
 test('cookies keep Edge 157 order, attributes and serialization', () => {
   let now = 1_000_000;
@@ -63,7 +64,7 @@ test('window.open sends http and https URLs to the default browser and returns n
 });
 
 test('MediaQueryList.media serializes as Edge 157 does', async () => {
-  const { serializeMedia } = await import('../src/platform/window.js');
+  const { serializeMedia } = await import('../src/platform/media.js');
   const expected = {
     '(MIN-WIDTH:100PX)': '(min-width: 100px)', '(min-width:100px) and (max-width : 200px)': '(min-width: 100px) and (max-width: 200px)',
     'screen  and (orientation:landscape)': 'screen and (orientation: landscape)', '(min-aspect-ratio: 3/2)': '(min-aspect-ratio: 3 / 2)',

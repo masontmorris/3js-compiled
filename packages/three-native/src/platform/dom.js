@@ -7,7 +7,7 @@ import { queueAttribute, queueCharacterData, queueChildList } from './observers.
 import { CanvasRenderingContext2D, CONTEXT_2D, FontFaceSet, RESIZE, parseColor, parseFont } from './canvas2d.js';
 import { parseMarkup, VOID } from './dom-markup.js';
 import { layoutOverlay, overlayHit, viewport } from './overlay-layout.js';
-import { evaluateMedia } from './window.js';
+import { evaluateMedia } from './media.js';
 
 const ATTRIBUTES = Symbol('attributes');
 const CHILDREN = Symbol('children');
@@ -371,7 +371,7 @@ function parseStylesheet(text, media = []) {
 function* styleRules(document) {
   const view = document.defaultView;
   const env = { width: view?.innerWidth ?? 0, height: view?.innerHeight ?? 0, ratio: view?.devicePixelRatio ?? 1 };
-  const matches = query => evaluateMedia(query, env);
+  const matches = query => evaluateMedia(query, env, logOnce);
   for (const node of descendants(document)) {
     let text;
     if (node.localName === 'style') text = node.textContent;

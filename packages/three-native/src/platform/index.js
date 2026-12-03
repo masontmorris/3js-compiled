@@ -9,7 +9,8 @@ import { URL, URLSearchParams, Blob, File, Headers, Request, Response, fetch, HT
 import { AbortController, AbortSignal } from './abort.js';
 import { EVENT_HANDLERS } from './dom-methods.js';
 import { CanvasGradient, CanvasRenderingContext2D, FontFace, FontFaceSet, FontFaceSetLoadEvent, ImageData, OffscreenCanvas, Path2D, TextMetrics, setCanvasHost } from './canvas2d.js';
-import { CookieJar, Crypto, QuotaExceededError, atob, btoa, evaluateMedia as evaluate, openWindow, serializeMedia } from './window.js';
+import { CookieJar, Crypto, QuotaExceededError, atob, btoa, openWindow } from './window.js';
+import { evaluateMedia as evaluate, serializeMedia } from './media.js';
 import { DOMMatrix, DOMMatrixReadOnly, DOMPoint, DOMPointReadOnly, DOMRect, DOMRectReadOnly } from './geometry.js';
 import { MutationObserver, MutationRecord, NodeList, IntersectionObserver, IntersectionObserverEntry, updateIntersections } from './observers.js';
 import * as audio from './audio.js';
@@ -181,7 +182,7 @@ audio.setAudioHost({
   analyser: flushed((id, kind, array) => ops.op_audio_analyser(id, kind, view(array))),
 });
 // Media queries over the window's size and pixel ratio, with Edge's answers for a desktop with a mouse.
-const evaluateMedia = query => evaluate(query, { width: window.innerWidth, height: window.innerHeight, ratio: window.devicePixelRatio });
+const evaluateMedia = query => evaluate(query, { width: window.innerWidth, height: window.innerHeight, ratio: window.devicePixelRatio }, logOnce);
 // A list's `matches` reads the window as it is. A list with a change listener is watched, which keeps it alive as a
 // listener does in Edge, and gets a change event when its result flips on a resize.
 const watched = new Map();

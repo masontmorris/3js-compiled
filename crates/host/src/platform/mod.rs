@@ -42,6 +42,7 @@ const MODULES: &[(&str, &str)] = modules!(
     "images.js",
     "abort.js",
     "window.js",
+    "media.js",
     "navigation.js",
     "geometry.js",
     "observers.js",
