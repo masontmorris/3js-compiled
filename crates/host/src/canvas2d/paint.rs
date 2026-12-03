@@ -160,7 +160,16 @@ impl From<&StrokeStyle> for Stroke {
             && style.dash_offset.is_finite()
             && style.dash.iter().all(|&length| length >= 0.0)
         {
-            stroke.with_dashes(style.dash_offset, &style.dash)
+            let mut stroke = stroke.with_dashes(style.dash_offset, &style.dash);
+            if !matches!(style.cap, LineCap::Butt) {
+                for pair in stroke.dash_pattern.chunks_exact_mut(2) {
+                    if pair[0] == 0.0 && pair[1] > 0.0 {
+                        pair[0] = (pair[1] * 0.5).min(1e-6);
+                        pair[1] -= pair[0];
+                    }
+                }
+            }
+            stroke
         } else {
             stroke
         }
@@ -1209,6 +1218,62 @@ mod tests {
                     .collect::<Vec<_>>(),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn zero_length_dashes_draw_dots_with_round_or_square_caps() {
+        let mut painter = Painter::default();
+        let style = Style {
+            paint: Paint::Color {
+                rgba: [0.0, 0.0, 0.0, 1.0],
+            },
+            alpha: 1.0,
+            transform: IDENTITY,
+            clips: vec![],
+        };
+        let mut path = BezPath::new();
+        path.move_to((0.0, 2.0));
+        path.line_to((20.0, 2.0));
+        for (cap, expected) in [
+            (LineCap::Round, 255),
+            (LineCap::Square, 255),
+            (LineCap::Butt, 0),
+        ] {
+            let mut pixels = [0; 20 * 4 * 4];
+            let stroke = StrokeStyle {
+                width: 4.0,
+                miter_limit: 10.0,
+                join: LineJoin::Miter,
+                cap,
+                dash: vec![0.0, 8.0],
+                dash_offset: 0.0,
+            };
+            painter.stroke_path(
+                &mut surface(&mut pixels, 20, 4),
+                &style,
+                &path,
+                IDENTITY,
+                &stroke,
+            );
+            let row = &pixels.as_chunks::<4>().0[20..40];
+            for x in [0, 8, 16] {
+                assert_eq!(row[x][3], expected, "{cap:?} at x={x}");
+                assert_eq!(
+                    point_in_stroke(
+                        &path,
+                        IDENTITY,
+                        IDENTITY,
+                        Point::new(x as f64, 2.0),
+                        &stroke
+                    ),
+                    expected != 0,
+                    "{cap:?} hit at x={x}"
+                );
+            }
+            for x in [4, 12] {
+                assert_eq!(row[x][3], 0, "{cap:?} gap at x={x}");
+            }
         }
     }
 
