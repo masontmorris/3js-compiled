@@ -154,33 +154,44 @@ export function createOverlayPainter(document, submit, clear = () => {}) {
     if (canvas.height !== height) canvas.height = height;
     ctx.reset();
     ctx.scale(width / view.width, height / view.height);
-    for (const { element, text, computed, rect: { x, y, width, height } } of visible) {
+    for (const { element, text, computed, clip, rect: { x, y, width, height } } of visible) {
+      const clipped = clip && (x < clip.left || y < clip.top || x + width > clip.right || y + height > clip.bottom);
+      if (clipped) {
+        const left = Math.max(0, clip.left), top = Math.max(0, clip.top);
+        const right = Math.min(view.width, clip.right), bottom = Math.min(view.height, clip.bottom);
+        if (right <= left || bottom <= top || x >= right || y >= bottom || x + width <= left || y + height <= top) continue;
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(left, top, right - left, bottom - top);
+        ctx.clip();
+      }
       if (text) {
         ctx.fillStyle = computed.text.color;
         ctx.font = computed.font;
         ctx.textBaseline = 'middle';
         ctx.fillText(text, x, y + height / 2);
-        continue;
+      } else {
+        if (computed.background) {
+          ctx.fillStyle = computed.background;
+          ctx.fillRect(x, y, width, height);
+        }
+        const [top, right, bottom, left] = computed.borders;
+        const box = [x, y, width, height], paddingBox = inset(box, computed.borders);
+        const background = backgroundPixels(computed);
+        if (background) drawImage(ctx, background, paddingBox, box, computed.style, view, true);
+        if (computed.borderColor && (top || right || bottom || left)) {
+          ctx.fillStyle = computed.borderColor;
+          ctx.fillRect(x, y, width, top);
+          ctx.fillRect(x, y + height - bottom, width, bottom);
+          ctx.fillRect(x, y + top, left, height - top - bottom);
+          ctx.fillRect(x + width - right, y + top, right, height - top - bottom);
+        }
+        if (element.localName === 'img' && element[PIXELS]) {
+          const contentBox = inset(paddingBox, computed.padding);
+          drawImage(ctx, element[PIXELS], contentBox, contentBox, computed.style, view);
+        }
       }
-      if (computed.background) {
-        ctx.fillStyle = computed.background;
-        ctx.fillRect(x, y, width, height);
-      }
-      const [top, right, bottom, left] = computed.borders;
-      const box = [x, y, width, height], paddingBox = inset(box, computed.borders);
-      const background = backgroundPixels(computed);
-      if (background) drawImage(ctx, background, paddingBox, box, computed.style, view, true);
-      if (computed.borderColor && (top || right || bottom || left)) {
-        ctx.fillStyle = computed.borderColor;
-        ctx.fillRect(x, y, width, top);
-        ctx.fillRect(x, y + height - bottom, width, bottom);
-        ctx.fillRect(x, y + top, left, height - top - bottom);
-        ctx.fillRect(x + width - right, y + top, right, height - top - bottom);
-      }
-      if (element.localName === 'img' && element[PIXELS]) {
-        const contentBox = inset(paddingBox, computed.padding);
-        drawImage(ctx, element[PIXELS], contentBox, contentBox, computed.style, view);
-      }
+      if (clipped) ctx.restore();
     }
     submit(width, height, ctx.premultipliedPixels().data);
     previous = { ...current, pending };

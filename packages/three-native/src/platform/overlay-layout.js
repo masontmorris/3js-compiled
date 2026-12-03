@@ -1,5 +1,6 @@
 import { parseColor } from './canvas2d.js';
 import { cssImageURL, splitCssList } from './css-values.js';
+import { hasOverlayScroll, overlayScrollLayout, scrollAxes } from './overlay-scroll.js';
 
 export const OVERLAY_MEASURE = Symbol('overlayMeasure');
 const SKIP = new Set(['head', 'link', 'meta', 'script', 'style', 'template', 'title']);
@@ -138,7 +139,7 @@ function alignment(self, items) {
   return self && self !== 'auto' ? self : items || 'normal';
 }
 
-export function layoutOverlay(document, styleFor) {
+export function layoutOverlay(document, styleFor, measureScroll = false) {
   const view = viewport(document);
   const boxes = new Map();
   const canvases = new Set();
@@ -185,6 +186,8 @@ export function layoutOverlay(document, styleFor) {
       height ??= element.naturalHeight || 0;
     }
     const available = rect(0, 0, width ?? nonnegative(basis.width - horizontal), height ?? 0);
+    const maxHeight = (style.overflow || style.overflowY) && scrollAxes(style).y
+      ? length(style.maxHeight, basis.height, view) : null;
     const isFlex = flex(style);
     const columns = grid(style) ? tracks(style.gridTemplateColumns, available.width, computedStyle.columnGap, view) : [];
     const column = !isFlex || style.flexDirection.startsWith('column');
@@ -252,6 +255,7 @@ export function layoutOverlay(document, styleFor) {
     return box(contentWidth, contentHeight);
 
     function box(contentWidth, contentHeight) {
+      if (maxHeight !== null) contentHeight = Math.min(contentHeight, nonnegative(maxHeight - (borderBox ? vertical : 0)));
       const outerWidth = contentWidth + horizontal, outerHeight = contentHeight + vertical;
       return { element, computed: computedStyle, rect: rect(x.offset(outerWidth), y.offset(outerHeight), outerWidth, outerHeight),
         children, floating, shiftX, shiftY, containing: rect(borders[3], borders[0], outerWidth - borders[1] - borders[3], outerHeight - borders[0] - borders[2]) };
@@ -302,7 +306,14 @@ export function layoutOverlay(document, styleFor) {
       return 0;
     }
     const floating = positioned(style);
-    if (floating || relative(style) || flex(style) || grid(style) || element.localName === 'img' || cssImageURL(style.backgroundImage)) {
+    let boxed = floating || relative(style) || flex(style) || grid(style)
+      || element.localName === 'img' || cssImageURL(style.backgroundImage);
+    if (!boxed && element !== document.documentElement && element !== document.body
+        && (style.overflow || style.overflowX || style.overflowY)) {
+      const { x, y } = scrollAxes(style);
+      boxed = x || y;
+    }
+    if (boxed) {
       const box = size(element, view, { width: !floating && style.display !== 'inline-flex' && style.display !== 'inline-grid' });
       place(box, floating ? view : rect(view.x, y, view.width, view.height), view, layers);
       return floating ? 0 : box.rect.height;
@@ -314,7 +325,9 @@ export function layoutOverlay(document, styleFor) {
   }
   discover(document.documentElement, view.y);
   flatten(layers);
-  return { boxes, paintOrder, canvases };
+  const scrollports = measureScroll || hasOverlayScroll(document)
+    ? overlayScrollLayout(document, view, paintOrder, styleFor) : null;
+  return { boxes, paintOrder, canvases, scrollports };
 }
 
 export function overlayHit(document, x, y, styleFor) {
@@ -322,8 +335,9 @@ export function overlayHit(document, x, y, styleFor) {
   if (!(x >= 0 && x < view.width && y >= 0 && y < view.height)) return null;
   const { paintOrder, canvases } = layoutOverlay(document, styleFor);
   for (let i = paintOrder.length - 1; i >= 0; i--) {
-    const { element, computed, rect } = paintOrder[i];
+    const { element, computed, rect, clip } = paintOrder[i];
     if (element && computed.pointerEvents !== 'none' && computed.visibility === 'visible'
+        && (!clip || (x >= clip.left && x < clip.right && y >= clip.top && y < clip.bottom))
         && x >= rect.x && y >= rect.y && x < rect.x + rect.width && y < rect.y + rect.height) return element;
   }
   return canvases.size ? document.querySelectorAll('canvas').findLast(canvas => canvases.has(canvas)) ?? null : null;

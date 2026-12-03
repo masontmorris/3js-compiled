@@ -109,6 +109,25 @@ test('overlay reuses unchanged pixels and clears them when content disappears', 
   assert.equal(clears, 1);
 });
 
+test('scrolling invalidates the overlay and clips descendants to the scrollport', () => {
+  const document = new Document({ innerWidth: 60, innerHeight: 60 });
+  document.body.innerHTML = `<div id="port" style="position:fixed;left:5px;top:5px;width:20px;height:20px;overflow:auto">
+    <div style="width:60px;height:70px"></div>
+    <div id="target" style="position:absolute;left:10px;top:35px;width:20px;height:10px;background:red"></div>
+  </div>`;
+  let frames = 0;
+  const paint = createOverlayPainter(document, () => { frames++; });
+  paint();
+  assert.deepEqual(lastDraw().rect, [15, 40, 20, 10]);
+  document.getElementById('target').scrollIntoView();
+  document.getElementById('port').scrollLeft = 4;
+  paint();
+  assert.deepEqual(lastDraw().rect, [11, 5, 20, 10]);
+  assert.equal(lastDraw().style.clips.length, 1);
+  paint();
+  assert.equal(frames, 2);
+});
+
 test('an overlay with a CSS animation is repainted on unchanged frames', () => {
   const document = new Document({ innerWidth: 32, innerHeight: 24 });
   document.body.innerHTML = '<div style="position:fixed;inset:0;background:red;animation:pulse 1s infinite"></div>';
