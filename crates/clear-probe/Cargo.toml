@@ -1,0 +1,9 @@
+[package]
+name = "threejsc-clear-probe"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+deno_core = "0.413.0"
+tokio = { version = "1", features = ["rt"] }
