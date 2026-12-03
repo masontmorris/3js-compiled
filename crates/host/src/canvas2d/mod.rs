@@ -379,7 +379,12 @@ mod boundary_tests {
             .block_on(async {
                 let mut runtime = JsRuntime::new(RuntimeOptions {
                     extensions: vec![super::extension::init()],
-                    module_loader: Some(Rc::new(crate::platform::Loader::new())),
+                    module_loader: Some(Rc::new(crate::platform::Loader::new(
+                        crate::platform::content_root::ContentRoot::new(std::path::Path::new(
+                            env!("CARGO_MANIFEST_DIR"),
+                        ))
+                        .unwrap(),
+                    ))),
                     ..Default::default()
                 });
                 let module = runtime

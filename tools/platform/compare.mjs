@@ -120,7 +120,7 @@ async function runNative() {
   await writeFile(nativeScript, JSON.stringify(native));
   const dir = join(out, 'native');
   await mkdir(dir, { recursive: true });
-  const child = spawn(host, ['--entry', resolve(root, 'examples/platform/index.js'), '--scene', scene, '--script', nativeScript, '--log', 'host.log', ...extra], { cwd: dir, stdio: 'inherit' });
+  const child = spawn(host, ['--entry', resolve(root, 'examples/platform/index.js'), '--content-root', root, '--scene', scene, '--script', nativeScript, '--log', 'host.log', ...extra], { cwd: dir, stdio: 'inherit' });
   const timer = setTimeout(() => child.kill(), 300_000);
   const code = await new Promise(done => child.on('exit', done));
   clearTimeout(timer);

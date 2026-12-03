@@ -22,6 +22,7 @@ use std::{
 use threejsc_clear_probe::{ClearColor, FRAME_CALLBACKS, clear_ext};
 use threejsc_gpu::{DecodeError, FrameBudget, FrameLimits};
 use threejsc_host::audio::{Audio, Recording};
+use threejsc_host::platform::content_root::ContentRoot;
 use threejsc_host::{canvas2d, platform, web_worker};
 
 pub type Log = Rc<RefCell<Option<File>>>;
@@ -82,6 +83,10 @@ fn op_navigate(
     let path = source
         .to_file_path()
         .map_err(|()| JsErrorBox::type_error("Location navigation requires a local module URL"))?;
+    let path = state
+        .borrow::<ContentRoot>()
+        .check(&path)
+        .map_err(|error| JsErrorBox::type_error(format!("Cannot navigate to {source}: {error}")))?;
     if !path.is_file() {
         return Err(JsErrorBox::type_error(format!(
             "No local entry module at {source}"
@@ -392,6 +397,7 @@ pub struct Game<'a> {
 }
 
 struct WindowState {
+    content_root: ContentRoot,
     log: Log,
     storage: Option<Rc<platform::storage::Store>>,
     cookies: Option<Rc<platform::storage::Store>>,
@@ -411,6 +417,7 @@ struct WindowState {
 /// What the page's platform shims start from: `location.hash`, the `localStorage` file, the window's device
 /// pixel ratio and the screen size in CSS pixels. A page with no storage file keeps `localStorage` in memory.
 pub struct Page {
+    pub content_root: Option<PathBuf>,
     pub hash: String,
     pub storage: Option<PathBuf>,
     pub ratio: f64,
@@ -421,6 +428,7 @@ pub struct Page {
 impl Default for Page {
     fn default() -> Self {
         Self {
+            content_root: None,
             hash: String::new(),
             storage: None,
             ratio: 1.0,
@@ -445,7 +453,11 @@ impl<'a> Game<'a> {
         size: (u32, u32),
         adapter: Option<(&wgpu::Limits, wgpu::Features)>,
     ) -> Result<Self> {
-        Self::open(entry, log, runtime, scene, size, adapter, &Page::default())
+        let page = Page {
+            content_root: Some(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))),
+            ..Page::default()
+        };
+        Self::open(entry, log, runtime, scene, size, adapter, &page)
     }
     /// Starts `entry` in a window of `width` by `height` CSS pixels.
     pub fn open(
@@ -457,6 +469,20 @@ impl<'a> Game<'a> {
         adapter: Option<(&wgpu::Limits, wgpu::Features)>,
         page: &Page,
     ) -> Result<Self> {
+        let source = deno_core::resolve_path(entry, &std::env::current_dir()?)?;
+        let path = source
+            .to_file_path()
+            .map_err(|()| anyhow::anyhow!("Invalid entry module path: {entry}"))?;
+        let dir = page
+            .content_root
+            .as_deref()
+            .or_else(|| path.parent())
+            .context("entry module has no containing directory")?;
+        let content_root = ContentRoot::new(dir)
+            .with_context(|| format!("Invalid content root {}", dir.display()))?;
+        content_root
+            .check(&path)
+            .with_context(|| format!("Cannot load entry module {entry}"))?;
         let mut audio = page.audio.clone();
         let audio_log = Rc::clone(&log);
         audio.log = Some(Rc::new(move |message: String| {
@@ -466,6 +492,7 @@ impl<'a> Game<'a> {
             eprintln!("{message}");
         }));
         let mut window = WindowState {
+            content_root,
             log,
             storage: None,
             cookies: None,
@@ -512,7 +539,6 @@ impl<'a> Game<'a> {
                 cookies = serde_json::from_str(saved).unwrap_or(cookies);
             }
         }
-        let source = deno_core::resolve_path(entry, &std::env::current_dir()?)?;
         let mut href = source.clone();
         href.set_fragment((!page.hash.is_empty()).then_some(page.hash.trim_start_matches('#')));
         let (js, evaluation) =
@@ -539,7 +565,7 @@ impl<'a> Game<'a> {
     ) -> Result<(JsRuntime, Evaluation)> {
         let _entered = runtime.enter();
         let mut js = JsRuntime::new(RuntimeOptions {
-            module_loader: Some(Rc::new(platform::Loader::new())),
+            module_loader: Some(Rc::new(platform::Loader::new(window.content_root.clone()))),
             extensions: vec![
                 host_ext::init(),
                 clear_ext::init(),
@@ -550,6 +576,7 @@ impl<'a> Game<'a> {
             ],
             ..Default::default()
         });
+        js.op_state().borrow_mut().put(window.content_root.clone());
         if let Some(store) = &window.storage {
             js.op_state().borrow_mut().put(Rc::clone(store));
         }

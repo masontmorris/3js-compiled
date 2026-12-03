@@ -7,7 +7,7 @@
 // window, so run it under the GPU lease.
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { writeWav } from './wav.mjs';
 
@@ -22,6 +22,14 @@ const frames = Number(option('frames', '3000'));
 const [mode, ...rest] = args;
 const main = import.meta.url === pathToFileURL(process.argv[1]).href;
 const repo = resolve('.');
+
+function referenceRoot(path) {
+  for (let root = repo; ; root = dirname(root)) {
+    const fromRoot = relative(root, path);
+    if (!isAbsolute(fromRoot) && fromRoot !== '..' && !fromRoot.startsWith(`..${sep}`)) return root;
+    if (dirname(root) === root) throw new Error('Copy the Edge references onto the repository drive before comparing them');
+  }
+}
 
 // Runs the host on `entry` in `out` and answers host.log once it exits. `steps` run after `frames` frames, then the
 // host closes.
@@ -50,8 +58,9 @@ if (!main) {
   // imported by lanes.mjs
 } else if (mode === 'graphs') {
   const [edgeDir, out] = rest;
-  const hash = new URLSearchParams({ ref: pathToFileURL(resolve(edgeDir)).href, filter, dump }).toString();
-  const log = await runHost('examples/audio/graphs.js', hash, resolve(out));
+  const refs = resolve(edgeDir);
+  const hash = new URLSearchParams({ ref: pathToFileURL(refs).href, filter, dump }).toString();
+  const log = await runHost('examples/audio/graphs.js', hash, resolve(out), { args: ['--content-root', referenceRoot(refs)] });
   if (!log.includes('AUDIO-PARITY-DONE')) throw new Error(`host.mjs: graphs.js did not finish within ${frames} frames`);
   const rows = lines(log, 'AUDIO-PARITY').map(line => JSON.parse(line));
   writeFileSync(join(out, 'report.json'), `${JSON.stringify(rows, null, 1)}\n`);
@@ -67,7 +76,7 @@ if (!main) {
   console.log(`host.log in ${resolve(out)}`);
 } else if (mode === 'scenarios') {
   const [out] = rest;
-  const log = await runHost('examples/audio/scenarios.js', new URLSearchParams({ filter }).toString(), resolve(out));
+  const log = await runHost('examples/audio/scenarios.js', new URLSearchParams({ filter }).toString(), resolve(out), { args: ['--content-root', repo] });
   if (!log.includes('AUDIO-SCENARIO-DONE')) throw new Error(`host.mjs: scenarios.js did not finish within ${frames} frames`);
   const host = Object.fromEntries(lines(log, 'AUDIO-SCENARIO').map(line => JSON.parse(line)).map(({ name, log }) => [name, log]));
   writeFileSync(join(out, 'scenarios.host.json'), `${JSON.stringify(host, null, 1)}\n`);

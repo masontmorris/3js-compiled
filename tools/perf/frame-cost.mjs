@@ -231,14 +231,15 @@ async function native(run, capture, baseline) {
   const dir = resolve(out, `native-${run}`);
   await rm(dir, { recursive: true, force: true });
   await mkdir(dir, { recursive: true });
-  await writeFile(resolve(dir, 'probe.js'), probe);
-  await writeFile(resolve(dir, 'entry.js'), `${probeConfig(true)}\nawait import(${JSON.stringify(pathToFileURL(resolve(dir, 'probe.js')).href)});\nawait import(${JSON.stringify(pathToFileURL(resolve(root, 'examples/scenes/index.js')).href)});\n`);
+  await writeFile(resolve(nativeEntryDir, 'probe.js'), probe);
+  const entry = resolve(nativeEntryDir, 'entry.js');
+  await writeFile(entry, `${probeConfig(true)}\nawait import('./probe.js');\nawait import(${JSON.stringify(pathToFileURL(resolve(root, 'examples/scenes/index.js')).href)});\n`);
   await writeFile(resolve(dir, 'steps.json'), JSON.stringify([
     { type: 'resize', width: options.width, height: options.height },
     { type: 'wait', frames: options.warmup + options.frames + 30 },
     { type: 'close' },
   ]));
-  const child = spawn(options.host, ['--entry', resolve(dir, 'entry.js'), '--scene', options.scene, '--script', 'steps.json', '--vsync', 'off', '--log', 'host.log', '--frames-csv', 'frames.csv'], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(options.host, ['--entry', entry, '--content-root', root, '--scene', options.scene, '--script', 'steps.json', '--vsync', 'off', '--log', 'host.log', '--frames-csv', 'frames.csv'], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
   const mark = marks();
   child.stdout.resume();
   createInterface({ input: child.stderr }).on('line', line => mark.line(line));
@@ -260,6 +261,7 @@ const results = [];
 const counted = side => results.filter(result => result.side === side && result.counted);
 let unavailable = null;
 const sides = [[edge, 'msedge.exe'], [native, basename(options.host)]];
+const nativeEntryDir = await mkdtemp(resolve(root, '.threejsc-frame-cost-'));
 try {
   runs: for (let run = 1; run <= options.maxRuns && (counted('edge').length < options.runs || counted('native').length < options.runs); run++) {
     for (const [side, executable] of sides) {
@@ -293,6 +295,7 @@ try {
   sampler.stdin.end();
   gpu.kill();
   await new Promise(resolveClose => server.close(resolveClose));
+  await rm(nativeEntryDir, { recursive: true, force: true });
 }
 const summary = Object.fromEntries(['edge', 'native'].map(side => {
   const runs = counted(side);

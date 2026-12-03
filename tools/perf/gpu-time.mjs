@@ -198,13 +198,14 @@ async function native(run) {
   const dir = resolve(out, `native-${run}`);
   await rm(dir, { recursive: true, force: true });
   await mkdir(dir, { recursive: true });
-  await writeFile(resolve(dir, 'entry.js'), `${script(true)}\nglobalThis.__sceneName = ${JSON.stringify(options.scene)};\nawait import(${JSON.stringify(pathToFileURL(resolve(root, 'examples/scenes/index.js')).href)});\n`);
+  const entry = resolve(nativeEntryDir, 'entry.js');
+  await writeFile(entry, `${script(true)}\nglobalThis.__sceneName = ${JSON.stringify(options.scene)};\nawait import(${JSON.stringify(pathToFileURL(resolve(root, 'examples/scenes/index.js')).href)});\n`);
   await writeFile(resolve(dir, 'steps.json'), JSON.stringify([
     { type: 'resize', width: options.width, height: options.height },
     { type: 'wait', frames: options.warmup + options.frames + 120 },
     { type: 'close' },
   ]));
-  const child = spawn(options.host, ['--entry', resolve(dir, 'entry.js'), '--scene', options.scene, '--script', 'steps.json', '--vsync', options.vsync, '--log', 'host.log'], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(options.host, ['--entry', entry, '--content-root', root, '--scene', options.scene, '--script', 'steps.json', '--vsync', options.vsync, '--log', 'host.log'], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
   let measured = null;
   for (const stream of [child.stdout, child.stderr]) {
     createInterface({ input: stream }).on('line', line => {
@@ -228,6 +229,7 @@ async function native(run) {
 }
 
 const results = [];
+const nativeEntryDir = await mkdtemp(resolve(root, '.threejsc-gpu-time-'));
 try {
   for (let run = 1; run <= options.runs; run++) {
     for (const side of [edge, native]) {
@@ -241,6 +243,7 @@ try {
   cpu.kill();
   processes.kill();
   server.close();
+  await rm(nativeEntryDir, { recursive: true, force: true });
 }
 const verdict = { scene: options.scene, size: `${options.width}x${options.height}`, vsync: options.vsync, ...judge(results, options.margin) };
 for (const pair of verdict.pairs) console.log(`pair ${pair.run}: ${pair.counted ? 'counted' : `not counted, ${pair.reason}`}`);

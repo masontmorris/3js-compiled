@@ -31,7 +31,11 @@ fn host(
     args: &[&str],
 ) -> (ExitStatus, String) {
     std::fs::write(dir.join("steps.json"), steps.to_string()).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_host"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_host"));
+    if entry.starts_with(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests")) {
+        command.args(["--content-root", ROOT]);
+    }
+    let mut child = command
         .current_dir(dir)
         .arg("--entry")
         .arg(entry)

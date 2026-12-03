@@ -52,3 +52,11 @@ npm test
 ```
 
 To run an entry without a display or GPU, use `target/debug/host --headless 3 --entry examples/clear.js`. This runs the JavaScript but does not present frames. As on Windows, hosted CI skips the two [scheduler-sensitive timing tests](testing.md#continuous-integration).
+
+## Content root
+
+When an entry shares modules or assets with another directory, pass `--content-root <dir>`
+to set the permitted directory explicitly. Otherwise the entry's directory is used, regardless
+of the working directory. For example, when exploring the platform demo's cross-directory
+assets from the repository root, run `host --entry examples/platform/index.js --content-root .`.
+Relative values for `--entry` and `--content-root` resolve against the working directory.

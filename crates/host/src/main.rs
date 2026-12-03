@@ -52,6 +52,7 @@ impl JitPolicy {
 
 struct Options {
     entry: String,
+    content_root: Option<PathBuf>,
     scene: Option<String>,
     script: Option<PathBuf>,
     record: Option<PathBuf>,
@@ -74,6 +75,7 @@ fn options() -> Result<Options> {
 fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options> {
     let mut args = args.into_iter();
     let mut entry = None;
+    let mut content_root = None;
     let mut scene = None;
     let mut script = None;
     let mut record = None;
@@ -91,6 +93,13 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--entry" => entry = Some(args.next().context("--entry needs a path")?),
+            "--content-root" => {
+                content_root = Some(
+                    args.next()
+                        .context("--content-root needs a directory")?
+                        .into(),
+                );
+            }
             "--scene" => scene = Some(args.next().context("--scene needs a name")?),
             "--storage" => storage = Some(args.next().context("--storage needs a file")?.into()),
             "--hash" => hash = args.next().context("--hash needs a fragment")?,
@@ -147,6 +156,7 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options> {
     });
     Ok(Options {
         entry,
+        content_root,
         scene,
         script,
         record,
@@ -301,6 +311,7 @@ fn headless(options: &Options, frames: u32, gpu_frame_limits: FrameLimits) -> Re
     let _entered = runtime.enter();
     let log = open_log(options.log.as_deref())?;
     let page = Page {
+        content_root: options.content_root.clone(),
         hash: options.hash.clone(),
         gpu_frame_limits,
         ..Page::default()
@@ -427,6 +438,7 @@ fn run(
         .and_then(|display| display.get_mode())
         .map_or((1920, 1080), |mode| (mode.w as u32, mode.h as u32));
     let page = Page {
+        content_root: options.content_root.clone(),
         hash: options.hash.clone(),
         storage: options.storage.clone(),
         ratio,

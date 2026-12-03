@@ -66,6 +66,8 @@ target/debug/host --entry examples/clear.js --headless 257 --dump-clear-colors c
 
 Diagnostic files are opt-in: pass `--log <file>` to write the host log (for example `host.log`) and `--frames-csv <file>` to write per-frame timing rows in windowed runs (for example `frames.csv`). Other common flags include `--script <path>`, `--record <dir>`, `--vsync on|off`, `--jitless`, and `--print-v8-flags`. See [docs/testing.md](docs/testing.md) for scripted runs and capture tools.
 
+`host --entry <file>` allows JavaScript module imports, local asset reads, and local navigation within the entry file's directory. Files outside that directory are denied, including through symlinks. For trusted development setups that share assets across directories, pass `--content-root <dir>` to choose a containing directory for the entry and its dependencies. Choose the narrowest directory that contains the files your application needs. See [docs/build.md](docs/build.md) for more.
+
 ### Clear probe
 
 Run the standalone V8 probe from the workspace root (see [crates/clear-probe/README.md](crates/clear-probe/README.md)):
