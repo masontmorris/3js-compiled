@@ -217,9 +217,22 @@ impl Fonts {
             _ => 210,
         };
         let slant = if italic { 100 } else { 0 };
+        let found = self.fontconfig_match(family, &name, fc_weight, slant, generic);
+        found.or_else(|| self.family(alias?, weight, italic))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fontconfig_match(
+        &mut self,
+        family: &str,
+        name: &str,
+        weight: u32,
+        slant: u32,
+        generic: bool,
+    ) -> Option<FaceId> {
         let output = std::process::Command::new("fc-match")
             .args(["--format", "%{family}\n%{file}\n%{index}", "--"])
-            .arg(format!(":family={name}:weight={fc_weight}:slant={slant}"))
+            .arg(format!(":family={name}:weight={weight}:slant={slant}"))
             .output()
             .ok()?;
         if !output.status.success() {
@@ -230,15 +243,39 @@ impl Fonts {
         let matched = fields.next()?;
         let path = PathBuf::from(fields.next()?);
         let index = fields.next()?.parse().ok()?;
-        if generic
-            || matched
+        let matches = |family: &str| {
+            matched
                 .split(',')
                 .any(|name| name.eq_ignore_ascii_case(family))
+        };
+        if generic
+            || matches(family)
+            || Self::fontconfig_substitutes(name, weight, slant)
+                .is_some_and(|families| families.split(',').any(matches))
         {
             self.install_fontconfig_file(path, index)
         } else {
-            self.family(alias?, weight, italic)
+            None
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fontconfig_substitutes(name: &str, weight: u32, slant: u32) -> Option<String> {
+        // A second requested family separates preferred aliases from catch-all fallback families.
+        const MARKER: &str = "threejsc-fontconfig-family-boundary";
+        let output = std::process::Command::new("fc-pattern")
+            .args(["--config", "--format", "%{family}", "--"])
+            .arg(format!(
+                ":family={name},{MARKER}:weight={weight}:slant={slant}"
+            ))
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let mut families = String::from_utf8(output.stdout).ok()?;
+        families.truncate(families.find(&format!(",{MARKER}"))?);
+        Some(families)
     }
 
     #[cfg(target_os = "linux")]
@@ -285,6 +322,33 @@ impl Fonts {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fontconfig_alias_uses_configured_face_without_consuming_missing_families() {
+        let matched = std::process::Command::new("fc-match")
+            .args([
+                "--format",
+                "%{file}",
+                "--",
+                ":family=arial:weight=80:slant=0",
+            ])
+            .output()
+            .unwrap();
+        assert!(matched.status.success());
+        let path = String::from_utf8(matched.stdout).unwrap();
+        let expected = std::fs::read(&path).unwrap();
+        let mut fonts = Fonts::default();
+        let id = fonts.family("Arial", 400.0, false).unwrap();
+        assert!(
+            fonts.get(id).data.as_slice() == expected,
+            "expected Arial to resolve to {path}"
+        );
+        assert!(
+            fonts
+                .family("3js nonexistent test family", 400.0, false)
+                .is_none()
+        );
+    }
 
     #[test]
     fn fontconfig_named_instance_loads_its_variable_face() {
