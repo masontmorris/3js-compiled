@@ -2081,6 +2081,31 @@ mod tests {
     }
 
     #[test]
+    fn stock_three_webgpu_detects_the_adapter_and_submits_frames() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let _entered = runtime.enter();
+        let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/standard-webgpu.js");
+        let mut game = Game::new(entry, Default::default(), &runtime, None, (64, 32), None)?;
+        let mut draws = 0;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !game.condition("globalThis.webgpuRendered")? {
+            anyhow::ensure!(Instant::now() < deadline, "three.js did not render twice");
+            game.frame()?;
+            for stream in game.take_commands() {
+                let records = threejsc_gpu::decode(&stream)?.records;
+                if records.iter().any(|record| record.opcode == 30) {
+                    assert!(records.iter().any(|record| record.opcode == 26));
+                    draws += 1;
+                }
+            }
+        }
+        assert_eq!(draws, 2);
+        Ok(())
+    }
+
+    #[test]
     fn example_scenes_load_and_submit_frames() -> Result<()> {
         // Its scene build loads every core for seconds, so it waits for the real-time tests.
         let _timing = timing();

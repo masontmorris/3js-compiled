@@ -7,7 +7,7 @@ import { Storage, storageEntries } from './storage.js';
 import { URL, URLSearchParams, Blob, File, Headers, Request, Response, fetch, HTMLImageElement, ImageBitmap, createImageBitmap, imageConstructor, setHost } from './images.js';
 import { AbortController, AbortSignal } from './abort.js';
 import { EVENT_HANDLERS } from './dom-methods.js';
-import { CanvasGradient, CanvasRenderingContext2D, FontFace, FontFaceSet, FontFaceSetLoadEvent, ImageData, OffscreenCanvas, Path2D, TextMetrics, setCanvasHost } from './canvas2d.js';
+import { CanvasGradient, CanvasRenderingContext2D, FontFace, FontFaceSet, FontFaceSetLoadEvent, ImageData, OffscreenCanvas, Path2D, TextMetrics, setCanvasHost, setCanvasWebGPU } from './canvas2d.js';
 import { CookieJar, Crypto, QuotaExceededError, atob, btoa, evaluateMedia as evaluate, openWindow, serializeMedia } from './window.js';
 import { DOMMatrix, DOMMatrixReadOnly, DOMPoint, DOMPointReadOnly, DOMRect, DOMRectReadOnly } from './geometry.js';
 import { MutationObserver, MutationRecord, NodeList, IntersectionObserver, IntersectionObserverEntry, updateIntersections } from './observers.js';
@@ -16,12 +16,14 @@ import { XMLHttpRequest, ProgressEvent } from './xhr.js';
 import { createNavigation, HashChangeEvent, PopStateEvent } from './navigation.js';
 import { installWorkers } from './workers.js';
 import { createOverlayPainter } from './overlay-paint.js';
+import { createGPU, RecordingCanvasContext } from './webgpu.js';
 
 const ops = Deno.core.ops;
 const config = globalThis.__hostConfig;
 const window = globalThis;
 
 setLog(message => ops.op_log(message));
+setCanvasWebGPU(RecordingCanvasContext);
 events.setCheckpoint(() => ops.op_run_microtasks());
 globalThis.TextEncoder ??= class TextEncoder {
   get encoding() { return 'utf-8'; }
@@ -229,6 +231,7 @@ const navigator = {
   onLine: true,
   cookieEnabled: true,
   webdriver: false,
+  gpu: createGPU(globalThis.__gpuAdapterLimits, globalThis.__gpuAdapterFeatures),
   getGamepads: () => gamepads.getGamepads(),
 };
 const screen = {

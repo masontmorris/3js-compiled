@@ -49,6 +49,7 @@ const MODULES: &[(&str, &str)] = modules!(
     "xhr.js",
     "canvas2d.js",
     "canvas-path.js",
+    "webgpu.js",
     "workers.js",
     "worker_scope.js"
 );
@@ -89,20 +90,27 @@ impl ModuleLoader for Loader {
             "threejsc" => {}
             _ => return FsModuleLoader.load(specifier, referrer, options),
         }
-        let name = specifier.path().strip_prefix("/platform/").unwrap_or("");
+        let code = match specifier.path() {
+            "/commands.js" => Some(include_str!(
+                "../../../../packages/three-native/src/commands.js"
+            )),
+            path => path.strip_prefix("/platform/").and_then(|name| {
+                MODULES
+                    .iter()
+                    .find(|(module, _)| *module == name)
+                    .map(|(_, code)| *code)
+            }),
+        };
         ModuleLoadResponse::Sync(
-            MODULES
-                .iter()
-                .find(|(module, _)| *module == name)
-                .map(|(_, code)| {
-                    ModuleSource::new(
-                        ModuleType::JavaScript,
-                        ModuleSourceCode::String(FastString::from_static(code)),
-                        specifier,
-                        None,
-                    )
-                })
-                .ok_or_else(|| JsErrorBox::type_error(format!("No platform module {specifier}"))),
+            code.map(|code| {
+                ModuleSource::new(
+                    ModuleType::JavaScript,
+                    ModuleSourceCode::String(FastString::from_static(code)),
+                    specifier,
+                    None,
+                )
+            })
+            .ok_or_else(|| JsErrorBox::type_error(format!("No platform module {specifier}"))),
         )
     }
 }

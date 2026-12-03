@@ -11,7 +11,16 @@ export { Path2D } from './canvas-path.js';
 
 const PIXELS = Symbol.for('threejsc.pixels');
 export const CONTEXT_2D = Symbol('threejsc.context2d');
+export const CONTEXT_GPU = Symbol('threejsc.contextWebgpu');
 export const RESIZE = Symbol('threejsc.resize');
+
+let CanvasWebGPUContext;
+export function setCanvasWebGPU(Context) { CanvasWebGPUContext = Context; }
+
+export function webgpuContext(canvas) {
+  if (canvas[CONTEXT_2D] || !CanvasWebGPUContext) return null;
+  return canvas[CONTEXT_GPU] ??= new CanvasWebGPUContext(canvas);
+}
 
 let host = null;
 export function setCanvasHost(value) { host = value; }
@@ -406,14 +415,17 @@ export class CanvasGradient {
   }
 }
 
-// A canvas outside the document. Its 2D context draws into its own pixels, but nothing presents them.
+// A canvas outside the document. The host does not present its 2D pixels.
 export class OffscreenCanvas {
   constructor(width, height) {
     this.width = width >>> 0;
     this.height = height >>> 0;
-    logOnce('OffscreenCanvas is not implemented; its 2D context draws but nothing presents it');
   }
-  getContext(type) { return type === '2d' ? (this[CONTEXT_2D] ??= new CanvasRenderingContext2D(this)) : null; }
+  getContext(type) {
+    if (type === '2d') return this[CONTEXT_GPU] ? null : (this[CONTEXT_2D] ??= new CanvasRenderingContext2D(this));
+    if (type === 'webgpu') return webgpuContext(this);
+    return null;
+  }
   transferToImageBitmap() { logOnce('OffscreenCanvas.transferToImageBitmap is not implemented'); return null; }
   convertToBlob() {
     logOnce('OffscreenCanvas.convertToBlob is not implemented');
