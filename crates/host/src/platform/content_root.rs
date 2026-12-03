@@ -48,10 +48,9 @@ impl ContentRoot {
 
     pub fn check(&self, path: &Path) -> Result<PathBuf, Denied> {
         let path = normalize(path).ok_or(Denied::OutsideRoot)?;
-        let relative = path
-            .strip_prefix(&self.lexical)
-            .or_else(|_| path.strip_prefix(&self.canonical_lexical))
-            .map_err(|_| Denied::OutsideRoot)?;
+        let relative = strip_root(&path, &self.lexical)
+            .or_else(|| strip_root(&path, &self.canonical_lexical))
+            .ok_or(Denied::OutsideRoot)?;
         let candidate = self.canonical.join(relative);
         match fs::canonicalize(&candidate) {
             Ok(canonical) => self.inside(canonical),
@@ -79,6 +78,26 @@ impl ContentRoot {
             Err(Denied::OutsideRoot)
         }
     }
+}
+
+#[cfg(not(windows))]
+fn strip_root<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    path.strip_prefix(root).ok()
+}
+
+#[cfg(windows)]
+fn strip_root<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    let mut path = path.components();
+    for component in root.components() {
+        if !path
+            .next()?
+            .as_os_str()
+            .eq_ignore_ascii_case(component.as_os_str())
+        {
+            return None;
+        }
+    }
+    Some(path.as_path())
 }
 
 fn normalize(path: &Path) -> Option<PathBuf> {
@@ -156,6 +175,20 @@ mod tests {
             root.check(&dir.join("missing.txt")),
             Err(Denied::Io(error)) if error.kind() == io::ErrorKind::NotFound
         ));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn accepts_different_ascii_casing_of_the_root() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("Content");
+        fs::create_dir(&dir)?;
+        let file = dir.join("asset.txt");
+        fs::write(&file, "asset")?;
+        let root = ContentRoot::new(&dir)?;
+        let differently_cased = temp.path().join("cOnTeNt").join("asset.txt");
+        assert_eq!(root.check(&differently_cased)?, file.canonicalize()?);
         Ok(())
     }
 
