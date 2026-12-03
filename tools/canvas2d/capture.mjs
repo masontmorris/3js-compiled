@@ -41,7 +41,9 @@ async function runNative() {
   const fonts = await mkdtemp(resolve('.threejsc-canvas2d-fonts-'));
   try {
     for (const name of ['Pally-Regular.ttf', 'Pally-Medium.ttf', 'Pally-Bold.ttf']) {
-      await copyFile(join(FOLIO, 'static/fonts', name), join(fonts, name));
+      await copyFile(join(FOLIO, 'static/fonts', name), join(fonts, name)).catch(error => {
+        if (!['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) throw error;
+      });
     }
     const pallyNative = pathToFileURL(fonts).href + '/';
     const child = spawn(host, ['--entry', resolve('examples/canvas2d/index.js'), '--content-root', resolve('.'), '--scene', scene, '--hash', `pally=${pallyNative}`, '--script', script], { cwd: dir, stdio: 'inherit' });
