@@ -644,7 +644,11 @@ fn run(options: &Options, steps: &[Step], log_file: &Log) -> Result<()> {
             ratio = new_ratio;
             game.event(&json!({"type": "resize", "width": css_width, "height": css_height, "ratio": ratio}))?;
         }
+        let generation = game.generation();
         let clear = game.frame()?;
+        if game.generation() != generation {
+            gamepads.reset_snapshot();
+        }
         let captures = capture
             .into_iter()
             .chain(

@@ -126,6 +126,11 @@ impl Gamepads {
         self.pads.remove(&id);
     }
 
+    /// The next document needs the current state even if the hardware has not changed.
+    pub fn reset_snapshot(&mut self) {
+        self.last = json!([]);
+    }
+
     /// The `gamepads` input fact when any pad changed since the last one.
     pub fn snapshot(&mut self) -> Option<Value> {
         let pads: Vec<Value> = self
@@ -343,6 +348,10 @@ mod tests {
         poll(&mut pads)?;
         let fact = pads.snapshot().expect("the pad changed");
         assert_eq!(fact["pads"][1]["buttons"][7], 0.0);
+        assert_eq!(pads.snapshot(), None);
+        pads.reset_snapshot();
+        assert_eq!(pads.snapshot(), Some(fact));
+        assert_eq!(pads.snapshot(), None);
         Ok(())
     }
 }
