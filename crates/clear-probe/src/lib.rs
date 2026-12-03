@@ -1,5 +1,9 @@
 use deno_core::{JsRuntime, OpState, RuntimeOptions, extension, op2};
 
+mod clear_js;
+
+pub use clear_js::{ClearPresenter, ClearProbe, RecordingPresenter};
+
 pub const FRAME_CALLBACKS: &str = include_str!("frame-callbacks.js");
 
 pub struct ClearColor([f64; 4]);

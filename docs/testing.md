@@ -99,6 +99,21 @@ The recorder runs in Node, where no host answers three's pipeline error scopes, 
 
 `standard-shadow-off` records `standard-shadow` with the shadow map disabled (`tools/scenes/record.mjs --no-shadows`). It scores 0.00278 over the frame and 0.111 inside the shadow on both adapters, and the test asserts that it fails both bounds. Regenerate the Edge references with `tools/parity` after a scene change, and remeasure the bounds when the references or the software adapters change.
 
+## Embedded clear probe
+
+From the workspace root:
+
+```sh
+cargo run --locked -p threejsc-clear-probe -- --clear-js --frames 257
+cargo run --locked -p threejsc-clear-probe -- --jitless --clear-js --frames 257
+cargo test --locked -p threejsc-clear-probe
+bash crates/clear-probe/check-dependencies.sh
+```
+
+The probe embeds the unchanged `examples/clear.js` as a module and drives rAF with caller-supplied timestamps. Its recorder prints one RGBA line per present without a window or GPU. The tests start each V8 mode in a separate process in an empty directory, verify the color sequence and wrap, and require that no files are created there. CI tests the isolated package on Linux and native Windows MSVC and checks both dependency graphs.
+
+Desktop results do not validate GDKX. On Xbox, first deploy Microsoft's loose-file `SimpleDeviceAndSwapChain` sample, then run a deno_core Rust callback title in default and jitless modes. After those checks, let the title's frame loop tick the probe and a thin D3D12.x presenter display the resulting RGBA values.
+
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on every pull request and on each push to `main`, on GitHub's free `windows-latest` runners, because Windows is the first target. The `rust` job runs `cargo fmt --all --check`, then `npm ci`, because the host's tests bundle the example scenes with esbuild, then `cargo clippy --locked --workspace -- -D warnings`, `cargo test --locked --workspace`, `cargo test --locked -p threejsc-audio`, and the WARP replay. The workspace run builds the audio crate with its `output` feature, so the second run tests it on the no-output backend, where the device-change regressions run without a device. The last step sets `WGPU_BACKEND=dx12` and runs `cargo test --locked -p threejsc-gpu --lib --test replay -- --ignored --test-threads 1`, which replays the recorded scenes and fuzz streams on WARP, the software DX12 adapter. DX12 is the backend the host ships on (`crates/host/src/renderer.rs`). The `js` job runs `npm test` and `npm run check`, with naga-cli 30.0.1 and the Windows SDK's `dxc.exe`.
