@@ -1866,6 +1866,23 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         assert_eq!(game.generation(), 5);
+        let started = Instant::now();
+        for wav in ["audio.wav", "audio-2.wav"] {
+            let path = dir.join(wav);
+            loop {
+                if let Ok(bytes) = std::fs::read(&path)
+                    && bytes.len() > 68
+                    && bytes[4..8] == ((bytes.len() - 8) as u32).to_le_bytes()
+                {
+                    break;
+                }
+                assert!(
+                    started.elapsed().as_secs() < 10,
+                    "{wav} did not finalize while the window was still open"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
         drop(game);
         let audio = std::fs::read_to_string(&page.audio.csv)?;
         for (context, wav) in [("1,", "audio.wav"), ("2,", "audio-2.wav")] {

@@ -7,7 +7,8 @@ async function recordAudio() {
   const tone = context.createOscillator();
   tone.connect(context.destination);
   tone.start();
-  while (context.currentTime === 0) await new Promise(requestAnimationFrame);
+  const began = context.currentTime;
+  while (context.currentTime < began + 0.05) await new Promise(requestAnimationFrame);
 }
 
 const track = new URLSearchParams(location.search).get('track');

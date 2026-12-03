@@ -208,6 +208,12 @@ impl Audio {
     }
 }
 
+impl Drop for Audio {
+    fn drop(&mut self) {
+        self.graph.close_online_contexts();
+    }
+}
+
 fn audio(state: &mut OpState) -> &mut Audio {
     state.borrow_mut::<Audio>()
 }
