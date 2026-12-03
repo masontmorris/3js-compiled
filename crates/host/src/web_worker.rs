@@ -135,16 +135,21 @@ struct ObjectUrl<B> {
     mime: String,
 }
 
+struct StoredObjectUrl {
+    owner: u64,
+    blob: Arc<ObjectUrl<Vec<u8>>>,
+}
+
 #[derive(Default)]
 struct ObjectUrlRegistry {
     next: u64,
-    urls: HashMap<String, (u64, Arc<ObjectUrl<Vec<u8>>>)>,
+    urls: HashMap<String, StoredObjectUrl>,
     owners: HashMap<u64, HashSet<String>>,
 }
 
 impl ObjectUrlRegistry {
     fn revoke(&mut self, url: &str) {
-        if let Some((owner, _)) = self.urls.remove(url) {
+        if let Some(StoredObjectUrl { owner, .. }) = self.urls.remove(url) {
             self.owners.get_mut(&owner).unwrap().remove(url);
         }
     }
@@ -173,7 +178,13 @@ impl ObjectUrlOwner {
         if state.owners.contains_key(&self.id) {
             state.revoke(&url);
             state.owners.get_mut(&self.id).unwrap().insert(url.clone());
-            state.urls.insert(url, (self.id, blob));
+            state.urls.insert(
+                url,
+                StoredObjectUrl {
+                    owner: self.id,
+                    blob,
+                },
+            );
         }
     }
 
@@ -364,7 +375,7 @@ fn op_object_url_get(state: &mut OpState, #[string] url: &str) -> Option<ObjectU
         .unwrap()
         .urls
         .get(url)
-        .map(|(_, blob)| Arc::clone(blob))?;
+        .map(|entry| Arc::clone(&entry.blob))?;
     Some(ObjectUrl {
         bytes: blob.bytes.clone().into(),
         mime: blob.mime.clone(),
