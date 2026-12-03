@@ -1,5 +1,32 @@
 use deno_core::{JsRuntime, OpState, RuntimeOptions, extension, op2};
 
+pub const FRAME_CALLBACKS: &str = include_str!("frame-callbacks.js");
+
+pub struct ClearColor([f64; 4]);
+
+impl Default for ClearColor {
+    fn default() -> Self {
+        Self([0.0, 0.0, 0.0, 1.0])
+    }
+}
+
+impl ClearColor {
+    pub fn rgba(&self) -> [f64; 4] {
+        self.0
+    }
+}
+
+#[op2(fast)]
+fn op_clear(state: &mut OpState, r: f64, g: f64, b: f64, a: f64) {
+    state.borrow_mut::<ClearColor>().0 = [r, g, b, a];
+}
+
+extension!(
+    clear_ext,
+    ops = [op_clear],
+    state = |state| state.put(ClearColor::default())
+);
+
 #[derive(Default)]
 struct Callback(Option<i32>);
 

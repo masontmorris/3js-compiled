@@ -1,6 +1,4 @@
 const ops = Deno.core.ops;
-const callbacks = new Map();
-let nextFrame = 1;
 globalThis.window = globalThis;
 globalThis.self = globalThis;
 globalThis.devicePixelRatio = 1;
@@ -35,9 +33,6 @@ globalThis.TextDecoder ??= class TextDecoder {
 globalThis.performance = { now: () => ops.op_now() };
 globalThis.console = Object.fromEntries(["log", "info", "warn", "error", "debug"].map(level =>
   [level, (...args) => ops.op_log(args.map(arg => typeof arg === "string" ? arg : JSON.stringify(arg)).join(" "))]));
-globalThis.requestAnimationFrame = callback => { const id = nextFrame++; callbacks.set(id, callback); return id; };
-let running = null;
-globalThis.cancelAnimationFrame = id => { callbacks.delete(id); running?.delete(id); };
 // HTML's timers. Each frame begins with a turn of timer tasks, as a browser runs its tasks between renderings: each due
 // timer in order of deadline and then of setting, each with its promise jobs after it, until the frame is due. The game
 // thread starts a frame while the render thread still renders the one before, so the frame is due once the render
@@ -162,7 +157,6 @@ function runTimers(cap, shared, pacedAt, turn) {
 }
 // The page keeps frames and timers coming however long its entry module awaits, as a browser does.
 ops.op_host_alive();
-globalThis.setClearColor = (r, g, b, a = 1) => ops.op_clear(r, g, b, a);
 globalThis.submitGpuCommands = bytes => {
   if (!ops.op_gpu_submit(bytes)) throw new Error("Only one GPU command stream is allowed per frame");
 };
@@ -212,6 +206,8 @@ let shareLeft = 3.3;
 // Runs timers while the host waits for the render thread to catch up before it hands over the next frame: each timer as
 // it falls due, until the render thread has caught up, as a browser runs its tasks while it waits to render.
 globalThis.__hostIdle = () => runTimers(Infinity, -Infinity, -Infinity, false);
+const frameTimestamp = () => performance.now();
+const frameCheckpoint = () => ops.op_run_microtasks();
 // Runs the due timers and then the frame's callbacks, each with its promise jobs after it, as HTML does. At the end
 // of a frame whose callbacks submit no command stream, NativeBackend hands the host the recorded work that the page
 // awaits a response to.
@@ -227,14 +223,6 @@ globalThis.__hostFrame = () => {
   // The callbacks may submit a stream of their own after one the page submitted since the last frame.
   ops.op_gpu_carry();
   framesBegan = performance.now();
-  running = new Map(callbacks);
-  callbacks.clear();
-  const now = performance.now();
-  for (const [id, callback] of running) {
-    if (!running.has(id)) continue;
-    try { callback(now); } catch (error) { report(error); }
-    ops.op_run_microtasks();
-  }
-  running = null;
+  runAnimationFrameCallbacks(frameTimestamp, report, frameCheckpoint);
   if (!ops.op_gpu_submitted()) globalThis.__gpuFrameEnd?.();
 };
