@@ -181,7 +181,7 @@ export function layoutOverlay(document, styleFor) {
       else {
         child.rect.x += origin.x;
         child.rect.y += origin.y;
-        layer.push({ box: { ...child, computed: box.computed }, z: 0 });
+        layer.push({ box: { ...child, parent: box.element, computed: box.computed }, z: 0 });
       }
     }
   }
