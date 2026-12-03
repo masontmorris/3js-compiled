@@ -31,7 +31,7 @@ const loopback = spawn(loopbackExe, [captureName, String(captureSeconds), join(o
 const loopbackDone = new Promise(done => loopback.on('exit', code => done({ code, at: clock() })));
 const log = createWriteStream(join(out, 'host.log'));
 const errors = createWriteStream(join(out, 'host.err.log'));
-const host = spawn(hostExe, ['--entry', resolve('examples/audio/lane9.js'), '--script', join(out, 'steps.json'), '--audio-out', join(out, 'out.wav')], { cwd: out, stdio: ['ignore', 'pipe', 'pipe'] });
+const host = spawn(hostExe, ['--entry', resolve('examples/audio/lane9.js'), '--script', join(out, 'steps.json'), '--audio-out', join(out, 'out.wav'), '--frames-csv', 'frames.csv'], { cwd: out, stdio: ['ignore', 'pipe', 'pipe'] });
 host.stdout.pipe(log);
 host.stderr.pipe(errors);
 const hostDone = new Promise(done => host.on('exit', code => done({ code, at: clock() })));

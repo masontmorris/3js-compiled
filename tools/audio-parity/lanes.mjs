@@ -27,9 +27,9 @@ const lanes = {
   async lane1() {
     const capture = name => [{ type: 'capture', path: `${name}.png` }];
     for (const [side, exe] of [['base', baseHost], ['head', undefined]]) {
-      await runHost('examples/platform/index.js', '', at('lane1', side, 'platform'), { exe, frames: 60, steps: capture('platform'), audio: side === 'head', audioOut: false, args: ['--scene', 'texture'] });
+      await runHost('examples/platform/index.js', '', at('lane1', side, 'platform'), { exe, frames: 60, steps: capture('platform'), audio: side === 'head', audioOut: false, log: side === 'head', args: ['--scene', 'texture'] });
       for (const scene of ['basic-cube', 'materials', 'textures', 'standard-shadow', 'instancing', 'gltf', 'msaa', 'alpha']) {
-        await runHost('examples/scenes/index.js', '', at('lane1', side, scene), { exe, frames: 60, steps: capture(scene), audio: side === 'head', audioOut: false, args: ['--scene', scene] });
+        await runHost('examples/scenes/index.js', '', at('lane1', side, scene), { exe, frames: 60, steps: capture(scene), audio: side === 'head', audioOut: false, log: side === 'head', args: ['--scene', scene] });
       }
     }
   },

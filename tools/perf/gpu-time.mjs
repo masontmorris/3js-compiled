@@ -205,7 +205,7 @@ async function native(run) {
     { type: 'wait', frames: options.warmup + options.frames + 120 },
     { type: 'close' },
   ]));
-  const child = spawn(options.host, ['--entry', entry, '--content-root', root, '--scene', options.scene, '--script', 'steps.json', '--vsync', options.vsync], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(options.host, ['--entry', entry, '--content-root', root, '--scene', options.scene, '--script', 'steps.json', '--vsync', options.vsync, '--log', 'host.log'], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
   let measured = null;
   for (const stream of [child.stdout, child.stderr]) {
     createInterface({ input: stream }).on('line', line => {

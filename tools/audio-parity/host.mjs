@@ -6,7 +6,7 @@
 // device `--audio-device` names, Steam Streaming Speakers by default, and never to the default output. It needs the
 // window, so run it under the GPU lease.
 import { spawn } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { writeWav } from './wav.mjs';
@@ -33,17 +33,22 @@ function referenceRoot(path) {
 
 // Runs the host on `entry` in `out` and answers host.log once it exits. `steps` run after `frames` frames, then the
 // host closes.
-export function runHost(entry, hash, out, { exe = hostExe, frames: count = frames, steps = [], args: extra = [], audio = true, audioOut = true, timeoutMs = 300_000 } = {}) {
+export function runHost(entry, hash, out, { exe = hostExe, frames: count = frames, steps = [], args: extra = [], audio = true, audioOut = true, log = true, timeoutMs = 300_000 } = {}) {
   mkdirSync(out, { recursive: true });
   const script = join(out, 'steps.json');
   writeFileSync(script, JSON.stringify([{ type: 'wait', frames: count }, ...steps, { type: 'close' }]));
-  // The base host has no audio, so it takes neither audio flag.
-  const args = ['--entry', join(repo, entry), '--hash', hash, '--script', script, ...(audio ? ['--audio-device', device] : []), ...(audio && audioOut ? ['--audio-out', join(out, 'out.wav')] : []), ...extra];
+  // The base host predates the audio and --log flags, so lane 1 omits them when running it.
+  const args = ['--entry', join(repo, entry), '--hash', hash, '--script', script, ...(log ? ['--log', 'host.log'] : []), ...(audio ? ['--audio-device', device] : []), ...(audio && audioOut ? ['--audio-out', join(out, 'out.wav')] : []), ...extra];
   return new Promise((done, fail) => {
     const child = spawn(exe, args, { cwd: out, stdio: ['ignore', 'ignore', 'inherit'] });
     const timer = setTimeout(() => { child.kill(); fail(new Error(`host.mjs: the host did not exit within ${timeoutMs / 1000} s (pid ${child.pid})`)); }, timeoutMs);
     child.on('error', error => { clearTimeout(timer); fail(error); });
-    child.on('exit', code => { clearTimeout(timer); code === 0 ? done(readFileSync(join(out, 'host.log'), 'utf8')) : fail(new Error(`host exited with ${code}`)); });
+    child.on('exit', code => {
+      clearTimeout(timer);
+      if (code !== 0) return fail(new Error(`host exited with ${code}`));
+      const logPath = join(out, 'host.log');
+      done(log || existsSync(logPath) ? readFileSync(logPath, 'utf8') : '');
+    });
   });
 }
 

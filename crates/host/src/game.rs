@@ -27,7 +27,7 @@ use threejsc_host::platform::content_root::ContentRoot;
 use threejsc_host::worker::{FRAME_TIMEOUT, SHUTDOWN_TIMEOUT, join_until};
 use threejsc_host::{canvas2d, overlay, platform, web_worker};
 
-pub type Log = Rc<RefCell<File>>;
+pub type Log = Rc<RefCell<Option<File>>>;
 struct State {
     commands: Option<Vec<u8>>,
     // A stream the page submitted outside a frame's callbacks, at its top level, from an event or from a timer, which
@@ -419,7 +419,9 @@ fn op_now(state: &mut OpState) -> f64 {
 #[op2(fast)]
 fn op_log(state: &mut OpState, #[string] message: &str) {
     let state = state.borrow::<State>();
-    let _ = writeln!(state.log.borrow_mut(), "{message}");
+    if let Some(file) = state.log.borrow_mut().as_mut() {
+        let _ = writeln!(file, "{message}");
+    }
     eprintln!("{message}");
 }
 extension!(
@@ -541,7 +543,9 @@ impl<'a> Game<'a> {
         let mut audio = page.audio.clone();
         let audio_log = Rc::clone(&log);
         audio.log = Some(Rc::new(move |message: String| {
-            let _ = writeln!(audio_log.borrow_mut(), "{message}");
+            if let Some(file) = audio_log.borrow_mut().as_mut() {
+                let _ = writeln!(file, "{message}");
+            }
             eprintln!("{message}");
         }));
         let mut window = WindowState {
@@ -567,9 +571,17 @@ impl<'a> Game<'a> {
         if let Some(path) = &page.storage {
             let cookies_path = platform::storage::cookies_path(path)?;
             let logger = |log: &Log| -> Result<_> {
-                let file = Mutex::new(log.borrow().try_clone()?);
+                let file = log
+                    .borrow()
+                    .as_ref()
+                    .map(File::try_clone)
+                    .transpose()?
+                    .map(Mutex::new);
                 Ok(move |message: String| {
-                    let _ = writeln!(file.lock().expect("the log is not poisoned"), "{message}");
+                    if let Some(file) = &file {
+                        let _ =
+                            writeln!(file.lock().expect("the log is not poisoned"), "{message}");
+                    }
                     eprintln!("{message}");
                 })
             };
@@ -958,7 +970,9 @@ impl<'a> Game<'a> {
             }
             Err(error) => {
                 let message = format!("Navigation to {href} failed: {error:#}");
-                let _ = writeln!(self.window.log.borrow_mut(), "{message}");
+                if let Some(file) = self.window.log.borrow_mut().as_mut() {
+                    let _ = writeln!(file, "{message}");
+                }
                 eprintln!("{message}");
             }
         }
@@ -1049,7 +1063,7 @@ mod tests {
         let _entered = runtime.enter();
         let log_path =
             std::env::temp_dir().join(format!("threejsc-jobs-{}.log", std::process::id()));
-        let log = Rc::new(RefCell::new(File::create(log_path)?));
+        let log = Rc::new(RefCell::new(Some(File::create(log_path)?)));
         let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/jobs.js");
         let mut game = Game::new(entry, log, &runtime, None, (1280, 720), None)?;
 
@@ -1173,7 +1187,7 @@ mod tests {
         let _entered = runtime.enter();
         let log_path =
             std::env::temp_dir().join(format!("threejsc-{name}-{}.log", std::process::id()));
-        let log = Rc::new(RefCell::new(File::create(&log_path)?));
+        let log = Rc::new(RefCell::new(Some(File::create(&log_path)?)));
         let mut game = Game::new(entry, log, &runtime, scene, (1280, 720), None)?;
         let mean = periods.iter().sum::<std::time::Duration>() / periods.len() as u32;
         game.set_display_interval(display.unwrap_or(mean.as_secs_f64() * 1000.0))?;
@@ -1209,7 +1223,7 @@ mod tests {
         let _entered = runtime.enter();
         let log_path =
             std::env::temp_dir().join(format!("threejsc-{name}-{}.log", std::process::id()));
-        let log = Rc::new(RefCell::new(File::create(&log_path)?));
+        let log = Rc::new(RefCell::new(Some(File::create(&log_path)?)));
         let mut game = Game::new(entry, log.clone(), &runtime, scene, (1280, 720), None)?;
         game.set_display_interval(period.as_secs_f64() * 1000.0)?;
         let progress = Arc::new(RenderProgress::default());
@@ -1219,11 +1233,13 @@ mod tests {
         // frames against them read where that is on the page's clock.
         let origin =
             started.saturating_duration_since(game.js.op_state().borrow().borrow::<State>().start);
-        writeln!(
-            log.borrow_mut(),
-            "R harness refresh origin ms: {:.3}",
-            origin.as_secs_f64() * 1000.0
-        )?;
+        if let Some(file) = log.borrow_mut().as_mut() {
+            writeln!(
+                file,
+                "R harness refresh origin ms: {:.3}",
+                origin.as_secs_f64() * 1000.0
+            )?;
+        }
         let refresh_at = |at: Instant| {
             let ticks = (at - started).as_nanos().div_ceil(period.as_nanos());
             started + period * u32::try_from(ticks).expect("a short run")
@@ -1454,7 +1470,7 @@ mod tests {
             "threejsc-frame-rate-unpaced-{work}-{}.log",
             std::process::id()
         ));
-        let log = Rc::new(RefCell::new(File::create(&log_path)?));
+        let log = Rc::new(RefCell::new(Some(File::create(&log_path)?)));
         let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/frame-rate.js");
         let mut game = Game::new(entry, log, &runtime, Some(work), (1280, 720), None)?;
         game.set_display_interval(1000.0 / 60.0)?;
@@ -1541,7 +1557,7 @@ mod tests {
             "threejsc-timer-patterns-paced-step10-{}.log",
             std::process::id()
         ));
-        let log = Rc::new(RefCell::new(File::create(&log_path)?));
+        let log = Rc::new(RefCell::new(Some(File::create(&log_path)?)));
         let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/timer-patterns.js");
         let mut game = Game::new(entry, log, &runtime, Some("step10"), (1280, 720), None)?;
         game.set_display_interval(1000.0 / 60.0)?;
@@ -1932,7 +1948,7 @@ mod tests {
         let _entered = runtime.enter();
         let log_path =
             std::env::temp_dir().join(format!("threejsc-timer-submit-{}.log", std::process::id()));
-        let log = Rc::new(RefCell::new(File::create(&log_path)?));
+        let log = Rc::new(RefCell::new(Some(File::create(&log_path)?)));
         let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/timer-submit.js");
         let mut game = Game::new(entry, log, &runtime, None, (1280, 720), None)?;
         let mut frames = Vec::new();
@@ -1976,9 +1992,9 @@ mod tests {
                 "GPU command stream exceeds the per-frame record limit of 1 records (2 records)",
             ),
         ] {
-            let log = Rc::new(RefCell::new(File::create(
+            let log = Rc::new(RefCell::new(Some(File::create(
                 dir.path().join("gpu-frame.log"),
-            )?));
+            )?)));
             let page = Page {
                 gpu_frame_limits,
                 ..Page::default()
@@ -2026,7 +2042,7 @@ mod tests {
         let _entered = runtime.enter();
         let log_path =
             std::env::temp_dir().join(format!("threejsc-globals-{}.log", std::process::id()));
-        let log = Rc::new(RefCell::new(File::create(log_path)?));
+        let log = Rc::new(RefCell::new(Some(File::create(log_path)?)));
         let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/globals.js");
         let mut game = Game::new(entry, log, &runtime, None, (640, 360), None)?;
         assert_eq!(game.frame()?, [1.0, 1.0, 1.0, 1.0]);
@@ -2043,7 +2059,7 @@ mod tests {
         let _entered = runtime.enter();
         let log_path =
             std::env::temp_dir().join(format!("threejsc-readback-{}.log", std::process::id()));
-        let log = Rc::new(RefCell::new(File::create(log_path)?));
+        let log = Rc::new(RefCell::new(Some(File::create(log_path)?)));
         let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/readback.js");
         let mut game = Game::new(entry, log, &runtime, None, (1280, 720), None)?;
         let started = Instant::now();
@@ -2082,7 +2098,7 @@ mod tests {
         for scene in names.split('\'').skip(1).step_by(2) {
             let log_path = std::env::temp_dir()
                 .join(format!("threejsc-scene-{scene}-{}.log", std::process::id()));
-            let log = Rc::new(RefCell::new(File::create(&log_path)?));
+            let log = Rc::new(RefCell::new(Some(File::create(&log_path)?)));
             let entry = format!("{root}/examples/scenes/index.js");
             let mut game = Game::new(&entry, log, &runtime, Some(scene), (1280, 720), None)?;
             let mut submitted = 0;
@@ -2127,7 +2143,7 @@ mod tests {
         let _entered = runtime.enter();
         let log_path =
             std::env::temp_dir().join(format!("threejsc-ops-{}.log", std::process::id()));
-        let log = Rc::new(RefCell::new(File::create(log_path)?));
+        let log = Rc::new(RefCell::new(Some(File::create(log_path)?)));
         let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/jobs.js");
         let mut game = Game::new(entry, log, &runtime, None, (1280, 720), None)?;
         let gate = Rc::new(ReadGate {
@@ -2166,7 +2182,7 @@ mod tests {
             "threejsc-platform-{}-{run}.log",
             std::process::id()
         ));
-        let log = Rc::new(RefCell::new(File::create(&log_path)?));
+        let log = Rc::new(RefCell::new(Some(File::create(&log_path)?)));
         let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/platform.js");
         let page = Page {
             hash: "debug".into(),
@@ -2239,7 +2255,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("threejsc-navigation-{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
         let log_path = dir.join("navigation.log");
-        let log = Rc::new(RefCell::new(File::create(&log_path)?));
+        let log = Rc::new(RefCell::new(Some(File::create(&log_path)?)));
         let page = Page {
             storage: Some(dir.join("localStorage.json")),
             audio: threejsc_host::audio::Options {
@@ -2364,7 +2380,7 @@ mod tests {
         let _entered = runtime.enter();
         let log_path =
             std::env::temp_dir().join(format!("threejsc-jobs-listener-{}.log", std::process::id()));
-        let log = Rc::new(RefCell::new(File::create(&log_path)?));
+        let log = Rc::new(RefCell::new(Some(File::create(&log_path)?)));
         let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/listener-jobs.js");
         let mut game = Game::new(entry, log, &runtime, None, (1280, 720), None)?;
         game.event(
@@ -2459,7 +2475,7 @@ mod tests {
         let _entered = runtime.enter();
         let log_path =
             std::env::temp_dir().join(format!("threejsc-audio-batch-{}.log", std::process::id()));
-        let log = Rc::new(RefCell::new(File::create(&log_path)?));
+        let log = Rc::new(RefCell::new(Some(File::create(&log_path)?)));
         let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/audio-batch.js");
         let mut game = Game::new(entry, log, &runtime, None, (1280, 720), None)?;
         // The page builds its graph, then changes it in each frame's callback with no other audio call.
@@ -2489,7 +2505,7 @@ mod tests {
         let _entered = runtime.enter();
         let log_path =
             std::env::temp_dir().join(format!("threejsc-audio-release-{}.log", std::process::id()));
-        let log = Rc::new(RefCell::new(File::create(&log_path)?));
+        let log = Rc::new(RefCell::new(Some(File::create(&log_path)?)));
         let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/audio-release.js");
         let mut game = Game::new(entry, log, &runtime, None, (1280, 720), None)?;
         game.frame()?;
@@ -2527,7 +2543,7 @@ mod tests {
         let _entered = runtime.enter();
         let log_path =
             std::env::temp_dir().join(format!("threejsc-audio-time-{}.log", std::process::id()));
-        let log = Rc::new(RefCell::new(File::create(&log_path)?));
+        let log = Rc::new(RefCell::new(Some(File::create(&log_path)?)));
         let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/audio-time.js");
         let mut game = Game::new(entry, log, &runtime, None, (1280, 720), None)?;
         game.frame()?;
