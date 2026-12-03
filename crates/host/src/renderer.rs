@@ -674,7 +674,14 @@ impl Renderer {
                     self.window.health.check()?;
                     presented.context("present the window surface")?;
                 }
-                ShownTexture::Offscreen(_) => {}
+                ShownTexture::Offscreen(_) => {
+                    // Without a swapchain, wait for each non-captured frame so tight headless
+                    // loops cannot queue an unbounded backlog on software adapters like WARP.
+                    if shown.capture.is_none() {
+                        wait_for_gpu(&self.window.device, Instant::now() + GPU_TIMEOUT)
+                            .context("finish the offscreen frame")?;
+                    }
+                }
             }
             (
                 (shown.acquire_wait >= Duration::from_micros(250)).then_some(shown.acquired),
