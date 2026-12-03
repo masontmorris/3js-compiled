@@ -389,7 +389,7 @@ fn run(
             let evaluation = js.mod_evaluate(id);
             js.with_event_loop_future(Box::pin(evaluation), Default::default())
                 .await?;
-            if *module {
+            let entry_evaluation = if *module {
                 let id = match source {
                     Some(source) => {
                         js.load_main_es_module_from_code(url, source.clone())
@@ -397,17 +397,20 @@ fn run(
                     }
                     None => js.load_main_es_module(url).await?,
                 };
-                let evaluation = js.mod_evaluate(id);
-                js.with_event_loop_future(Box::pin(evaluation), Default::default())
-                    .await?;
+                Some(js.mod_evaluate(id))
             } else {
                 let source = match source {
                     Some(source) => source.clone(),
                     None => read_script(url)?,
                 };
                 js.execute_script(url.to_string(), source)?;
-            }
+                None
+            };
             js.execute_script("host:worker-start", "__workerStart();")?;
+            if let Some(evaluation) = entry_evaluation {
+                js.with_event_loop_future(Box::pin(evaluation), Default::default())
+                    .await?;
+            }
             js.run_event_loop(Default::default()).await?;
             Ok(())
         };

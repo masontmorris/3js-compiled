@@ -37,6 +37,9 @@ classic.terminate();
 classic.terminate();
 
 const module = new Worker(new URL('./fixtures/worker-module.js', import.meta.url), { type: 'module' });
+const initialized = receive(module);
+module.postMessage(2);
+check((await initialized).data === 'initialized', 'module top-level await did not receive its initialization message');
 const failure = new Promise(resolve => {
   module.onerror = error => {
     error.preventDefault();
