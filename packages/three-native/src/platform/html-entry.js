@@ -4,14 +4,17 @@ import { Event, trusted } from './events.js';
 import { URL, fetch } from './images.js';
 import { MutationObserver } from './observers.js';
 
-function localUrl(value, base) {
-  const url = new URL(value, base);
-  if (url.protocol !== 'file:') throw new TypeError(`Expected a local file URL: ${url.href}`);
-  return url.href;
-}
-
 export function createHtmlLoader(document, registerInline, log) {
   const pending = new WeakMap();
+  let contentRoot;
+  function localUrl(value, base) {
+    const path = value.trim();
+    const url = contentRoot && /^\/(?![/\\])/.test(path)
+      ? new URL(`./${path.slice(1)}`, contentRoot)
+      : new URL(path, base);
+    if (url.protocol !== 'file:') throw new TypeError(`Expected a local file URL: ${url.href}`);
+    return url.href;
+  }
   const active = link => link.isConnected && isStylesheetLink(link);
   function loadStylesheet(link, base = document.URL) {
     const href = active(link) && link.getAttribute('href')?.trim();
@@ -62,7 +65,8 @@ export function createHtmlLoader(document, registerInline, log) {
     for (const link of links) loadStylesheet(link);
   }).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['rel', 'href'] });
 
-  return async (markup, url) => {
+  return async (markup, url, root) => {
+    contentRoot = root;
     document.readyState = 'loading';
     applyDocumentMarkup(document, markup);
     const scripts = document.querySelectorAll('script');
