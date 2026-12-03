@@ -128,6 +128,17 @@ test('scrollIntoView reaches ordinary children in a max-height scroll container'
   assert.deepEqual(bounds(target), [0, 10, 50, 20]);
 });
 
+test('overflow-x auto enables vertical scrolling in a max-height scroll container', () => {
+  const { document } = page();
+  document.body.innerHTML = '<section style="width:50px;max-height:30px;overflow-x:auto">'
+    + '<div style="height:100px"></div><button style="height:20px"></button></section>';
+  const target = document.querySelector('button'), port = target.parentElement;
+  assert.equal(port.clientHeight, 30);
+  target.scrollIntoView({ block: 'nearest' });
+  assert.equal(port.scrollTop, 90);
+  assert.deepEqual(bounds(target), [0, 10, 50, 20]);
+});
+
 test('multiline CSS functions keep responsive dimensions and explicit grid columns', () => {
   const { document } = page();
   document.head.innerHTML = `<style>

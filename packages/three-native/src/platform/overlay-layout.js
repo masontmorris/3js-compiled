@@ -187,7 +187,7 @@ export function layoutOverlay(document, styleFor, measureScroll = false) {
       height ??= element.naturalHeight || 0;
     }
     const available = rect(0, 0, width ?? nonnegative(basis.width - horizontal), height ?? 0);
-    const maxHeight = (style.overflow || style.overflowY) && scrollAxes(style).y
+    const maxHeight = style.maxHeight && (style.overflow || style.overflowX || style.overflowY) && scrollAxes(style).y
       ? length(style.maxHeight, basis.height, view) : null;
     const isFlex = flex(style);
     const columns = grid(style) ? tracks(style.gridTemplateColumns, available.width, computedStyle.columnGap, view) : [];
