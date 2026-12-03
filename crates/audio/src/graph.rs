@@ -732,8 +732,8 @@ impl Graph {
     pub fn close_online_contexts(&self) {
         for context in self.contexts.values() {
             if let Context::Online(context) = context {
-                context.set_render_observer(None);
                 context.close_sync();
+                context.set_render_observer(None);
             }
         }
     }
