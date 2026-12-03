@@ -343,6 +343,7 @@ impl<'a> Game<'a> {
         let mut storage = Vec::new();
         let mut cookies = serde_json::json!([]);
         if let Some(path) = &page.storage {
+            let cookies_path = platform::storage::cookies_path(path)?;
             let logger = |log: &Log| -> Result<_> {
                 let file = Mutex::new(log.borrow().try_clone()?);
                 Ok(move |message: String| {
@@ -353,9 +354,7 @@ impl<'a> Game<'a> {
             let (store, entries) = platform::storage::Store::open(path.clone(), logger(&log)?)?;
             js.op_state().borrow_mut().put(store);
             storage = entries.into_iter().collect();
-            // Cookies live beside localStorage, in cookies.json.
-            let (store, entries) =
-                platform::storage::Store::open(path.with_file_name("cookies.json"), logger(&log)?)?;
+            let (store, entries) = platform::storage::Store::open(cookies_path, logger(&log)?)?;
             js.op_state().borrow_mut().put(platform::Cookies(store));
             if let Some(saved) = entries.get("cookies") {
                 cookies = serde_json::from_str(saved).unwrap_or(cookies);
@@ -1591,6 +1590,32 @@ mod tests {
         assert_eq!(game.frame()?, [0.0, 1.0, 0.0, 1.0]);
         drop(game);
         Ok(std::fs::read_to_string(log_path)?)
+    }
+
+    #[test]
+    fn local_storage_cannot_use_the_cookie_file() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let _entered = runtime.enter();
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("cookies.json");
+        let saved = b"{}";
+        std::fs::write(&path, saved)?;
+
+        let Err(error) = run_platform(&runtime, &path, 0) else {
+            anyhow::bail!("opened localStorage using the cookie file");
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "localStorage path is reserved for cookies: {}",
+                path.display()
+            )
+        );
+        assert_eq!(std::fs::read(&path)?, saved);
+        assert!(!dir.path().join("cookies.json.lock").exists());
+        Ok(())
     }
 
     #[test]

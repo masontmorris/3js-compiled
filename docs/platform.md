@@ -44,6 +44,8 @@ The input router turns each host input fact into the events Edge fires for it:
 
 `document.cookie` keeps Edge's order: longest path first, then the order the cookies were last set. It honors `path`, `expires` and `max-age`, serializes a cookie without a name as its value, and ignores `domain`, `secure`, `samesite` and `httponly`. Each game's cookies persist in `cookies.json` beside its `localStorage` file. Session cookies persist too, as Edge keeps them when it restores a session.
 
+The host holds an exclusive lock beside each persistent file while the game runs. The name `cookies.json` and names ending in `.lock` are reserved and cannot be used with `--storage`. If another host has the lock, or the existing file can't be read or parsed, the game doesn't start and the file is left untouched. The writer syncs a temporary file before atomically replacing the save; background write failures are reported in `host.log` and on standard error.
+
 ## Images and loading
 
 - `fetch` reads `file:` URLs from disk, answers a missing file with status 404 as a development server does, and serves `blob:` and `data:` URLs. Network URLs reject with a `TypeError`, as a failed request does in Edge.

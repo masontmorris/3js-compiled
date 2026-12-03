@@ -3432,6 +3432,7 @@ dependencies = [
  "serde",
  "serde_json",
  "skrifa",
+ "tempfile",
  "threejsc-audio",
  "threejsc-clear-probe",
  "threejsc-gpu",
