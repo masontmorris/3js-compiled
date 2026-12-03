@@ -35,7 +35,8 @@ jobs:
       - run: cargo clippy --locked --workspace -- -D warnings
       # These two assert thread wake-ups within a fraction of a millisecond, which a shared runner
       # cannot promise. docs/testing.md lists what CI leaves out.
-      - run: >-
+      - name: Test workspace (including headless clear.js frame colors)
+        run: >-
           cargo test --locked --workspace --
           --skip game::tests::the_game_thread_wakes_as_the_render_thread_finishes
           --skip game::tests::with_vsync_off_a_frame_runs_while_the_render_thread_draws_the_one_before
