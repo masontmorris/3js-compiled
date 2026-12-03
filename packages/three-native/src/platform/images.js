@@ -320,7 +320,7 @@ export class Headers {
   [Symbol.iterator]() { return this.entries(); }
 }
 
-export function resolveContentUrl(value, base, contentRoot) {
+export function resolveContentUrl(value, base, contentRoot = host.contentRoot) {
   const path = String(value).trim();
   const driveQualified = /^file:\/\/\/[a-z]:\//i.test(base) && /^\/[a-z]:(?:[/\\?#]|$)/i.test(path);
   return contentRoot && !driveQualified && /^\/(?![/\\])/.test(path)
@@ -476,7 +476,7 @@ export function premultiply(data) {
   return out;
 }
 
-async function decodeURL(src) {
+export async function decodeURL(src) {
   const response = await fetch(src);
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   return host.decode(await response.bytes(), true);
@@ -509,17 +509,13 @@ export class HTMLImageElement extends HTMLElement {
   // Loads `src` and fires load or error, unless a later src replaced it first.
   #load(src) {
     const generation = ++this.generation;
-    this.complete = false;
     this[PIXELS] = undefined;
     this.naturalWidth = this.naturalHeight = 0;
+    this.complete = src === null;
     let url;
-    try { url = src ? resolveContentUrl(src, globalThis.location?.href, host.contentRoot).href : null; } catch { url = null; }
+    try { url = src?.trim() ? resolveContentUrl(src, globalThis.location?.href).href : null; } catch { url = null; }
     this.currentSrc = url ?? '';
-    if (src === null) {
-      this.complete = true;
-      this.loaded = null;
-      return;
-    }
+    if (src === null) { this.loaded = null; return; }
     this.loaded = (async () => {
       if (!url) throw new Error('empty or invalid src');
       return decodeURL(url);

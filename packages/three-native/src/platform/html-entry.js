@@ -29,9 +29,10 @@ export function createHtmlLoader(document, contentRoot, registerInline, log) {
     pending.set(link, request);
     const current = () => pending.get(link) === request && active(link) && link.getAttribute('href')?.trim() === href;
     request.promise = (async () => {
-      let text;
+      let text, url;
       try {
-        const response = await fetch(resolveHtmlAssetUrl(href, base, contentRoot));
+        url = resolveHtmlAssetUrl(href, base, contentRoot);
+        const response = await fetch(url);
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         text = await response.text();
       } catch (error) {
@@ -42,7 +43,7 @@ export function createHtmlLoader(document, contentRoot, registerInline, log) {
         return;
       }
       if (!current()) return;
-      document.setLinkedStylesheet(link, text);
+      document.setLinkedStylesheet(link, text, url);
       link.dispatchEvent(trusted(new Event('load')));
     })();
     return request.promise;

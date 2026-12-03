@@ -17,6 +17,7 @@ const cases = kind => edge.lines.filter(line => line.kind === kind);
 // context sends and what its pixels hold.
 const calls = [];
 const canvasHost = {
+  encodePNG: () => Uint8Array.of(137, 80, 78, 71),
   fontLoad: () => 1,
   fillRect: (pixels, width, height, draw) => {
     calls.push(['fillRect', draw]);

@@ -616,8 +616,19 @@ impl Painter {
         premultiplied: bool,
         source: Rect,
         dest: Rect,
+        pattern: Option<(Rect, [bool; 2])>,
         smoothing: bool,
     ) {
+        let (area, [repeat_x, repeat_y]) = pattern.unwrap_or((dest, [false; 2]));
+        if !area.is_finite()
+            || !dest.is_finite()
+            || area.width() <= 0.0
+            || area.height() <= 0.0
+            || dest.width() <= 0.0
+            || dest.height() <= 0.0
+        {
+            return;
+        }
         // The whole pixels the source touches; the paint transform below places its fractional part.
         let (sx, sy) = (source.x0.floor() as u16, source.y0.floor() as u16);
         let sw = source.x1.ceil() as u16 - sx;
@@ -645,8 +656,16 @@ impl Painter {
         let image = vello_cpu::Image {
             image: vello_cpu::ImageSource::Pixmap(Arc::new(Pixmap::from_parts(data, sw, sh))),
             sampler: ImageSampler {
-                x_extend: Extend::Pad,
-                y_extend: Extend::Pad,
+                x_extend: if repeat_x {
+                    Extend::Repeat
+                } else {
+                    Extend::Pad
+                },
+                y_extend: if repeat_y {
+                    Extend::Repeat
+                } else {
+                    Extend::Pad
+                },
                 quality: if smoothing {
                     ImageQuality::Medium
                 } else {
@@ -665,7 +684,7 @@ impl Painter {
                 )
                 * Affine::translate((sx as f64 - source.x0, sy as f64 - source.y0)),
         );
-        self.context.fill_rect(&dest);
+        self.context.fill_rect(&area);
         self.finish_draw(surface, style);
     }
 
@@ -1187,6 +1206,7 @@ mod tests {
             false,
             Rect::new(0.0, 0.0, 2.0, 2.0),
             Rect::new(0.0, 0.0, 4.0, 4.0),
+            None,
             true,
         );
         let pixel = &pixels[(4 + 1) * 4..][..4];

@@ -15,6 +15,7 @@ use deno_core::{
     resolve_import, url::Url,
 };
 use deno_error::JsErrorBox;
+use image::{ImageEncoder, codecs::png::PngEncoder};
 use serde::Serialize;
 use std::{cell::RefCell, collections::HashMap, io::ErrorKind, path::Path, rc::Rc};
 
@@ -211,6 +212,29 @@ struct Decoded {
     data: ToJsBuffer,
 }
 
+#[op2]
+#[buffer]
+fn op_image_encode_png(
+    width: u32,
+    height: u32,
+    #[buffer] pixels: &[u8],
+) -> Result<Vec<u8>, JsErrorBox> {
+    if width == 0
+        || height == 0
+        || u64::from(width) * u64::from(height) != (pixels.len() / 4) as u64
+        || !pixels.len().is_multiple_of(4)
+    {
+        return Err(JsErrorBox::type_error(
+            "canvas pixels do not match its size",
+        ));
+    }
+    let mut bytes = Vec::new();
+    PngEncoder::new(&mut bytes)
+        .write_image(pixels, width, height, image::ExtendedColorType::Rgba8)
+        .map_err(|error| JsErrorBox::generic(error.to_string()))?;
+    Ok(bytes)
+}
+
 /// Decodes a PNG, JPEG or WebP image to straight-alpha RGBA8 on the blocking pool, converting its declared color
 /// space to sRGB when `convert` is set.
 #[op2]
@@ -307,6 +331,7 @@ deno_core::extension!(
     platform_ext,
     ops = [
         op_image_decode,
+        op_image_encode_png,
         op_read_file,
         op_register_html_modules,
         op_storage_set,
