@@ -116,6 +116,17 @@ test('arcTo uses tangent points under the current transform and handles degenera
   assert.throws(() => ctx.arcTo(0, 0, 1, 1, -1), { name: 'IndexSizeError' });
 });
 
+test('arcTo treats collinear points as a line even after rotation', () => {
+  const ctx = context();
+  const angle = 0.3;
+  ctx.rotate(angle);
+  ctx.moveTo(1, 2);
+  ctx.arcTo(17, 24, 9, 13, 4);
+  ctx.stroke();
+  const c = Math.cos(angle), s = Math.sin(angle);
+  assert.deepEqual(lastDraw().path, [[0, c - 2 * s, s + 2 * c], [1, 17 * c - 24 * s, 17 * s + 24 * c]]);
+});
+
 test('roundRect scales oversized radii and reflects rounded corners with negative dimensions', () => {
   const ctx = context();
   ctx.roundRect(10, 5, -8, 4, [{ x: 6, y: 3 }, 6]);

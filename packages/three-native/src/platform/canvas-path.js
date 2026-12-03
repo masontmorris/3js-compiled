@@ -94,7 +94,7 @@ export class CanvasPath {
     const [ux, uy] = u.map(value => value / ul);
     const [vx, vy] = v.map(value => value / vl);
     const cross = ux * vy - uy * vx;
-    if (!cross) { this.lineTo(x1, y1); return; }
+    if (Math.abs(cross) <= 1e-9) { this.lineTo(x1, y1); return; }
     const angle = Math.atan2(Math.abs(cross), ux * vx + uy * vy);
     const distance = radius / Math.tan(angle / 2);
     const tx = x1 + ux * distance, ty = y1 + uy * distance;
