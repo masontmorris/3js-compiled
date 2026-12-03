@@ -140,39 +140,44 @@ pub enum LineCap {
     Square,
 }
 
-impl From<&StrokeStyle> for Stroke {
-    fn from(style: &StrokeStyle) -> Self {
-        let stroke = Stroke::new(style.width)
-            .with_join(match style.join {
+impl StrokeStyle {
+    fn to_stroke(&self, dash_scale: f64) -> Stroke {
+        let mut stroke = Stroke::new(self.width)
+            .with_join(match self.join {
                 LineJoin::Miter => Join::Miter,
                 LineJoin::Round => Join::Round,
                 LineJoin::Bevel => Join::Bevel,
             })
-            .with_caps(match style.cap {
+            .with_caps(match self.cap {
                 LineCap::Butt => Cap::Butt,
                 LineCap::Round => Cap::Round,
                 LineCap::Square => Cap::Square,
             })
-            .with_miter_limit(style.miter_limit);
-        let period = style.dash.iter().sum::<f64>();
-        if period.is_finite()
-            && period > 0.0
-            && style.dash_offset.is_finite()
-            && style.dash.iter().all(|&length| length >= 0.0)
-        {
-            let mut stroke = stroke.with_dashes(style.dash_offset, &style.dash);
-            if !matches!(style.cap, LineCap::Butt) {
-                for pair in stroke.dash_pattern.as_chunks_mut::<2>().0 {
-                    if pair[0] == 0.0 && pair[1] > 0.0 {
-                        pair[0] = (pair[1] * 0.5).min(1e-6);
-                        pair[1] -= pair[0];
-                    }
+            .with_miter_limit(self.miter_limit)
+            .with_dashes(0.0, self.dash.iter().map(|&length| length * dash_scale));
+        if !matches!(self.cap, LineCap::Butt) {
+            for pair in stroke.dash_pattern.as_chunks_mut::<2>().0 {
+                if pair[0] == 0.0 && pair[1] > 0.0 {
+                    pair[0] = (pair[1] * 0.5).min(1e-6);
+                    pair[1] -= pair[0];
                 }
             }
-            stroke
-        } else {
-            stroke
         }
+        let mut period = stroke.dash_pattern.iter().sum::<f64>();
+        if !stroke.dash_pattern.len().is_multiple_of(2) {
+            period *= 2.0;
+        }
+        let offset = self.dash_offset * dash_scale;
+        if period.is_finite()
+            && period > 0.0
+            && offset.is_finite()
+            && stroke.dash_pattern.iter().all(|&length| length >= 0.0)
+        {
+            stroke.dash_offset = offset.rem_euclid(period);
+        } else {
+            stroke.dash_pattern.clear();
+        }
+        stroke
     }
 }
 
@@ -326,7 +331,7 @@ fn stroke_geometry(
 ) -> Option<(BezPath, Affine, Stroke)> {
     let ctm = affine(transform);
     let inverse = ctm.inverse();
-    let stroke = Stroke::from(style);
+    let stroke = style.to_stroke(1.0);
     if !ctm.is_finite() || !inverse.is_finite() || !stroke.is_finite() || stroke.width <= 0.0 {
         return None;
     }
@@ -819,26 +824,22 @@ impl Painter {
         let glyph_transform = (glyph_x_scale != 1.0 || glyph_y_scale != 1.0)
             .then(|| Affine::scale_non_uniform(glyph_x_scale, glyph_y_scale));
         if let Some(s) = stroke {
-            let mut stroke = Stroke::from(s);
             let [a, b, c, d, _, _] =
                 (to_layer * glyph_transform.unwrap_or(Affine::IDENTITY)).as_coeffs();
             // Glifo absorbs positive uniform scales into the font size. Vello adjusts the width, but not the dashes.
             const GLYPH_SCALE_TOLERANCE: f64 = 1.0 / 4096.0;
-            if !stroke.dash_pattern.is_empty()
-                && size > 0.0
+            let dash_scale = if size > 0.0
                 && a > 0.0
                 && d > 0.0
                 && (a - d).abs() <= GLYPH_SCALE_TOLERANCE
                 && b.abs() <= GLYPH_SCALE_TOLERANCE
                 && c.abs() <= GLYPH_SCALE_TOLERANCE
             {
-                let scale = f64::from(size * d as f32 / size);
-                stroke.dash_offset *= scale;
-                for length in &mut stroke.dash_pattern {
-                    *length *= scale;
-                }
-            }
-            self.context.set_stroke(stroke);
+                f64::from(size * d as f32 / size)
+            } else {
+                1.0
+            };
+            self.context.set_stroke(s.to_stroke(dash_scale));
         }
         let mut builder = self
             .context

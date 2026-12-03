@@ -483,11 +483,11 @@ mod boundary_tests {
             .unwrap();
         let script = format!(
             r#"
-          function stroke(verticalScale) {{
+          function stroke(verticalScale, dash = [5, 7], dashOffset = 3) {{
             const pixels = new Uint8Array(96 * 96 * 4);
             Deno.core.ops.op_canvas2d_text(pixels, 96, 96, {{text: 'I', x: 10, y: 36, align: 'start',
               baseline: 'alphabetic', maxWidth: null,
-              stroke: {{width: 2, miterLimit: 10, join: 'miter', dash: [5, 7], dashOffset: 3}},
+              stroke: {{width: 2, miterLimit: 10, join: 'miter', dash, dashOffset}},
               font: {{families: [{{face: {{id: {id}, weight: [400, 400]}}}}], size: 32, weight: 400, italic: false}},
               style: {{paint: {{kind: 'color', rgba: [0, 0, 0, 1]}}, alpha: 1, transform: [2, 0, 0, verticalScale, 0, 0]}}}});
             return pixels;
@@ -500,6 +500,16 @@ mod boundary_tests {
           }}
           if (coverage < 25500 || difference > coverage * 0.1) {{
             throw new Error(`text dash coverage ${{coverage}}, difference ${{difference}}`);
+          }}
+          const solid = stroke(2, []);
+          for (const [dash, offset] of [
+            [[8e307, 8e307], -1],
+            [[5, 7], -1e308],
+          ]) {{
+            const overflow = stroke(2, dash, offset);
+            if (overflow.some((value, i) => value !== solid[i])) {{
+              throw new Error('overflowing text dash should render a solid stroke');
+            }}
           }}
         "#
         );
