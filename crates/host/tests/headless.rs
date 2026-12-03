@@ -752,6 +752,42 @@ fn headless_replays_gpu_commands_and_captures_dom_overlay() -> anyhow::Result<()
 
 #[test]
 #[ignore = "requires a GPU or software Vulkan/DX12 adapter (e.g. lavapipe or WARP)"]
+fn headless_captures_images_on_the_first_frame() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let entry = dir.path().join("images.js");
+    fs::write(
+        &entry,
+        r#"
+        setClearColor(0, 0, 1, 1);
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 4;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = 'red';
+        ctx.fillRect(0, 0, 4, 4);
+        const url = canvas.toDataURL();
+        document.body.innerHTML = `
+          <div style="position:fixed;width:40px;height:40px;background-image:url(${url})"></div>
+          <img src="${url}" style="position:fixed;left:50px">`;
+        "#,
+    )?;
+    let capture = dir.path().join("first.png");
+    let output = Command::new(env!("CARGO_BIN_EXE_host"))
+        .current_dir(dir.path())
+        .arg("--entry")
+        .arg(&entry)
+        .args(["--headless", "1", "--capture"])
+        .arg(&capture)
+        .output()?;
+    assert_success(output);
+    let pixels = image::open(capture)?.to_rgba8();
+    for (x, y) in [(15, 15), (52, 2)] {
+        assert_eq!(pixels.get_pixel(x, y).0, [255, 0, 0, 255], "({x}, {y})");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU or software Vulkan/DX12 adapter (e.g. lavapipe or WARP)"]
 fn headless_captures_dom_images_and_css_backgrounds() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("content");

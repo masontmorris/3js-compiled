@@ -87,15 +87,19 @@ export function createOverlayPainter(document, submit) {
       }
       return transparent.get(element);
     }
-    const visible = paintOrder.filter(({ element, parent, text, computed, rect }) => computed.visibility === 'visible'
-      && !isTransparent(element ?? parent)
-      && (text || (element?.localName === 'img' && element[PIXELS]) || computed.background || computed.backgroundImage
+    const pending = new Set();
+    const visible = paintOrder.filter(({ element, parent, text, computed, rect }) => {
+      if (computed.visibility !== 'visible' || isTransparent(element ?? parent)
+        || rect.x >= view.width || rect.y >= view.height || rect.x + rect.width < 0 || rect.y + rect.height < 0) return false;
+      const image = element?.localName === 'img' && element;
+      if (image?.loaded && !image.complete) pending.add(image.loaded);
+      return (text || image?.[PIXELS] || computed.background || computed.backgroundImage
         || (computed.borderColor && computed.borders.some(Boolean)))
-      && rect.width > 0 && rect.height > 0 && rect.x < view.width && rect.y < view.height
-      && rect.x + rect.width > 0 && rect.y + rect.height > 0);
+        && rect.width > 0 && rect.height > 0 && rect.x + rect.width > 0 && rect.y + rect.height > 0;
+    });
     const previous = backgrounds;
     backgrounds = new Map();
-    if (!visible.length) return;
+    if (!visible.length) return pending;
 
     function backgroundPixels(computed) {
       if (!computed.backgroundImage) return null;
@@ -105,10 +109,12 @@ export function createOverlayPainter(document, submit) {
       } catch { return null; }
       let entry = backgrounds.get(url) ?? previous.get(url);
       if (!entry) {
-        entry = { pixels: null };
-        decodeURL(url).then(pixels => { entry.pixels = pixels; }, () => {});
+        entry = { pixels: null, pending: null };
+        entry.pending = decodeURL(url).then(pixels => { entry.pixels = pixels; }, () => {})
+          .finally(() => { entry.pending = null; });
       }
       backgrounds.set(url, entry);
+      if (entry.pending) pending.add(entry.pending);
       return entry.pixels;
     }
 
@@ -148,5 +154,6 @@ export function createOverlayPainter(document, submit) {
       }
     }
     submit(width, height, ctx.premultipliedPixels().data);
+    return pending;
   };
 }

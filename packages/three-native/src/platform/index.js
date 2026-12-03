@@ -294,7 +294,10 @@ Object.assign(window, {
 // an entry in a task before the next frame.
 const hostFrame = globalThis.__hostFrame;
 const paintOverlay = createOverlayPainter(document, (width, height, bytes) => ops.op_overlay_frame(width, height, bytes));
-globalThis.__hostFrame = () => { hostFrame(); updateIntersections(); paintOverlay(); };
+let pendingOverlayImages;
+globalThis.__hostPaintOverlay = () => { pendingOverlayImages = paintOverlay(); };
+globalThis.__hostWaitForOverlayImages = () => pendingOverlayImages?.size ? Promise.allSettled(pendingOverlayImages) : null;
+globalThis.__hostFrame = () => { hostFrame(); updateIntersections(); globalThis.__hostPaintOverlay(); };
 installWorkers();
 
 // HTML's unhandled promise rejections: a trusted, cancelable unhandledrejection event at the window, and Edge's
