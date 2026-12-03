@@ -17,6 +17,8 @@ Game JavaScript runs in V8 (`deno_core`) inside the Rust `host` binary. three.js
 - `docs/`: Build, testing, platform, audio, and GPU command specifications.
 - `spikes/`: Earlier design experiments and measurements (`spikes/README.md`).
 
+Taking over with another coding agent? Start with [docs/HANDOFF.md](docs/HANDOFF.md).
+
 ## Build
 
 Requires the Rust toolchain pinned in `rust-toolchain.toml` (`1.99.1`) and Node.js 24 (`npm ci` installs JS dependencies and patches three.js). See [docs/build.md](docs/build.md) for full prerequisites and pinned `rusty_v8` archive verification.
