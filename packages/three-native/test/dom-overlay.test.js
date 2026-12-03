@@ -162,3 +162,21 @@ test('a game canvas stays viewport-sized with position relative and no CSS size'
   assert.deepEqual(bounds(canvas), [0, 0, 200, 120]);
   assert.deepEqual(seen, ['canvas', 'button']);
 });
+
+test('a relative wrapper with auto z-index does not trap its fixed child below other overlays', () => {
+  const { document, window } = page();
+  document.body.innerHTML = `<section style="position:relative;width:100px;height:80px">
+    <button id="high" style="position:fixed;left:0;top:0;width:20px;height:20px;z-index:5">High</button>
+    </section><button id="low" style="position:fixed;left:0;top:0;width:20px;height:20px;z-index:1">Low</button>`;
+  const router = new InputRouter(window, document);
+  const seen = [];
+  document.body.addEventListener('click', event => seen.push(event.target.id));
+  function click() {
+    for (const type of ['pointerdown', 'pointerup']) router.pointer({ type, clientX: 5, clientY: 5, button: 0 });
+  }
+  click();
+  assert.deepEqual(seen, ['high']);
+  document.querySelector('section').style.zIndex = '0';
+  click();
+  assert.deepEqual(seen, ['high', 'low']);
+});

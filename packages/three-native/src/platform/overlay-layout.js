@@ -67,7 +67,6 @@ function computed(element, parent, relativeTo, view) {
     borderColor: parseColor(borderColor)?.[3] ? borderColor : null,
     rowGap: nonnegative(length(style.rowGap || gap[0], relativeTo.height, view)),
     columnGap: nonnegative(length(style.columnGap || gap[1] || gap[0], relativeTo.width, view)),
-    z: Number(style.zIndex) || 0,
   };
 }
 
@@ -100,6 +99,7 @@ export function layoutOverlay(document) {
   const boxes = new Map();
   const canvases = new Set();
   const paintOrder = [];
+  const layers = [];
   const initial = { text: INITIAL_TEXT, visibility: 'visible', pointerEvents: 'auto' };
   const skip = element => SKIP.has(element.localName) || element.hidden || element.style.display === 'none';
   function rememberCanvas(element, parent) {
@@ -171,12 +171,15 @@ export function layoutOverlay(document) {
       children, floating, shiftX, shiftY, containing: rect(borders[3], borders[0], outerWidth - borders[1] - borders[3], outerHeight - borders[0] - borders[2]) };
   }
 
-  function place(box, origin, containing) {
+  function place(box, origin, containing, layer, flexItem = false) {
     box.rect.x += origin.x + box.shiftX;
     box.rect.y += origin.y + box.shiftY;
     boxes.set(box.element, box.rect);
-    paintOrder.push(box);
     const style = box.computed.style;
+    const numbered = (positioned(style) || relative(style) || flexItem) && /^[-+]?\d+$/.test(style.zIndex);
+    const context = numbered || style.position === 'fixed' ? [] : null;
+    layer.push({ box, z: numbered ? Number(style.zIndex) : 0, context });
+    if (context) layer = context;
     if (positioned(style) || relative(style)) {
       const { x, y, width, height } = box.containing;
       containing = rect(box.rect.x + x, box.rect.y + y, width, height);
@@ -186,14 +189,21 @@ export function layoutOverlay(document) {
       const basis = child.style.position === 'fixed' ? view : containing;
       children.push({ child: size(child, box.computed, basis), origin: basis });
     }
-    children.sort((a, b) => (a.child.computed?.z ?? 0) - (b.child.computed?.z ?? 0));
     for (const { child, origin } of children) {
-      if (child.element) place(child, origin, containing);
+      if (child.element) place(child, origin, containing, layer, flex(style) && !positioned(child.computed.style));
       else {
         child.rect.x += origin.x;
         child.rect.y += origin.y;
-        paintOrder.push({ ...child, computed: box.computed });
+        layer.push({ box: { ...child, computed: box.computed }, z: 0 });
       }
+    }
+  }
+
+  function flatten(layer) {
+    layer.sort((a, b) => a.z - b.z);
+    for (const { box, context } of layer) {
+      paintOrder.push(box);
+      if (context) flatten(context);
     }
   }
 
@@ -213,8 +223,8 @@ export function layoutOverlay(document) {
     for (const child of element.children) discover(child, style);
   }
   discover(document.documentElement, initial);
-  roots.sort((a, b) => a.computed.z - b.computed.z);
-  for (const root of roots) place(root, view, view);
+  for (const root of roots) place(root, view, view, layers);
+  flatten(layers);
   return { boxes, paintOrder, canvases };
 }
 
