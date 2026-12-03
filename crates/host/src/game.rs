@@ -426,16 +426,18 @@ fn op_log(state: &mut OpState, #[string] message: &str) {
     }
     eprintln!("{message}");
 }
+const MAX_UNCAUGHT_ERRORS: usize = 64;
+
 #[op2(fast)]
 fn op_raf_pending(state: &mut OpState, pending: bool) {
     state.borrow_mut::<State>().raf_pending = pending;
 }
 #[op2(fast)]
 fn op_uncaught_error(state: &mut OpState, #[string] message: &str) {
-    state
-        .borrow_mut::<State>()
-        .uncaught_errors
-        .push(message.to_owned());
+    let errors = &mut state.borrow_mut::<State>().uncaught_errors;
+    if errors.len() < MAX_UNCAUGHT_ERRORS {
+        errors.push(message.to_owned());
+    }
 }
 extension!(
     host_ext,
@@ -1011,12 +1013,12 @@ impl<'a> Game<'a> {
                     let _ = writeln!(file, "{message}");
                 }
                 eprintln!("{message}");
-                self.js
-                    .op_state()
-                    .borrow_mut()
-                    .borrow_mut::<State>()
-                    .uncaught_errors
-                    .push(message);
+                let op_state = self.js.op_state();
+                let mut op_state = op_state.borrow_mut();
+                let errors = &mut op_state.borrow_mut::<State>().uncaught_errors;
+                if errors.len() < MAX_UNCAUGHT_ERRORS {
+                    errors.push(message);
+                }
             }
         }
         Ok(())
