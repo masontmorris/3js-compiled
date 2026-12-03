@@ -61,7 +61,7 @@ test('the current path records each segment in device space, independently of sa
   assert.deepEqual(draw.path, [[0, 1, 2], [2, 4, 5, 5, 6], [3, 4, 5, 6, 7, 8, 9], [4], [0, 1, 2], [1, 3, 8]]);
   assert.deepEqual(draw.pathTransform, [1, 0, 0, 1, 0, 0]);
   assert.deepEqual(draw.style.transform, [2, 0, 0, 3, 0, 0]);
-  assert.deepEqual(draw.stroke, { width: 4, cap: 'square', join: 'bevel', miterLimit: 10 });
+  assert.deepEqual(draw.stroke, { width: 4, cap: 'square', join: 'bevel', miterLimit: 10, dash: [], dashOffset: 0 });
   ctx.strokeRect(2, 3, 0, 5);
   assert.deepEqual(lastDraw().path, [[0, 2, 3], [1, 2, 8]]);
   ctx.stroke();
@@ -71,6 +71,33 @@ test('the current path records each segment in device space, independently of sa
   ctx.rect(0, 0, 2, 2);
   ctx.fill();
   assert.equal(calls.length, afterResize);
+});
+
+test('line dashes normalize odd iterable sequences and are saved with the offset', () => {
+  const ctx = context();
+  assert.deepEqual(ctx.getLineDash(), []);
+  assert.equal(ctx.lineDashOffset, 0);
+  const pattern = new Uint8Array([3, 1, 2]);
+  ctx.setLineDash(pattern);
+  pattern[0] = 8;
+  ctx.getLineDash()[0] = 9;
+  ctx.lineDashOffset = '-2';
+  ctx.save();
+  ctx.setLineDash([]);
+  ctx.lineDashOffset = 5;
+  assert.deepEqual(ctx.getLineDash(), []);
+  ctx.restore();
+  for (const invalid of [[-1, 4], [Infinity], [NaN]]) ctx.setLineDash(invalid);
+  ctx.lineDashOffset = NaN;
+  assert.throws(() => ctx.setLineDash({ length: 0 }), TypeError);
+  assert.deepEqual(ctx.getLineDash(), [3, 1, 2, 3, 1, 2]);
+  assert.equal(ctx.lineDashOffset, -2);
+  ctx.strokeRect(0, 0, 10, 10);
+  assert.deepEqual(lastDraw().stroke.dash, [3, 1, 2, 3, 1, 2]);
+  assert.equal(lastDraw().stroke.dashOffset, -2);
+  ctx.reset();
+  assert.deepEqual(ctx.getLineDash(), []);
+  assert.equal(ctx.lineDashOffset, 0);
 });
 
 test('a singular transform suppresses path building, drawing and clipping without changing Path2D', () => {

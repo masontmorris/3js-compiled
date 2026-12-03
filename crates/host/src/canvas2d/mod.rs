@@ -140,7 +140,7 @@ fn op_canvas2d_stroke_path(
         &draw.style,
         &draw.path.0,
         draw.path_transform,
-        stroke,
+        &stroke,
     );
     Ok(())
 }

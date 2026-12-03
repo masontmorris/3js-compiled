@@ -460,17 +460,18 @@ function defaultState() {
     font: DEFAULT_FONT, textAlign: 'start', textBaseline: 'alphabetic', direction: 'inherit', transform: IDENTITY, clips: [],
     imageSmoothingEnabled: true, imageSmoothingQuality: 'low', globalCompositeOperation: 'source-over',
     shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)', shadowOffsetX: 0, shadowOffsetY: 0, filter: 'none',
-    letterSpacing: '0px', wordSpacing: '0px', fontKerning: 'auto', fontStretch: 'normal', fontVariantCaps: 'normal', textRendering: 'auto', lineDashOffset: 0,
+    letterSpacing: '0px', wordSpacing: '0px', fontKerning: 'auto', fontStretch: 'normal', fontVariantCaps: 'normal', textRendering: 'auto',
+    lineDash: [], lineDashOffset: 0,
   };
 }
 
 // State a canvas keeps but E6 does not draw with: setting one logs once, and save, restore and a resize keep it.
-const UNSUPPORTED_DEFAULTS = { shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)', shadowOffsetX: 0, shadowOffsetY: 0, filter: 'none', letterSpacing: '0px', wordSpacing: '0px', fontKerning: 'auto', fontStretch: 'normal', fontVariantCaps: 'normal', textRendering: 'auto', lineDashOffset: 0 };
+const UNSUPPORTED_DEFAULTS = { shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)', shadowOffsetX: 0, shadowOffsetY: 0, filter: 'none', letterSpacing: '0px', wordSpacing: '0px', fontKerning: 'auto', fontStretch: 'normal', fontVariantCaps: 'normal', textRendering: 'auto' };
 
 const COMPOSITE = new Set(['source-over', 'source-in', 'source-out', 'source-atop', 'destination-over', 'destination-in', 'destination-out', 'destination-atop', 'lighter', 'copy', 'xor', 'multiply', 'screen', 'overlay', 'darken', 'lighten', 'color-dodge', 'color-burn', 'hard-light', 'soft-light', 'difference', 'exclusion', 'hue', 'saturation', 'color', 'luminosity']);
 
 // Calls a game might make that this canvas does not draw: each logs its name once and returns undefined.
-const NOT_IMPLEMENTED = ['isPointInPath', 'isPointInStroke', 'setLineDash', 'getLineDash', 'createPattern', 'drawFocusIfNeeded'];
+const NOT_IMPLEMENTED = ['isPointInPath', 'isPointInStroke', 'createPattern', 'drawFocusIfNeeded'];
 
 export class CanvasRenderingContext2D {
   #canvas;
@@ -548,6 +549,17 @@ export class CanvasRenderingContext2D {
   set lineJoin(value) { if (LINE_JOINS.has(value)) this.#state.lineJoin = value; }
   get lineCap() { return this.#state.lineCap; }
   set lineCap(value) { if (LINE_CAPS.has(value)) this.#state.lineCap = value; }
+  get lineDashOffset() { return this.#state.lineDashOffset; }
+  set lineDashOffset(value) { const n = Number(value); if (Number.isFinite(n)) this.#state.lineDashOffset = n; }
+  setLineDash(segments) {
+    if (typeof segments?.[Symbol.iterator] !== 'function' || (typeof segments !== 'object' && typeof segments !== 'function')) {
+      throw new TypeError('Expected an iterable line dash sequence.');
+    }
+    const dash = Array.from(segments, Number);
+    if (dash.some(n => !Number.isFinite(n) || n < 0)) return;
+    this.#state.lineDash = dash.length % 2 ? dash.concat(dash) : dash;
+  }
+  getLineDash() { return this.#state.lineDash.slice(); }
   get textAlign() { return this.#state.textAlign; }
   set textAlign(value) { if (TEXT_ALIGNS.has(value)) this.#state.textAlign = value; }
   get textBaseline() { return this.#state.textBaseline; }
@@ -593,8 +605,6 @@ export class CanvasRenderingContext2D {
   set fontVariantCaps(value) { this.#unsupported('fontVariantCaps', value); }
   get textRendering() { return this.#state.textRendering; }
   set textRendering(value) { this.#unsupported('textRendering', value); }
-  get lineDashOffset() { return this.#state.lineDashOffset; }
-  set lineDashOffset(value) { this.#unsupported('lineDashOffset', value); }
   #unsupported(name, value) {
     if (String(value) !== String(UNSUPPORTED_DEFAULTS[name])) logOnce(`CanvasRenderingContext2D.${name} is not implemented`);
     this.#state[name] = value;
@@ -690,7 +700,10 @@ export class CanvasRenderingContext2D {
   }
   #strokeStyle() {
     const state = this.#state;
-    return { width: state.lineWidth, miterLimit: state.miterLimit, join: state.lineJoin, cap: state.lineCap };
+    return {
+      width: state.lineWidth, miterLimit: state.miterLimit, join: state.lineJoin, cap: state.lineCap,
+      dash: state.lineDash, dashOffset: state.lineDashOffset,
+    };
   }
   #drawPath(path, pathTransform, rule, stroke) {
     if (!this.#drawable() || !isInvertibleTransform(this.#state.transform) || !hasSegments(path)) return;
@@ -847,6 +860,6 @@ export class CanvasRenderingContext2D {
 for (const name of NOT_IMPLEMENTED) {
   CanvasRenderingContext2D.prototype[name] = function () {
     logOnce(`CanvasRenderingContext2D.${name} is not implemented`);
-    return name === 'getLineDash' ? [] : name === 'createPattern' ? null : name.startsWith('isPointIn') ? false : undefined;
+    return name === 'createPattern' ? null : name.startsWith('isPointIn') ? false : undefined;
   };
 }

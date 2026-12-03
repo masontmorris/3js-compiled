@@ -106,7 +106,7 @@ impl From<FillRule> for Fill {
     }
 }
 
-#[derive(Deserialize, Clone, Copy, Debug)]
+#[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct StrokeStyle {
     pub width: f64,
@@ -114,6 +114,10 @@ pub struct StrokeStyle {
     pub join: LineJoin,
     #[serde(default)]
     pub cap: LineCap,
+    #[serde(default)]
+    pub dash: Vec<f64>,
+    #[serde(default)]
+    pub dash_offset: f64,
 }
 
 #[derive(Deserialize, Clone, Copy, Debug)]
@@ -133,9 +137,9 @@ pub enum LineCap {
     Square,
 }
 
-impl From<StrokeStyle> for Stroke {
-    fn from(style: StrokeStyle) -> Self {
-        Stroke::new(style.width)
+impl From<&StrokeStyle> for Stroke {
+    fn from(style: &StrokeStyle) -> Self {
+        let stroke = Stroke::new(style.width)
             .with_join(match style.join {
                 LineJoin::Miter => Join::Miter,
                 LineJoin::Round => Join::Round,
@@ -146,7 +150,17 @@ impl From<StrokeStyle> for Stroke {
                 LineCap::Round => Cap::Round,
                 LineCap::Square => Cap::Square,
             })
-            .with_miter_limit(style.miter_limit)
+            .with_miter_limit(style.miter_limit);
+        let period = style.dash.iter().sum::<f64>();
+        if period.is_finite()
+            && period > 0.0
+            && style.dash_offset.is_finite()
+            && style.dash.iter().all(|&length| length >= 0.0)
+        {
+            stroke.with_dashes(style.dash_offset, &style.dash)
+        } else {
+            stroke
+        }
     }
 }
 
@@ -417,7 +431,7 @@ impl Painter {
         style: &Style,
         path: &BezPath,
         transform: [f64; 6],
-        stroke: StrokeStyle,
+        stroke: &StrokeStyle,
     ) {
         let ctm = affine(style.transform);
         let inverse = ctm.inverse();
@@ -593,7 +607,7 @@ impl Painter {
                 (x, y),
                 x_scale,
                 style,
-                stroke,
+                stroke.as_ref(),
                 level,
             );
         }
@@ -609,7 +623,7 @@ impl Painter {
         (x, y): (f64, f64),
         x_scale: f64,
         style: &Style,
-        stroke: Option<StrokeStyle>,
+        stroke: Option<&StrokeStyle>,
         level: usize,
     ) {
         let face = fonts.get(run.instance.face);
@@ -1079,6 +1093,51 @@ mod tests {
             (126..=129).contains(&pixel[0]) && pixel[1] == 0 && (126..=129).contains(&pixel[3]),
             "{pixel:?}"
         );
+    }
+
+    #[test]
+    fn a_dashed_stroke_leaves_gaps_shifted_by_the_offset() {
+        let mut painter = Painter::default();
+        let style = Style {
+            paint: Paint::Color {
+                rgba: [0.0, 0.0, 0.0, 1.0],
+            },
+            alpha: 1.0,
+            transform: IDENTITY,
+            clips: vec![],
+        };
+        let mut path = BezPath::new();
+        path.move_to((0.0, 1.0));
+        path.line_to((16.0, 1.0));
+        for (dash, dash_offset, expected) in [
+            (vec![4.0, 4.0], 0.0, [255, 255, 255, 255, 0, 0, 0, 0]),
+            (vec![4.0, 4.0], 2.0, [255, 255, 0, 0, 0, 0, 255, 255]),
+            (vec![0.0, 0.0], 2.0, [255; 8]),
+        ] {
+            let mut pixels = [0; 16 * 2 * 4];
+            let stroke = StrokeStyle {
+                width: 2.0,
+                miter_limit: 10.0,
+                join: LineJoin::Miter,
+                cap: LineCap::Butt,
+                dash,
+                dash_offset,
+            };
+            painter.stroke_path(
+                &mut surface(&mut pixels, 16, 2),
+                &style,
+                &path,
+                IDENTITY,
+                &stroke,
+            );
+            assert_eq!(
+                pixels.as_chunks::<4>().0[..8]
+                    .iter()
+                    .map(|p| p[3])
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 
     #[test]
