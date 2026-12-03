@@ -55,6 +55,8 @@ setHost({
 setCanvasHost({
   fontLoad: bytes => ops.op_canvas2d_font_load(bytes),
   fillRect: (pixels, width, height, draw) => ops.op_canvas2d_fill_rect(pixels, width, height, draw),
+  fillPath: (pixels, width, height, draw) => ops.op_canvas2d_fill_path(pixels, width, height, draw),
+  strokePath: (pixels, width, height, draw) => ops.op_canvas2d_stroke_path(pixels, width, height, draw),
   clearRect: (pixels, width, height, draw) => ops.op_canvas2d_clear_rect(pixels, width, height, draw),
   drawImage: (pixels, width, height, image, draw) => ops.op_canvas2d_draw_image(pixels, width, height, image, draw),
   text: (pixels, width, height, draw) => ops.op_canvas2d_text(pixels, width, height, draw),
