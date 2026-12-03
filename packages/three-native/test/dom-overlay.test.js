@@ -166,6 +166,33 @@ test('matching specificity, importance, shorthand order and sheet order decide t
   assert.deepEqual(values(), ['3px', '', '', '']);
 });
 
+test('selector buckets preserve source order and recheck ancestors and siblings', () => {
+  const { document } = page();
+  document.head.innerHTML = `<style>
+    .active button, button[data-variant] { color: red; }
+    div > .target { color: blue; }
+    .enabled + button { color: green; }
+    #absent, [data-variant] { width: 20px; }
+    button::unsupported { color: black !important; }
+  </style>`;
+  document.body.innerHTML = '<div class="active"><span></span><button class="target"></button></div>';
+  const button = document.querySelector('button');
+  const values = () => {
+    const { color, width } = getComputedStyle(button);
+    return [color, width];
+  };
+  assert.deepEqual(values(), ['blue', '']);
+  button.previousElementSibling.className = 'enabled';
+  assert.deepEqual(values(), ['green', '']);
+  button.previousElementSibling.remove();
+  button.className = '';
+  assert.deepEqual(values(), ['red', '']);
+  button.parentElement.className = '';
+  assert.deepEqual(values(), ['', '']);
+  button.setAttribute('data-variant', '');
+  assert.deepEqual(values(), ['red', '20px']);
+});
+
 test('only connected stylesheet sources apply, and edits show up in the next style and layout pass', () => {
   const { document } = page();
   document.head.innerHTML = '<link rel="stylesheet" href="hud.css"><style></style>';

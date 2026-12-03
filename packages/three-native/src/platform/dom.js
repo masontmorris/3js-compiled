@@ -197,6 +197,7 @@ function invalidSelector(selector) {
 }
 function parseCompound(text, selector) {
   const tests = [];
+  let key;
   let specificity = [0, 0, 0, 0];
   const pattern = /^(?:(\*|[a-zA-Z][\w-]*)|#([\w-]+)|\.([\w-]+)|\[\s*([\w:-]+)\s*(?:([~|^$*]?=)\s*(?:"([^"]*)"|'([^']*)'|([\w-]+))\s*(i)?\s*)?\]|:(not|is|where)\(([^()]*)\)|:([\w-]+))/;
   let rest = text;
@@ -208,12 +209,15 @@ function parseCompound(text, selector) {
     if (tag) {
       if (rest.length + match[0].length !== text.length) throw invalidSelector(selector);
       if (tag === '*') continue;
+      key ??= `t:${tag.toLowerCase()}`;
       specificity[3]++;
       tests.push(element => element[NAMESPACE] === HTML_NAMESPACE ? element.localName.toLowerCase() === tag.toLowerCase() : element.localName === tag);
     } else if (id) {
+      key = `#${id}`;
       specificity[1]++;
       tests.push(element => element.id === id);
     } else if (className) {
+      if (!key || key.startsWith('t:')) key = `.${className}`;
       specificity[2]++;
       tests.push(element => element.classList.contains(className));
     } else if (attribute) {
@@ -257,7 +261,7 @@ function parseCompound(text, selector) {
       tests.push(test);
     }
   }
-  return { test: element => tests.every(test => test(element)), specificity };
+  return { test: element => tests.every(test => test(element)), specificity, key };
 }
 function compileComplex(text, selector) {
   const parts = [];
@@ -271,11 +275,13 @@ function compileComplex(text, selector) {
   if (!parts.length || parts.some((part, i) => isCombinator(part)
     && (i === 0 || i === parts.length - 1 || isCombinator(parts[i - 1])))) throw invalidSelector(selector);
   const steps = [];
+  let key;
   let specificity = [0, 0, 0, 0];
   for (let i = parts.length - 1; i >= 0; i--) {
     if (isCombinator(parts[i])) continue;
     const combinator = i > 0 && isCombinator(parts[i - 1]) ? parts[i - 1] : ' ';
     const compound = parseCompound(parts[i], selector);
+    if (!steps.length) key = compound.key;
     specificity = addSpecificity(specificity, compound.specificity);
     steps.push({ test: compound.test, combinator });
   }
@@ -292,7 +298,7 @@ function compileComplex(text, selector) {
     for (let ancestor = element.parentElement; ancestor; ancestor = ancestor.parentElement) if (match(ancestor, index + 1)) return true;
     return false;
   };
-  return { test: element => match(element, 0), specificity };
+  return { test: element => match(element, 0), specificity, key };
 }
 function compile(selector) {
   selector = String(selector);
@@ -308,6 +314,7 @@ function compile(selector) {
     compiled = {
       test: element => alternatives.some(({ test }) => test(element)),
       matchingSpecificity: element => alternatives.find(({ test }) => test(element))?.specificity,
+      keys: alternatives.some(({ key }) => !key) ? [] : [...new Set(alternatives.map(({ key }) => key))],
       specificity: alternatives[0].specificity,
     };
     if (selectorCache.size > 1000) selectorCache.clear();
@@ -350,10 +357,10 @@ function parseStylesheet(text, media = []) {
         if (query) {
           for (const rule of parseStylesheet(contents, [...media, query])) rules.push(rule);
         } else if (selector && !selector.startsWith('@')) {
-          let matchingSpecificity;
-          try { ({ matchingSpecificity } = compile(selector)); }
+          let compiled;
+          try { compiled = compile(selector); }
           catch (error) { if (error.name !== 'SyntaxError') throw error; }
-          if (matchingSpecificity) rules.push({ matchingSpecificity, media, declarations: [...expandedDeclarations(declarationList(contents))] });
+          if (compiled) rules.push({ compiled, media, declarations: [...expandedDeclarations(declarationList(contents))] });
         }
       }
       if (depth === 0) start = end + 1;
@@ -475,8 +482,31 @@ function substituteVariables(value, custom) {
   return (result + value.slice(end)).trim();
 }
 
-export function createStyleResolver(document) {
+function indexStyleRules(document) {
   const rules = document ? [...styleRules(document)] : [];
+  const unindexed = [];
+  const buckets = new Map();
+  for (const [index, { compiled: { keys } }] of rules.entries()) {
+    if (!keys.length) unindexed.push(index);
+    for (const key of keys) {
+      if (!buckets.has(key)) buckets.set(key, []);
+      buckets.get(key).push(index);
+    }
+  }
+  return function* candidates(element) {
+    const indices = new Set(unindexed);
+    function add(key) {
+      for (const index of buckets.get(key) ?? []) indices.add(index);
+    }
+    add(`t:${element.localName.toLowerCase()}`);
+    if (element.id) add(`#${element.id}`);
+    for (const name of element.classList) add(`.${name}`);
+    for (const index of [...indices].sort((a, b) => a - b)) yield rules[index];
+  };
+}
+
+export function createStyleResolver(document) {
+  const candidates = indexStyleRules(document);
   const styles = new Map();
   function resolve(element) {
     if (styles.has(element)) return styles.get(element);
@@ -490,8 +520,8 @@ export function createStyleResolver(document) {
         winners.set(name, { ...declaration, specificity, base });
       }
     }
-    if (element.isConnected) for (const rule of rules) {
-      const specificity = rule.matchingSpecificity(element);
+    if (element.isConnected) for (const rule of candidates(element)) {
+      const specificity = rule.compiled.matchingSpecificity(element);
       if (specificity) apply(rule.declarations, specificity, rule.base);
     }
     if (element[STYLE]) apply(expandedDeclarations(element[STYLE][DECLARATIONS]), INLINE_SPECIFICITY);
