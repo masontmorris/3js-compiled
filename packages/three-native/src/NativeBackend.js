@@ -68,6 +68,7 @@ class RecordingBuffer {
   // too.
   mapAsync(mode, offset = 0, size) {
     const device = this.device;
+    if (device.failure) return Promise.reject(device.failure);
     if (device.destroyed) return Promise.reject(abortError('mapAsync failed: the device was lost before the map resolved'));
     if (this.pending) return Promise.reject(operationError('mapAsync failed: the buffer already has a map pending'));
     const range = size ?? Math.max(0, this.size - offset);
@@ -84,7 +85,7 @@ class RecordingBuffer {
       }, error => {
         if (this.pending !== pending) return;
         this.pending = null;
-        reject(operationError(error.message));
+        reject(error === device.failure ? error : operationError(error.message));
       });
     });
   }
@@ -688,6 +689,7 @@ export class RecordingDevice {
     this.onResponse = event => this.receiveResponses(event.responses);
     globalThis.addEventListener?.('gpu-response', this.onResponse);
     this.destroyed = false;
+    this.failure = null;
     this.features = new Set(features.filter(feature => feature !== 'subgroups'));
     this.limits = Object.freeze(granted);
     this.bundles = new FinalizationRegistry(handle => {
@@ -1186,6 +1188,7 @@ export class RecordingDevice {
 
   fail(error) {
     if (this.destroyed) return;
+    this.failure = error;
     this.destroyed = true;
     globalThis.removeEventListener?.('gpu-response', this.onResponse);
     for (const [request, pending] of this.pending) {

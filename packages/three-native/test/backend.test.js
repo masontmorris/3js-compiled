@@ -1085,10 +1085,18 @@ test('a fatal GPU frame settles pending promises without recording cleanup comma
   const unused = device.createShaderModule({ code: '' });
   const pendingInfo = shader.getCompilationInfo();
   const pendingWork = device.queue.onSubmittedWorkDone();
+  const buffer = device.createBuffer({ size: 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  const pendingMap = buffer.mapAsync(GPUMapMode.READ);
   device.takeFrame();
   const error = new Error('GPU command stream exceeds the per-frame record limit');
   device.fail(error);
-  await Promise.all([assert.rejects(pendingInfo, error), assert.rejects(pendingWork, error)]);
+  await Promise.all([
+    assert.rejects(pendingInfo, error),
+    assert.rejects(pendingWork, error),
+    assert.rejects(pendingMap, reason => reason === error),
+  ]);
+  assert.equal(buffer.mapState, 'unmapped');
+  await assert.rejects(buffer.mapAsync(GPUMapMode.READ), reason => reason === error);
   assert.deepEqual(await unused.getCompilationInfo(), { messages: [] });
   assert.deepEqual(await device.lost, { reason: 'unknown', message: error.message });
   assert.throws(() => device.takeFrame(), /Device is destroyed/);
