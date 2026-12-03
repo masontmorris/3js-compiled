@@ -13,6 +13,7 @@ use std::{
 };
 
 const WRITE_INTERVAL: Duration = Duration::from_millis(100);
+const LOCK_SUFFIX: &str = ".lock";
 
 pub enum Change {
     Set(String, String),
@@ -97,6 +98,35 @@ pub fn default_path(entry: &Path, local_app_data: &Path) -> PathBuf {
         .join("localStorage.json")
 }
 
+pub fn cookies_path(storage_path: &Path) -> Result<PathBuf> {
+    const COOKIES_FILE: &str = "cookies.json";
+    if storage_name_matches(storage_path, |name| name == COOKIES_FILE) {
+        anyhow::bail!(
+            "localStorage path is reserved for cookies: {}",
+            storage_path.display()
+        );
+    }
+    Ok(storage_path.with_file_name(COOKIES_FILE))
+}
+
+fn storage_name_matches(path: &Path, matches: impl Fn(&str) -> bool) -> bool {
+    let matches_path = |path: &Path| {
+        path.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            #[cfg(windows)]
+            let name = name
+                .split(':')
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches([' ', '.'])
+                .to_ascii_lowercase();
+            matches(&name)
+        })
+    };
+    matches_path(path)
+        || (cfg!(windows) && fs::canonicalize(path).is_ok_and(|resolved| matches_path(&resolved)))
+}
+
 /// One store file. The current form is an array of `[key, value]` pairs in insertion order; an older file is one
 /// JSON object, whose entries are taken in its order.
 #[derive(Deserialize)]
@@ -130,7 +160,7 @@ pub fn read(path: &Path) -> Result<Entries> {
 // Leave the sidecar in place so all processes always lock the same file, even after replacing the save.
 fn lock(path: &Path) -> Result<fs::File> {
     let mut lock_path = path.as_os_str().to_owned();
-    lock_path.push(".lock");
+    lock_path.push(LOCK_SUFFIX);
     let lock = OpenOptions::new()
         .write(true)
         .create(true)
@@ -211,6 +241,12 @@ impl Store {
     /// Opens the store and holds its exclusive lock until the writer has flushed the last changes.
     /// A file that cannot be read or parsed is left untouched and prevents the store from opening.
     pub fn open(path: PathBuf, log: impl Fn(String) + Send + 'static) -> Result<(Self, Entries)> {
+        if storage_name_matches(&path, |name| name.ends_with(LOCK_SUFFIX)) {
+            anyhow::bail!(
+                "storage file name is reserved for locks: {}",
+                path.display()
+            );
+        }
         let parent = parent(&path);
         fs::create_dir_all(parent)
             .with_context(|| format!("create storage directory {}", parent.display()))?;
@@ -398,6 +434,27 @@ mod tests {
         drop(store);
         let (_store, entries) = Store::open(path, |_| {})?;
         assert_eq!(entries.get("saved").map(String::as_str), Some("value"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_lock_path_cannot_be_used_as_storage() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cookies = dir.path().join("cookies.json");
+        let path = dir.path().join("cookies.json.lock");
+        let Err(error) = Store::open(path.clone(), |_| {}) else {
+            anyhow::bail!("opened a lock file as storage");
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "storage file name is reserved for locks: {}",
+                path.display()
+            )
+        );
+        assert!(!path.exists());
+        let (_cookie_store, _) = Store::open(cookies, |_| {})?;
+        assert_eq!(fs::metadata(path)?.len(), 0);
         Ok(())
     }
 
