@@ -78,6 +78,8 @@ A promise rejected with no handler fires a trusted, cancelable `unhandledrejecti
 
 `postMessage()` makes a structured clone in either direction, including cyclic objects, maps, sets, dates and typed arrays. Receive messages with `onmessage` or `addEventListener('message', ...)`. The host delivers replies and uncaught worker errors on the game thread during its event loop. `terminate()` discards pending replies; `self.close()` discards queued incoming work but preserves replies already sent. The host interrupts workers at shutdown and bounds the time it waits for them to exit.
 
+When module evaluation first yields at a top-level await, incoming messages can be delivered; register a listener before yielding because messages delivered without one are discarded.
+
 Workers can start nested workers. Blob URLs are shared across the page and its workers until revoked, and a classic worker can pass them to `importScripts()`.
 
 Transfer lists, shared memory, `SharedWorker`, service workers and network scripts are not supported.
