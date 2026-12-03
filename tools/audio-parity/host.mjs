@@ -6,7 +6,7 @@
 // device `--audio-device` names, Steam Streaming Speakers by default, and never to the default output. It needs the
 // window, so run it under the GPU lease.
 import { spawn } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { writeWav } from './wav.mjs';
@@ -35,7 +35,12 @@ export function runHost(entry, hash, out, { exe = hostExe, frames: count = frame
     const child = spawn(exe, args, { cwd: out, stdio: ['ignore', 'ignore', 'inherit'] });
     const timer = setTimeout(() => { child.kill(); fail(new Error(`host.mjs: the host did not exit within ${timeoutMs / 1000} s (pid ${child.pid})`)); }, timeoutMs);
     child.on('error', error => { clearTimeout(timer); fail(error); });
-    child.on('exit', code => { clearTimeout(timer); code === 0 ? done(readFileSync(join(out, 'host.log'), 'utf8')) : fail(new Error(`host exited with ${code}`)); });
+    child.on('exit', code => {
+      clearTimeout(timer);
+      if (code !== 0) return fail(new Error(`host exited with ${code}`));
+      const logPath = join(out, 'host.log');
+      done(log || existsSync(logPath) ? readFileSync(logPath, 'utf8') : '');
+    });
   });
 }
 
