@@ -73,6 +73,10 @@ jobs:
       - env:
           WGPU_BACKEND: dx12
         run: cargo test --locked -p threejsc-gpu --lib --test replay -- --ignored --test-threads 1
+      - name: Test headless offscreen GPU capture on WARP
+        env:
+          WGPU_BACKEND: dx12
+        run: cargo test --locked -p threejsc-host --test headless -- --ignored --test-threads 1
       - name: Release build smoke check (Windows)
         shell: pwsh
         env:
@@ -175,4 +179,8 @@ jobs:
         run: >-
           cargo test --locked -p threejsc-host --lib --features sdl3/build-from-source-unix-console
           overlay_capture_bytes_match_on_unorm_and_srgb_targets -- --ignored
+      - name: Test headless offscreen GPU capture on lavapipe
+        run: >-
+          cargo test --locked -p threejsc-host --test headless --features sdl3/build-from-source-unix-console
+          -- --ignored --test-threads 1
       - run: npm test

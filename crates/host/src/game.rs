@@ -40,6 +40,8 @@ struct State {
     log: Log,
     render: Option<Arc<RenderProgress>>,
     navigation: Option<Navigation>,
+    raf_pending: bool,
+    uncaught_errors: Vec<String>,
 }
 
 struct GpuFailure {
@@ -424,6 +426,19 @@ fn op_log(state: &mut OpState, #[string] message: &str) {
     }
     eprintln!("{message}");
 }
+const MAX_UNCAUGHT_ERRORS: usize = 64;
+
+#[op2(fast)]
+fn op_raf_pending(state: &mut OpState, pending: bool) {
+    state.borrow_mut::<State>().raf_pending = pending;
+}
+#[op2(fast)]
+fn op_uncaught_error(state: &mut OpState, #[string] message: &str) {
+    let errors = &mut state.borrow_mut::<State>().uncaught_errors;
+    if errors.len() < MAX_UNCAUGHT_ERRORS {
+        errors.push(message.to_owned());
+    }
+}
 extension!(
     host_ext,
     ops = [
@@ -438,7 +453,9 @@ extension!(
         op_now,
         op_log,
         op_navigate,
-        op_navigation_data
+        op_navigation_data,
+        op_raf_pending,
+        op_uncaught_error
     ]
 );
 
@@ -661,6 +678,8 @@ impl<'a> Game<'a> {
             log: Rc::clone(&window.log),
             render: window.render.clone(),
             navigation: None,
+            raf_pending: false,
+            uncaught_errors: Vec::new(),
         });
         js.op_state()
             .borrow_mut()
@@ -843,6 +862,19 @@ impl<'a> Game<'a> {
     pub fn generation(&self) -> u64 {
         self.generation
     }
+    pub fn raf_pending(&self) -> bool {
+        self.js.op_state().borrow().borrow::<State>().raf_pending
+    }
+    pub fn take_uncaught_errors(&mut self) -> Vec<String> {
+        std::mem::take(
+            &mut self
+                .js
+                .op_state()
+                .borrow_mut()
+                .borrow_mut::<State>()
+                .uncaught_errors,
+        )
+    }
     /// Runs timers as they fall due until the render thread has caught up. The host calls it
     /// after it takes a frame's commands and before it hands the frame to the render thread.
     pub fn idle(&mut self, timeout: Duration) -> Result<()> {
@@ -957,6 +989,7 @@ impl<'a> Game<'a> {
         });
         match destination {
             Ok((mut js, evaluation)) => {
+                let carried_errors = self.take_uncaught_errors();
                 // Both runtimes are on this thread. Leave the new isolate with no open scopes
                 // so the old one is current while dropping it; then reenter the new one.
                 unsafe { js.v8_isolate().exit() };
@@ -964,6 +997,12 @@ impl<'a> Game<'a> {
                 let shutdown = self.shutdown_workers();
                 drop(std::mem::replace(&mut self.js, js));
                 unsafe { self.js.v8_isolate().enter() };
+                self.js
+                    .op_state()
+                    .borrow_mut()
+                    .borrow_mut::<State>()
+                    .uncaught_errors
+                    .extend(carried_errors);
                 self.evaluation = Some(evaluation);
                 self.generation += 1;
                 shutdown?;
@@ -974,6 +1013,12 @@ impl<'a> Game<'a> {
                     let _ = writeln!(file, "{message}");
                 }
                 eprintln!("{message}");
+                let op_state = self.js.op_state();
+                let mut op_state = op_state.borrow_mut();
+                let errors = &mut op_state.borrow_mut::<State>().uncaught_errors;
+                if errors.len() < MAX_UNCAUGHT_ERRORS {
+                    errors.push(message);
+                }
             }
         }
         Ok(())

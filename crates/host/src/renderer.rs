@@ -50,17 +50,28 @@ struct WindowHandles {
 unsafe impl Send for WindowHandles {}
 unsafe impl Sync for WindowHandles {}
 
-/// The window surface and its device. The main thread creates it from the window, and the render
-/// thread owns it.
+enum TargetOutput {
+    Window {
+        surface: wgpu::Surface<'static>,
+        instance: wgpu::Instance,
+        handles: WindowHandles,
+        config: wgpu::SurfaceConfiguration,
+    },
+    Offscreen {
+        texture: wgpu::Texture,
+        format: wgpu::TextureFormat,
+        size: (u32, u32),
+    },
+}
+
+/// The presentation target and its device. The main thread creates it (from a window or offscreen),
+/// and the renderer owns it.
 pub struct Target {
-    surface: wgpu::Surface<'static>,
-    instance: wgpu::Instance,
-    handles: WindowHandles,
+    output: TargetOutput,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     health: DeviceHealth,
     queue: wgpu::Queue,
-    config: wgpu::SurfaceConfiguration,
 }
 /// Lives on the render thread, because wgpu error scopes belong to the thread that pushes them.
 pub struct Renderer {
@@ -76,27 +87,36 @@ pub struct Renderer {
     /// Whether the game has drawn since the host started.
     drawn: bool,
 }
-/// The window's surface and what draws the canvas into it.
+/// The output target (window surface or offscreen texture) and what draws the canvas into it.
 struct Presenter {
-    surface: wgpu::Surface<'static>,
-    instance: wgpu::Instance,
-    handles: WindowHandles,
+    output: TargetOutput,
     device: wgpu::Device,
     health: DeviceHealth,
-    config: wgpu::SurfaceConfiguration,
-    /// Draws `scaled` over the whole window.
+    /// Draws `scaled` over the whole output.
     stretch: wgpu::RenderPipeline,
     /// A copy of `game` and its bilinear bind group for `stretch`, kept while `game` keeps its
     /// size. `game` has a canvas's usages, which exclude sampling.
     scaled: Option<(wgpu::Texture, wgpu::BindGroup)>,
     overlay: Option<Compositor>,
 }
-/// A frame's surface texture, and the buffer that receives a copy of it for the frame's captures.
+enum ShownTexture {
+    Surface(wgpu::SurfaceTexture),
+    Offscreen(wgpu::Texture),
+}
+/// A frame's output texture, and the buffer that receives a copy of it for the frame's captures.
 struct Shown {
-    surface: wgpu::SurfaceTexture,
+    target: ShownTexture,
     acquire_wait: Duration,
     acquired: Instant,
     capture: Option<wgpu::Buffer>,
+}
+impl Shown {
+    fn texture(&self) -> &wgpu::Texture {
+        match &self.target {
+            ShownTexture::Surface(surface) => &surface.texture,
+            ShownTexture::Offscreen(texture) => texture,
+        }
+    }
 }
 
 struct DeviceHealth(Arc<OnceLock<(wgpu::DeviceLostReason, String)>>);
@@ -139,7 +159,7 @@ fn surface_attempt(
         Success(surface) | Suboptimal(surface) => {
             let acquired = Instant::now();
             SurfaceAttempt::Ready(Shown {
-                surface,
+                target: ShownTexture::Surface(surface),
                 acquire_wait: acquired - started,
                 acquired,
                 capture: None,
@@ -274,7 +294,136 @@ fn surface_config(
     })
 }
 
+fn offscreen_adapter_rank(
+    order: &[wgpu::Backend],
+    backend: wgpu::Backend,
+    device_type: wgpu::DeviceType,
+    name: &str,
+) -> Option<(bool, usize, u8)> {
+    let backend_rank = order.iter().position(|candidate| *candidate == backend)?;
+    let software = matches!(device_type, wgpu::DeviceType::Cpu);
+    let virtual_name = name.to_ascii_lowercase().contains("virtual");
+    let device_rank = match device_type {
+        wgpu::DeviceType::DiscreteGpu if !virtual_name => 0,
+        wgpu::DeviceType::IntegratedGpu if !virtual_name => 1,
+        wgpu::DeviceType::Other if backend == wgpu::Backend::Gl && !virtual_name => 2,
+        wgpu::DeviceType::VirtualGpu
+        | wgpu::DeviceType::DiscreteGpu
+        | wgpu::DeviceType::IntegratedGpu => 3,
+        wgpu::DeviceType::Cpu => 4,
+        wgpu::DeviceType::Other => 5,
+    };
+    Some((software, backend_rank, device_rank))
+}
+
+fn offscreen_texture(
+    device: &wgpu::Device,
+    (width, height): (u32, u32),
+    format: wgpu::TextureFormat,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("offscreen target"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
 impl Target {
+    pub async fn new_offscreen(size: (u32, u32)) -> Result<(Self, String)> {
+        let order = backend_order(std::env::consts::OS);
+        let backends = order
+            .iter()
+            .copied()
+            .map(wgpu::Backends::from)
+            .fold(wgpu::Backends::empty(), |all, backend| all | backend);
+        let backends = backends.with_env() & backends & wgpu::Instance::enabled_backend_features();
+        if backends.is_empty() {
+            bail!("no enabled wgpu backend matches the platform and WGPU_BACKEND");
+        }
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let mut adapters: Vec<_> = instance
+            .enumerate_adapters(backends)
+            .await
+            .into_iter()
+            .filter_map(|adapter| {
+                let info = adapter.get_info();
+                let rank =
+                    offscreen_adapter_rank(order, info.backend, info.device_type, &info.name)?;
+                Some((rank, info, adapter))
+            })
+            .collect();
+        adapters.sort_by_key(|(rank, _, _)| *rank);
+        let size = (size.0.max(1), size.1.max(1));
+        let mut last_error = None;
+        for (_, info, adapter) in adapters {
+            let opened = async {
+                let (device, queue) = adapter
+                    .request_device(&wgpu::DeviceDescriptor {
+                        label: Some("threejsc-headless"),
+                        required_features: wgpu::Features::empty(),
+                        required_limits: wgpu::Limits::default(),
+                        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                        memory_hints: wgpu::MemoryHints::Performance,
+                        trace: wgpu::Trace::Off,
+                    })
+                    .await
+                    .context("request the offscreen device")?;
+                let health = DeviceHealth::watch(&device);
+                let texture =
+                    checked_surface(&device, || offscreen_texture(&device, size, CANVAS_FORMAT));
+                health.check()?;
+                let texture = texture.context("create the offscreen target texture")?;
+                Ok::<_, anyhow::Error>((device, queue, health, texture))
+            }
+            .await;
+            let (device, queue, health, texture) = match opened {
+                Ok(opened) => opened,
+                Err(error) => {
+                    last_error = Some(error.context(format!("{} ({:?})", info.name, info.backend)));
+                    continue;
+                }
+            };
+            let description = format!(
+                "adapter: {} ({:?}, {:?}), maxTextureDimension2D {}",
+                info.name,
+                info.backend,
+                info.device_type,
+                adapter.limits().max_texture_dimension_2d
+            );
+            return Ok((
+                Self {
+                    output: TargetOutput::Offscreen {
+                        texture,
+                        format: CANVAS_FORMAT,
+                        size,
+                    },
+                    adapter,
+                    device,
+                    health,
+                    queue,
+                },
+                description,
+            ));
+        }
+        Err(last_error.unwrap_or_else(|| {
+            anyhow::anyhow!("no adapter in {backends:?} supports offscreen rendering")
+        }))
+    }
+
     pub async fn new(window: &Window, vsync: bool) -> Result<(Self, String)> {
         let handles = WindowHandles::new(window).context("get SDL window and display handles")?;
         let order = backend_order(std::env::consts::OS);
@@ -363,14 +512,16 @@ impl Target {
             }
             return Ok((
                 Self {
-                    surface,
-                    instance,
-                    handles,
+                    output: TargetOutput::Window {
+                        surface,
+                        instance,
+                        handles,
+                        config,
+                    },
                     adapter,
                     device,
                     health,
                     queue,
-                    config,
                 },
                 description,
             ));
@@ -393,14 +544,18 @@ impl Target {
 }
 impl Renderer {
     pub fn new(target: Target, gpu_frame_limits: threejsc_gpu::FrameLimits) -> Result<Self> {
+        let (size, format) = match &target.output {
+            TargetOutput::Window { config, .. } => ((config.width, config.height), config.format),
+            TargetOutput::Offscreen { size, format, .. } => (*size, *format),
+        };
         let resources = checked_surface(&target.device, || {
             (
-                game_texture(&target.device, &target.config),
-                stretch_pipeline(&target.device, target.config.format),
+                game_texture(&target.device, size),
+                stretch_pipeline(&target.device, format),
             )
         });
         target.health.check()?;
-        let (game, stretch) = resources.context("create the window rendering resources")?;
+        let (game, stretch) = resources.context("create the rendering resources")?;
         Ok(Self {
             executor: threejsc_gpu::Executor::with_adapter(
                 target.adapter.clone(),
@@ -413,15 +568,12 @@ impl Renderer {
             game,
             drawn: false,
             window: Presenter {
+                output: target.output,
                 stretch,
                 scaled: None,
                 overlay: None,
-                surface: target.surface,
-                instance: target.instance,
-                handles: target.handles,
                 device: target.device,
                 health: target.health,
-                config: target.config,
             },
             queue: target.queue,
         })
@@ -514,11 +666,23 @@ impl Renderer {
                 self.window.health.check()?;
                 saved?;
             }
-            // wgpu exposes transient surface statuses on acquire, not on Queue::present.
-            let presented =
-                checked_surface(&self.window.device, || self.queue.present(shown.surface));
-            self.window.health.check()?;
-            presented.context("present the window surface")?;
+            match shown.target {
+                ShownTexture::Surface(surface) => {
+                    // wgpu exposes transient surface statuses on acquire, not on Queue::present.
+                    let presented =
+                        checked_surface(&self.window.device, || self.queue.present(surface));
+                    self.window.health.check()?;
+                    presented.context("present the window surface")?;
+                }
+                ShownTexture::Offscreen(_) => {
+                    // Without a swapchain, wait for each non-captured frame so tight headless
+                    // loops cannot queue an unbounded backlog on software adapters like WARP.
+                    if shown.capture.is_none() {
+                        wait_for_gpu(&self.window.device, Instant::now() + GPU_TIMEOUT)
+                            .context("finish the offscreen frame")?;
+                    }
+                }
+            }
             (
                 (shown.acquire_wait >= Duration::from_micros(250)).then_some(shown.acquired),
                 (shown.acquired - shown.acquire_wait, shown.acquired),
@@ -554,31 +718,88 @@ impl Renderer {
     }
 }
 impl Presenter {
-    /// Draws the window with `device` from now on, which the game's `requestDevice()` replaced.
+    fn format(&self) -> wgpu::TextureFormat {
+        match &self.output {
+            TargetOutput::Window { config, .. } => config.format,
+            TargetOutput::Offscreen { format, .. } => *format,
+        }
+    }
+
+    fn size(&self) -> (u32, u32) {
+        match &self.output {
+            TargetOutput::Window { config, .. } => (config.width, config.height),
+            TargetOutput::Offscreen { size, .. } => *size,
+        }
+    }
+
+    fn view_formats(&self) -> &[wgpu::TextureFormat] {
+        match &self.output {
+            TargetOutput::Window { config, .. } => &config.view_formats,
+            TargetOutput::Offscreen { .. } => &[],
+        }
+    }
+
+    /// Draws the output with `device` from now on, which the game's `requestDevice()` replaced.
     /// wgpu resizes a configured swap chain in place, and the old one belongs to the old device's
     /// queue, so the new device gets a new surface. DXGI allows one swap chain per window, and the
     /// old surface's lasts while the old device's finished submissions hold its textures, which
     /// only a poll of that device frees, so the old device finishes its work first.
     fn adopt(&mut self, device: &wgpu::Device) -> Result<()> {
-        self.replace_surface()?;
+        self.drain(Instant::now() + GPU_TIMEOUT)
+            .context("drain the previous device before adoption")?;
+        if let TargetOutput::Window {
+            surface,
+            instance,
+            handles,
+            ..
+        } = &mut self.output
+            && !matches!(
+                handles.window,
+                wgpu::rwh::RawWindowHandle::AppKit(_) | wgpu::rwh::RawWindowHandle::UiKit(_)
+            )
+        {
+            *surface = unsafe { instance.create_surface_unsafe(handles.target())? };
+        }
         self.device = device.clone();
         self.health = DeviceHealth::watch(device);
-        let stretch = checked_surface(device, || stretch_pipeline(device, self.config.format));
+        let format = self.format();
+        let stretch = checked_surface(device, || stretch_pipeline(device, format));
         self.health.check()?;
-        self.stretch = stretch.context("create the window pipeline on the new device")?;
+        self.stretch = stretch.context("create the stretch pipeline on the new device")?;
         self.scaled = None;
         self.overlay = None;
-        self.configure().context("adopt the new window device")
+        match &mut self.output {
+            TargetOutput::Window { .. } => self.configure().context("adopt the new window device"),
+            TargetOutput::Offscreen {
+                texture,
+                format,
+                size,
+            } => {
+                let next = checked_surface(&self.device, || {
+                    offscreen_texture(&self.device, *size, *format)
+                });
+                self.health.check()?;
+                *texture = next.context("recreate the offscreen target on the new device")?;
+                Ok(())
+            }
+        }
     }
 
     fn replace_surface(&mut self) -> Result<()> {
         self.drain(Instant::now() + GPU_TIMEOUT)
             .context("drain the previous window surface")?;
-        if !matches!(
-            self.handles.window,
-            wgpu::rwh::RawWindowHandle::AppKit(_) | wgpu::rwh::RawWindowHandle::UiKit(_)
-        ) {
-            self.surface = unsafe { self.instance.create_surface_unsafe(self.handles.target())? };
+        if let TargetOutput::Window {
+            surface,
+            instance,
+            handles,
+            ..
+        } = &mut self.output
+            && !matches!(
+                handles.window,
+                wgpu::rwh::RawWindowHandle::AppKit(_) | wgpu::rwh::RawWindowHandle::UiKit(_)
+            )
+        {
+            *surface = unsafe { instance.create_surface_unsafe(handles.target())? };
         }
         Ok(())
     }
@@ -591,31 +812,63 @@ impl Presenter {
     }
 
     fn configure(&self) -> Result<()> {
+        let TargetOutput::Window {
+            surface, config, ..
+        } = &self.output
+        else {
+            return Ok(());
+        };
         self.drain(Instant::now() + GPU_TIMEOUT)
             .context("drain the window before configuring its surface")?;
-        let configured = checked_surface(&self.device, || {
-            self.surface.configure(&self.device, &self.config)
-        });
+        let configured = checked_surface(&self.device, || surface.configure(&self.device, config));
         self.health.check()?;
         configured.context("configure the window surface")
     }
 
     fn resize(&mut self, (width, height): (u32, u32)) -> Result<()> {
-        if width != self.config.width || height != self.config.height {
-            self.config.width = width;
-            self.config.height = height;
-            self.configure().context("resize the window surface")?;
+        match &mut self.output {
+            TargetOutput::Window { config, .. } => {
+                if width != config.width || height != config.height {
+                    config.width = width;
+                    config.height = height;
+                    self.configure().context("resize the window surface")?;
+                }
+            }
+            TargetOutput::Offscreen {
+                texture,
+                format,
+                size,
+            } => {
+                if (width, height) != *size {
+                    *size = (width, height);
+                    let next = checked_surface(&self.device, || {
+                        offscreen_texture(&self.device, *size, *format)
+                    });
+                    self.health.check()?;
+                    *texture = next.context("resize the offscreen target")?;
+                }
+            }
         }
         Ok(())
     }
 
     fn acquire(&mut self) -> Result<Option<Shown>> {
+        if let TargetOutput::Offscreen { texture, .. } = &self.output {
+            return Ok(Some(Shown {
+                target: ShownTexture::Offscreen(texture.clone()),
+                acquire_wait: Duration::ZERO,
+                acquired: Instant::now(),
+                capture: None,
+            }));
+        }
         acquire_with_recovery(
             self,
             |window| {
+                let TargetOutput::Window { surface, .. } = &window.output else {
+                    unreachable!("offscreen targets return before recovery")
+                };
                 let started = Instant::now();
-                let texture =
-                    checked_surface(&window.device, || window.surface.get_current_texture());
+                let texture = checked_surface(&window.device, || surface.get_current_texture());
                 window.health.check()?;
                 surface_attempt(
                     texture.context("acquire the window surface texture")?,
@@ -630,7 +883,7 @@ impl Presenter {
             },
         )
     }
-    /// Encodes showing `canvas` in the frame's surface texture, or the clear color while the game
+    /// Encodes showing `canvas` in the frame's output texture, or the clear color while the game
     /// has not drawn, and a copy of the result into a new buffer when `capture` is set.
     fn encode(
         &mut self,
@@ -640,7 +893,9 @@ impl Presenter {
         queue: &wgpu::Queue,
         frame: &Frame,
     ) -> (wgpu::CommandBuffer, Option<wgpu::Buffer>) {
-        let target = &shown.surface.texture;
+        let target = shown.texture();
+        let (width, height) = self.size();
+        let format = self.format();
         let capture = !frame.captures.is_empty();
         let mut encoder = self
             .device
@@ -648,8 +903,8 @@ impl Presenter {
                 label: Some("frame"),
             });
         let size = wgpu::Extent3d {
-            width: self.config.width,
-            height: self.config.height,
+            width,
+            height,
             depth_or_array_layers: 1,
         };
         let capture_texture = (capture && !target.usage().contains(wgpu::TextureUsages::COPY_SRC))
@@ -662,7 +917,7 @@ impl Presenter {
                     dimension: wgpu::TextureDimension::D2,
                     format: target.format(),
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &self.config.view_formats,
+                    view_formats: self.view_formats(),
                 })
             });
         let destinations = std::iter::once(target).chain(capture_texture.as_ref());
@@ -707,13 +962,13 @@ impl Presenter {
         }
         if let Some(overlay) = &frame.overlay {
             self.overlay
-                .get_or_insert_with(|| Compositor::new(&self.device, self.config.format))
+                .get_or_insert_with(|| Compositor::new(&self.device, format))
                 .encode(&self.device, queue, &mut encoder, destinations, overlay);
         }
         let capture = capture.then(|| {
             let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("capture"),
-                size: u64::from(self.stride()) * u64::from(self.config.height),
+                size: u64::from(self.stride()) * u64::from(height),
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
@@ -729,7 +984,7 @@ impl Presenter {
                     layout: wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(self.stride()),
-                        rows_per_image: Some(self.config.height),
+                        rows_per_image: Some(height),
                     },
                 },
                 size,
@@ -739,11 +994,13 @@ impl Presenter {
         (encoder.finish(), capture)
     }
     fn stride(&self) -> u32 {
-        (self.config.width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+        let (width, _) = self.size();
+        (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
             * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
     }
-    /// Writes the window copy in `buffer`, which a submission has filled, to each capture path.
+    /// Writes the captured image in `buffer`, which a submission has filled, to each capture path.
     fn save(&self, buffer: &wgpu::Buffer, captures: &[&Path]) -> Result<()> {
+        let (width, height) = self.size();
         let stride = self.stride();
         let slice = buffer.slice(..);
         map_buffer(
@@ -752,15 +1009,12 @@ impl Presenter {
             wgpu::MapMode::Read,
             Instant::now() + GPU_TIMEOUT,
         )
-        .context("map the window capture buffer")?;
+        .context("map the capture buffer")?;
         let data = slice.get_mapped_range().inspect_err(|_| buffer.unmap())?;
-        let mut rgba = Vec::with_capacity((self.config.width * self.config.height * 4) as usize);
-        let bgra = self.config.format.remove_srgb_suffix() == CANVAS_FORMAT;
-        for row in data
-            .chunks(stride as usize)
-            .take(self.config.height as usize)
-        {
-            for pixel in row[..(self.config.width * 4) as usize].as_chunks::<4>().0 {
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        let bgra = self.format().remove_srgb_suffix() == CANVAS_FORMAT;
+        for row in data.chunks(stride as usize).take(height as usize) {
+            for pixel in row[..(width * 4) as usize].as_chunks::<4>().0 {
                 rgba.extend_from_slice(&if bgra {
                     [pixel[2], pixel[1], pixel[0], pixel[3]]
                 } else {
@@ -774,13 +1028,7 @@ impl Presenter {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)?;
             }
-            image::save_buffer(
-                path,
-                &rgba,
-                self.config.width,
-                self.config.height,
-                image::ColorType::Rgba8,
-            )?;
+            image::save_buffer(path, &rgba, width, height, image::ColorType::Rgba8)?;
         }
         Ok(())
     }
@@ -887,13 +1135,13 @@ fn scaled(
     (copy, group)
 }
 
-/// A texture with the window's initial size and the format and usages a stream sees on the canvas.
-fn game_texture(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::Texture {
+/// A texture with the initial size and the format and usages a stream sees on the canvas.
+fn game_texture(device: &wgpu::Device, (width, height): (u32, u32)) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("game"),
         size: wgpu::Extent3d {
-            width: config.width,
-            height: config.height,
+            width: width.max(1),
+            height: height.max(1),
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -915,6 +1163,38 @@ mod tests {
         assert_eq!(backend_order("windows"), &[Dx12, Vulkan, Gl]);
         assert_eq!(backend_order("linux"), &[Vulkan, Gl]);
         assert_eq!(backend_order("macos"), &[Metal]);
+    }
+
+    #[test]
+    fn offscreen_adapter_rank_prefers_hardware_then_platform_software() {
+        let linux = backend_order("linux");
+        let discrete = offscreen_adapter_rank(
+            linux,
+            wgpu::Backend::Vulkan,
+            wgpu::DeviceType::DiscreteGpu,
+            "RTX",
+        );
+        let integrated = offscreen_adapter_rank(
+            linux,
+            wgpu::Backend::Vulkan,
+            wgpu::DeviceType::IntegratedGpu,
+            "Intel",
+        );
+        let lavapipe = offscreen_adapter_rank(
+            linux,
+            wgpu::Backend::Vulkan,
+            wgpu::DeviceType::Cpu,
+            "llvmpipe",
+        );
+        let gl_cpu =
+            offscreen_adapter_rank(linux, wgpu::Backend::Gl, wgpu::DeviceType::Cpu, "llvmpipe");
+        assert!(discrete < integrated);
+        assert!(integrated < lavapipe);
+        assert!(lavapipe < gl_cpu);
+        assert_eq!(
+            offscreen_adapter_rank(linux, wgpu::Backend::Dx12, wgpu::DeviceType::Cpu, "WARP"),
+            None
+        );
     }
 
     #[test]

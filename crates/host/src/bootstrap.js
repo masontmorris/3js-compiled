@@ -160,6 +160,23 @@ ops.op_host_alive();
 globalThis.submitGpuCommands = bytes => {
   ops.op_gpu_submit(bytes);
 };
+const rawRequestAnimationFrame = globalThis.requestAnimationFrame;
+const rawCancelAnimationFrame = globalThis.cancelAnimationFrame;
+const pendingRaf = new Set();
+globalThis.requestAnimationFrame = callback => {
+  const id = rawRequestAnimationFrame(now => {
+    pendingRaf.delete(id);
+    return callback(now);
+  });
+  pendingRaf.add(id);
+  ops.op_raf_pending(true);
+  return id;
+};
+globalThis.cancelAnimationFrame = id => {
+  pendingRaf.delete(id);
+  rawCancelAnimationFrame(id);
+  ops.op_raf_pending(pendingRaf.size > 0);
+};
 // HTML's "report an exception": a cancelable error event at the window, whose message has Edge's "Uncaught " prefix,
 // and the console unless a listener cancels the event or onerror returns true. An exception thrown while reporting
 // goes to the console only. The platform shims make the window an EventTarget and define ErrorEvent.
@@ -173,12 +190,20 @@ function report(error) {
     const event = new ErrorEvent("error", { message, error, cancelable: true });
     try {
       if (typeof globalThis.onerror === "function" && globalThis.onerror(message, "", 0, 0, error) === true) event.preventDefault();
-    } catch (inner) { console.error(inner?.stack ?? String(inner)); }
+    } catch (inner) {
+      const innerText = inner?.stack ?? String(inner);
+      console.error(innerText);
+      ops.op_uncaught_error(innerText);
+    }
     globalThis.dispatchEvent(event);
     reporting = false;
     canceled = event.defaultPrevented;
   }
-  if (!canceled) console.error(error?.stack ?? String(error));
+  if (!canceled) {
+    const text = error?.stack ?? String(error);
+    console.error(text);
+    ops.op_uncaught_error(text);
+  }
 }
 globalThis.reportError = report;
 // The display's refresh interval in ms, which the host sets from its display mode. Frame starts cannot measure it: the
@@ -224,6 +249,7 @@ globalThis.__hostFrame = () => {
   ops.op_gpu_carry();
   framesBegan = performance.now();
   runAnimationFrameCallbacks(frameTimestamp, report, frameCheckpoint);
+  ops.op_raf_pending(pendingRaf.size > 0);
   if (!ops.op_gpu_submitted()) {
     try { globalThis.__gpuFrameEnd?.(); } catch (error) { report(error); }
   }

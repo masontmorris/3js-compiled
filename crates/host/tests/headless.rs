@@ -379,3 +379,300 @@ fn content_root_rejects_symlink_escapes() -> anyhow::Result<()> {
     assert_success(run_content(dir.path(), &entry, &[])?);
     Ok(())
 }
+
+#[test]
+fn headless_exits_nonzero_on_uncaught_sync_and_async_errors() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cases = [
+        (
+            "sync-throw.js",
+            "throw new Error('sync boom');\n",
+            "sync boom",
+        ),
+        (
+            "top-level-reject.js",
+            "await Promise.reject(new Error('top reject'));\n",
+            "top reject",
+        ),
+        (
+            "raf-throw.js",
+            "requestAnimationFrame(() => { throw new Error('raf boom'); });\n",
+            "raf boom",
+        ),
+        (
+            "timer-throw.js",
+            "setTimeout(() => { throw new Error('timer boom'); }, 0);\n",
+            "timer boom",
+        ),
+        (
+            "unhandled-rejection.js",
+            "Promise.reject(new Error('async unhandled'));\n",
+            "async unhandled",
+        ),
+    ];
+    for (name, source, expected) in cases {
+        let entry = dir.path().join(name);
+        fs::write(&entry, source)?;
+        let output = Command::new(env!("CARGO_BIN_EXE_host"))
+            .current_dir(dir.path())
+            .arg("--entry")
+            .arg(&entry)
+            .args(["--headless", "2"])
+            .output()?;
+        assert!(
+            !output.status.success(),
+            "{name} should exit non-zero\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected),
+            "{name} stderr should mention {expected:?}, got:\n{stderr}"
+        );
+    }
+
+    let handled = dir.path().join("handled.js");
+    fs::write(
+        &handled,
+        r#"
+        addEventListener('error', event => event.preventDefault());
+        addEventListener('unhandledrejection', event => event.preventDefault());
+        requestAnimationFrame(() => { throw new Error('canceled raf'); });
+        Promise.reject(new Error('canceled rejection'));
+        "#,
+    )?;
+    let output = Command::new(env!("CARGO_BIN_EXE_host"))
+        .current_dir(dir.path())
+        .arg("--entry")
+        .arg(&handled)
+        .args(["--headless", "2"])
+        .output()?;
+    assert_success(output);
+    Ok(())
+}
+
+#[test]
+fn headless_distinguishes_interactive_loop_and_menu_from_hung_entry() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+
+    let raf_entry = dir.path().join("interactive-raf.js");
+    fs::write(
+        &raf_entry,
+        r#"
+        let n = 0;
+        function loop() {
+          n += 1;
+          setClearColor(((n % 200) + 1) / 255, 0.5, 0.25, 1);
+          requestAnimationFrame(loop);
+        }
+        requestAnimationFrame(loop);
+        await new Promise(() => {});
+        "#,
+    )?;
+    let colors_path = dir.path().join("raf-colors.jsonl");
+    let output = Command::new(env!("CARGO_BIN_EXE_host"))
+        .current_dir(dir.path())
+        .arg("--entry")
+        .arg(&raf_entry)
+        .args([
+            "--headless",
+            "3",
+            "--startup-timeout",
+            "500",
+            "--dump-clear-colors",
+        ])
+        .arg(&colors_path)
+        .output()?;
+    assert_success(output);
+    let colors: Vec<[f64; 4]> = fs::read_to_string(&colors_path)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        colors.len(),
+        3,
+        "expected 3 headless frames after interactive loop"
+    );
+    assert_ne!(
+        colors[2][0], colors[0][0],
+        "rAF loop should advance across frames: {colors:?}"
+    );
+
+    let menu_entry = dir.path().join("interactive-menu.js");
+    fs::write(
+        &menu_entry,
+        r#"
+        document.body.innerHTML = `<button style="position:fixed;left:12px;top:12px;width:100px;height:40px;background:#2060a0">Start</button>`;
+        const button = document.body.firstElementChild;
+        await new Promise(resolve => button.addEventListener('click', resolve));
+        "#,
+    )?;
+    let output = Command::new(env!("CARGO_BIN_EXE_host"))
+        .current_dir(dir.path())
+        .arg("--entry")
+        .arg(&menu_entry)
+        .args(["--headless", "2", "--startup-timeout", "500"])
+        .output()?;
+    assert_success(output);
+
+    let loading_entry = dir.path().join("loading-screen.js");
+    fs::write(
+        &loading_entry,
+        r#"
+        let loading = true;
+        document.body.innerHTML = `<div style="position:fixed;left:0;top:0;width:100px;height:40px;background:#888">Loading</div>`;
+        function spin() {
+          if (!loading) return;
+          setClearColor(1, 0, 0, 1);
+          requestAnimationFrame(spin);
+        }
+        requestAnimationFrame(spin);
+        await new Promise(resolve => setTimeout(resolve, 350));
+        loading = false;
+        setClearColor(0, 1, 0, 1);
+        "#,
+    )?;
+    let loading_colors = dir.path().join("loading-colors.jsonl");
+    let output = Command::new(env!("CARGO_BIN_EXE_host"))
+        .current_dir(dir.path())
+        .arg("--entry")
+        .arg(&loading_entry)
+        .args([
+            "--headless",
+            "1",
+            "--startup-timeout",
+            "2000",
+            "--dump-clear-colors",
+        ])
+        .arg(&loading_colors)
+        .output()?;
+    assert_success(output);
+    let colors: Vec<[f64; 4]> = fs::read_to_string(&loading_colors)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        colors,
+        vec![[0.0, 1.0, 0.0, 1.0]],
+        "loading screen must finish entry init before headless capture starts"
+    );
+
+    let hung_entry = dir.path().join("hung.js");
+    fs::write(&hung_entry, "await new Promise(() => {});\n")?;
+    let output = Command::new(env!("CARGO_BIN_EXE_host"))
+        .current_dir(dir.path())
+        .arg("--entry")
+        .arg(&hung_entry)
+        .args(["--headless", "2", "--startup-timeout", "200"])
+        .output()?;
+    assert!(
+        !output.status.success(),
+        "hung entry module must exit non-zero"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("did not finish within 200 ms"),
+        "unexpected stderr for hung module:\n{stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU or software Vulkan/DX12 adapter (e.g. lavapipe or WARP)"]
+fn headless_captures_clear_color_and_record_pngs() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let entry = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/clear.js");
+    let capture = dir.path().join("frame2.png");
+    let output = Command::new(env!("CARGO_BIN_EXE_host"))
+        .current_dir(dir.path())
+        .arg("--entry")
+        .arg(&entry)
+        .args(["--headless", "4", "--capture-frame", "2", "--capture"])
+        .arg(&capture)
+        .output()?;
+    assert_success(output);
+    let image = image::open(&capture)?.to_rgba8();
+    assert_eq!(image.dimensions(), (1280, 720));
+    let pixel = image.get_pixel(640, 360).0;
+    assert!(
+        pixel[0].abs_diff(3) <= 1
+            && pixel[1].abs_diff(64) <= 1
+            && pixel[2].abs_diff(128) <= 1
+            && pixel[3] == 255,
+        "unexpected frame 2 pixel: {pixel:?}"
+    );
+
+    let record_dir = dir.path().join("frames");
+    let output = Command::new(env!("CARGO_BIN_EXE_host"))
+        .current_dir(dir.path())
+        .arg("--entry")
+        .arg(&entry)
+        .args(["--headless", "2", "--record"])
+        .arg(&record_dir)
+        .output()?;
+    assert_success(output);
+    let first = image::open(record_dir.join("000000.png"))?.to_rgba8();
+    let second = image::open(record_dir.join("000001.png"))?.to_rgba8();
+    assert_eq!(first.get_pixel(10, 10).0[0], 1);
+    assert_eq!(second.get_pixel(10, 10).0[0], 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU or software Vulkan/DX12 adapter (e.g. lavapipe or WARP)"]
+fn headless_replays_gpu_commands_and_captures_dom_overlay() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let gpu_entry = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/gpu.js");
+    let gpu_capture = dir.path().join("gpu.png");
+    let output = Command::new(env!("CARGO_BIN_EXE_host"))
+        .current_dir(dir.path())
+        .arg("--content-root")
+        .arg(&root)
+        .arg("--entry")
+        .arg(&gpu_entry)
+        .args(["--headless", "2", "--capture"])
+        .arg(&gpu_capture)
+        .output()?;
+    assert_success(output);
+    let gpu_image = image::open(&gpu_capture)?.to_rgba8();
+    let pixel = gpu_image.get_pixel(640, 360).0;
+    assert!(
+        pixel[0] <= 2 && pixel[1] >= 253 && pixel[2] <= 2 && pixel[3] == 255,
+        "expected green clear color after GPU readback response, got {pixel:?}"
+    );
+
+    let menu_entry = dir.path().join("menu.js");
+    fs::write(
+        &menu_entry,
+        r#"
+        setClearColor(0, 0, 1, 1);
+        document.body.innerHTML = `<div style="position:fixed;left:20px;top:20px;width:80px;height:60px;background:#e04020"></div>`;
+        await new Promise(() => {});
+        "#,
+    )?;
+    let menu_capture = dir.path().join("menu.png");
+    let output = Command::new(env!("CARGO_BIN_EXE_host"))
+        .current_dir(dir.path())
+        .arg("--entry")
+        .arg(&menu_entry)
+        .args(["--headless", "1", "--startup-timeout", "500", "--capture"])
+        .arg(&menu_capture)
+        .output()?;
+    assert_success(output);
+    let menu_image = image::open(&menu_capture)?.to_rgba8();
+    let box_pixel = menu_image.get_pixel(40, 40).0;
+    let bg_pixel = menu_image.get_pixel(400, 400).0;
+    assert!(
+        box_pixel[0].abs_diff(0xe0) <= 2
+            && box_pixel[1].abs_diff(0x40) <= 2
+            && box_pixel[2].abs_diff(0x20) <= 2,
+        "expected overlay box color at (40, 40), got {box_pixel:?}"
+    );
+    assert!(
+        bg_pixel[0] <= 2 && bg_pixel[1] <= 2 && bg_pixel[2] >= 253,
+        "expected blue background at (400, 400), got {bg_pixel:?}"
+    );
+    Ok(())
+}

@@ -83,9 +83,13 @@ struct Options {
     audio_out: Option<PathBuf>,
     jit: JitPolicy,
     print_v8_flags: bool,
-    /// Runs the entry module with no window or GPU until its top level finishes, then this many frames.
+    /// Runs the entry module with no window until its top level finishes or enters an interactive
+    /// loop, then this many frames.
     headless: Option<u32>,
     dump_clear_colors: Option<PathBuf>,
+    capture: Option<PathBuf>,
+    capture_frame: Option<u32>,
+    startup_timeout: Duration,
 }
 fn options() -> Result<Options> {
     parse_options(std::env::args().skip(1))
@@ -108,6 +112,9 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options> {
     let mut print_v8_flags = false;
     let mut headless = None;
     let mut dump_clear_colors = None;
+    let mut capture = None;
+    let mut capture_frame = None;
+    let mut startup_timeout = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--entry" => entry = Some(args.next().context("--entry needs a path")?),
@@ -157,12 +164,51 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options> {
                         .into(),
                 );
             }
+            "--capture" => {
+                capture = Some(args.next().context("--capture needs a file")?.into());
+            }
+            "--capture-frame" => {
+                capture_frame = Some(
+                    args.next()
+                        .context("--capture-frame needs a frame index")?
+                        .parse()?,
+                );
+            }
+            "--startup-timeout" => {
+                let ms: std::num::NonZeroU64 = args
+                    .next()
+                    .context("--startup-timeout needs a duration in milliseconds")?
+                    .parse()
+                    .context("--startup-timeout must be a positive integer (milliseconds)")?;
+                startup_timeout = Some(Duration::from_millis(ms.get()));
+            }
             _ => bail!("unknown argument: {arg}"),
         }
     }
     let entry: String = entry.context("--entry is required")?;
     if dump_clear_colors.is_some() && headless.is_none() {
         bail!("--dump-clear-colors requires --headless");
+    }
+    if capture.is_some() && headless.is_none() {
+        bail!("--capture requires --headless");
+    }
+    if capture_frame.is_some() && capture.is_none() {
+        bail!("--capture-frame requires --capture");
+    }
+    if startup_timeout.is_some() && headless.is_none() {
+        bail!("--startup-timeout requires --headless");
+    }
+    if let (Some(frames), Some(_)) = (headless, &capture) {
+        if frames == 0 {
+            bail!("--capture requires --headless with at least 1 frame");
+        }
+        if let Some(frame) = capture_frame
+            && frame >= frames
+        {
+            bail!(
+                "--capture-frame {frame} is out of range for --headless {frames} (expected 0..{frames})"
+            );
+        }
     }
     if frames_csv.is_some() && headless.is_some() {
         bail!("--frames-csv is not supported with --headless");
@@ -189,6 +235,9 @@ fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Options> {
         print_v8_flags,
         headless,
         dump_clear_colors,
+        capture,
+        capture_frame,
+        startup_timeout: startup_timeout.unwrap_or(Duration::from_secs(30)),
     })
 }
 fn open_log(path: Option<&Path>) -> Result<Log> {
@@ -253,17 +302,16 @@ struct Row {
     interval: Duration,
     handed: Instant,
 }
-/// Logs `rendered`'s errors, dispatches its responses to JavaScript, and writes its CSV row.
-fn finish(
+/// Logs `replay`'s errors and dispatches its responses to JavaScript.
+fn dispatch_gpu_responses(
     game: &mut Game<'_>,
     log_file: &Log,
-    csv: Option<&mut BufWriter<File>>,
-    row: Row,
-    rendered: Rendered,
-    clock: Instant,
+    frame_index: u64,
+    generation: u64,
+    replay: Option<Result<Vec<threejsc_gpu::Response>, threejsc_gpu::DecodeError>>,
 ) -> Result<()> {
     let mut readbacks = HashMap::new();
-    let responses = match rendered.replay {
+    let responses = match replay {
         None => Vec::new(),
         Some(Ok(responses)) => {
             let mut values = Vec::with_capacity(responses.len());
@@ -291,17 +339,33 @@ fn finish(
         Some(Err(error)) => {
             log(
                 log_file,
-                &format!(
-                    "GPU stream rejected in host frame {}: {error}",
-                    rendered.index
-                ),
+                &format!("GPU stream rejected in host frame {frame_index}: {error}"),
             )?;
             vec![json!({"type": "error", "message": error.to_string()})]
         }
     };
-    if !responses.is_empty() && rendered.generation == game.generation() {
+    if !responses.is_empty() && generation == game.generation() {
         game.gpu_responses(responses, readbacks)?;
     }
+    Ok(())
+}
+
+/// Logs `rendered`'s errors, dispatches its responses to JavaScript, and writes its CSV row.
+fn finish(
+    game: &mut Game<'_>,
+    log_file: &Log,
+    csv: Option<&mut BufWriter<File>>,
+    row: Row,
+    rendered: Rendered,
+    clock: Instant,
+) -> Result<()> {
+    dispatch_gpu_responses(
+        game,
+        log_file,
+        rendered.index,
+        rendered.generation,
+        rendered.replay,
+    )?;
     if let Some(csv) = csv {
         let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
         let at = |instant: Instant| ms(instant.saturating_duration_since(clock));
@@ -320,16 +384,72 @@ fn finish(
     }
     Ok(())
 }
-/// Runs the entry module's script with no window, GPU or input until its top level finishes, for at most 30 seconds,
-/// then `frames` more frames, for tests of the platform shims. Each frame's GPU command stream is dropped.
+
+const HEADLESS_SIZE: (u32, u32) = (1280, 720);
+
+fn check_uncaught_errors(game: &mut Game<'_>) -> Result<()> {
+    let errors = game.take_uncaught_errors();
+    if !errors.is_empty() {
+        bail!("uncaught JavaScript error:\n{}", errors.join("\n"));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_headless_frame(
+    game: &mut Game<'_>,
+    renderer: Option<&mut Renderer>,
+    log_file: &Log,
+    index: u64,
+    clear: [f64; 4],
+    overlay: Option<threejsc_host::overlay::OverlayFrame>,
+    commands: Vec<Vec<u8>>,
+    captures: Vec<PathBuf>,
+) -> Result<()> {
+    if let Some(renderer) = renderer {
+        let rendered = renderer.frame(Frame {
+            index,
+            generation: game.generation(),
+            started: Instant::now(),
+            size: HEADLESS_SIZE,
+            clear,
+            commands,
+            captures,
+            overlay,
+        })?;
+        dispatch_gpu_responses(
+            game,
+            log_file,
+            rendered.index,
+            rendered.generation,
+            rendered.replay,
+        )?;
+    }
+    Ok(())
+}
+
+/// Runs the entry module with no window until its top level finishes (or enters an interactive
+/// loop/menu waiting for input), then runs `frames` more frames. Enables offscreen wgpu rendering
+/// when `--capture` or `--record` is set, and fails non-zero on uncaught JS errors or a hung
+/// entry module.
 fn headless(
     options: &Options,
     frames: u32,
+    log_file: &Log,
     runtime: &tokio::runtime::Runtime,
     gpu_frame_limits: FrameLimits,
 ) -> Result<()> {
     let _entered = runtime.enter();
-    let log = open_log(options.log.as_deref())?;
+    let use_gpu = options.capture.is_some() || options.record.is_some();
+    let (mut renderer, adapter_info) = if use_gpu {
+        let (target, adapter) = pollster::block_on(Target::new_offscreen(HEADLESS_SIZE))?;
+        log(log_file, &adapter)?;
+        let info = (target.adapter_limits(), target.adapter_features());
+        let renderer = Renderer::new(target, gpu_frame_limits)?;
+        (Some(renderer), Some(info))
+    } else {
+        (None, None)
+    };
     let page = Page {
         content_root: options.content_root.clone(),
         hash: options.hash.clone(),
@@ -338,21 +458,55 @@ fn headless(
     };
     let mut game = Game::open(
         &options.entry,
-        log,
+        log_file.clone(),
         runtime,
         options.scene.as_deref(),
-        (1280, 720),
-        None,
+        HEADLESS_SIZE,
+        adapter_info
+            .as_ref()
+            .map(|(limits, features)| (limits, *features)),
         &page,
     )?;
+    check_uncaught_errors(&mut game)?;
     let start = Instant::now();
+    let mut saw_activity = false;
+    let mut gpu_frame = 0u64;
     while !game.evaluated() {
-        if start.elapsed() > Duration::from_secs(30) {
-            bail!("the entry module did not finish in 30 seconds");
+        let clear = game.frame()?;
+        let overlay = game.take_overlay();
+        let commands = game.take_commands();
+        saw_activity |= game.raf_pending() || overlay.is_some() || !commands.is_empty();
+        render_headless_frame(
+            &mut game,
+            renderer.as_mut(),
+            log_file,
+            gpu_frame,
+            clear,
+            overlay,
+            commands,
+            Vec::new(),
+        )?;
+        gpu_frame += 1;
+        check_uncaught_errors(&mut game)?;
+        if game.evaluated() {
+            break;
         }
-        game.frame()?;
-        game.take_commands();
-        std::thread::sleep(Duration::from_millis(1));
+        if start.elapsed() >= options.startup_timeout {
+            if saw_activity {
+                log(
+                    log_file,
+                    "entry module is running an interactive loop; continuing headless frames",
+                )?;
+                break;
+            }
+            bail!(
+                "the entry module did not finish within {} ms (no active rAF loop, GPU commands, or UI overlay)",
+                options.startup_timeout.as_millis()
+            );
+        }
+        if renderer.is_none() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
     let mut colors = options
         .dump_clear_colors
@@ -360,9 +514,37 @@ fn headless(
         .map(|path| File::create(path).with_context(|| format!("create {}", path.display())))
         .transpose()?
         .map(BufWriter::new);
-    for _ in 0..frames {
+    let capture_target = options
+        .capture
+        .as_ref()
+        .map(|path| (options.capture_frame.unwrap_or(frames - 1), path));
+    for frame in 0..frames {
         let clear = game.frame()?;
-        game.take_commands();
+        let overlay = game.take_overlay();
+        let commands = game.take_commands();
+        let captures = capture_target
+            .filter(|(target_frame, _)| *target_frame == frame)
+            .map(|(_, path)| path.clone())
+            .into_iter()
+            .chain(
+                options
+                    .record
+                    .as_ref()
+                    .map(|dir| dir.join(format!("{frame:06}.png"))),
+            )
+            .collect();
+        render_headless_frame(
+            &mut game,
+            renderer.as_mut(),
+            log_file,
+            gpu_frame,
+            clear,
+            overlay,
+            commands,
+            captures,
+        )?;
+        gpu_frame += 1;
+        check_uncaught_errors(&mut game)?;
         if let Some(colors) = &mut colors {
             serde_json::to_writer(&mut *colors, &clear)?;
             writeln!(colors)?;
@@ -370,6 +552,9 @@ fn headless(
     }
     if let Some(mut colors) = colors {
         colors.flush()?;
+    }
+    if let Some(mut renderer) = renderer {
+        renderer.shutdown()?;
     }
     game.close()
 }
@@ -409,8 +594,19 @@ fn run_mode(
     runtime: &tokio::runtime::Runtime,
     gpu_frame_limits: FrameLimits,
 ) -> Result<()> {
+    if let Some(dir) = &options.record {
+        std::fs::create_dir_all(dir)?;
+        if std::fs::read_dir(dir)?.next().is_some() {
+            bail!("record directory must be empty: {}", dir.display());
+        }
+    }
     if let Some(frames) = options.headless {
-        return headless(options, frames, runtime, gpu_frame_limits);
+        let log_file = open_log(options.log.as_deref())?;
+        return headless(options, frames, &log_file, runtime, gpu_frame_limits).inspect_err(
+            |error| {
+                let _ = log(&log_file, &format!("host failed: {error:#}"));
+            },
+        );
     }
     let steps = if let Some(path) = &options.script {
         threejsc_host::script::parse(
@@ -419,12 +615,6 @@ fn run_mode(
     } else {
         Vec::new()
     };
-    if let Some(dir) = &options.record {
-        std::fs::create_dir_all(dir)?;
-        if std::fs::read_dir(dir)?.next().is_some() {
-            bail!("record directory must be empty: {}", dir.display());
-        }
-    }
     let log_file = open_log(options.log.as_deref())?;
     run(options, &steps, &log_file, runtime, gpu_frame_limits).inspect_err(|error| {
         let _ = log(&log_file, &format!("host failed: {error:#}"));
@@ -880,5 +1070,84 @@ mod tests {
                 .contains("--frames-csv is not supported with --headless"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn options_parse_headless_capture_and_startup_timeout() -> Result<()> {
+        let parsed = parse_options(
+            [
+                "--entry",
+                "examples/clear.js",
+                "--headless",
+                "4",
+                "--capture",
+                "out/frame.png",
+                "--capture-frame",
+                "2",
+                "--startup-timeout",
+                "1500",
+            ]
+            .map(String::from),
+        )?;
+        assert_eq!(parsed.headless, Some(4));
+        assert_eq!(parsed.capture, Some(PathBuf::from("out/frame.png")));
+        assert_eq!(parsed.capture_frame, Some(2));
+        assert_eq!(parsed.startup_timeout, Duration::from_millis(1500));
+        Ok(())
+    }
+
+    #[test]
+    fn options_reject_invalid_headless_capture_flags() {
+        let cases: &[(&[&str], &str)] = &[
+            (
+                &["--entry", "a.js", "--capture", "out.png"],
+                "--capture requires --headless",
+            ),
+            (
+                &["--entry", "a.js", "--headless", "2", "--capture-frame", "1"],
+                "--capture-frame requires --capture",
+            ),
+            (
+                &["--entry", "a.js", "--headless", "0", "--capture", "out.png"],
+                "--capture requires --headless with at least 1 frame",
+            ),
+            (
+                &[
+                    "--entry",
+                    "a.js",
+                    "--headless",
+                    "3",
+                    "--capture",
+                    "out.png",
+                    "--capture-frame",
+                    "3",
+                ],
+                "--capture-frame 3 is out of range for --headless 3",
+            ),
+            (
+                &["--entry", "a.js", "--startup-timeout", "500"],
+                "--startup-timeout requires --headless",
+            ),
+            (
+                &[
+                    "--entry",
+                    "a.js",
+                    "--headless",
+                    "1",
+                    "--startup-timeout",
+                    "0",
+                ],
+                "--startup-timeout must be a positive integer",
+            ),
+        ];
+        for (args, expected) in cases {
+            let err = parse_options(args.iter().copied().map(String::from))
+                .err()
+                .unwrap_or_else(|| panic!("expected error for {args:?}"));
+            assert!(
+                err.to_string().contains(expected),
+                "for {args:?}, expected {expected:?}, got {err}"
+            );
+        }
     }
 }
