@@ -4,17 +4,19 @@ import { Event, trusted } from './events.js';
 import { URL, fetch } from './images.js';
 import { MutationObserver } from './observers.js';
 
+export function resolveHtmlAssetUrl(value, base, contentRoot) {
+  const path = value.trim();
+  const driveQualified = /^file:\/\/\/[a-z]:\//i.test(base) && /^\/[a-z]:(?:[/\\]|$)/i.test(path);
+  const url = contentRoot && !driveQualified && /^\/(?![/\\])/.test(path)
+    ? new URL(`./${path.slice(1)}`, contentRoot)
+    : new URL(path, base);
+  if (url.protocol !== 'file:') throw new TypeError(`Expected a local file URL: ${url.href}`);
+  return url.href;
+}
+
 export function createHtmlLoader(document, registerInline, log) {
   const pending = new WeakMap();
   let contentRoot;
-  function localUrl(value, base) {
-    const path = value.trim();
-    const url = contentRoot && /^\/(?![/\\])/.test(path)
-      ? new URL(`./${path.slice(1)}`, contentRoot)
-      : new URL(path, base);
-    if (url.protocol !== 'file:') throw new TypeError(`Expected a local file URL: ${url.href}`);
-    return url.href;
-  }
   const active = link => link.isConnected && isStylesheetLink(link);
   function loadStylesheet(link, base = document.URL) {
     const href = active(link) && link.getAttribute('href')?.trim();
@@ -34,7 +36,7 @@ export function createHtmlLoader(document, registerInline, log) {
     request.promise = (async () => {
       let text;
       try {
-        const response = await fetch(localUrl(href, base));
+        const response = await fetch(resolveHtmlAssetUrl(href, base, contentRoot));
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         text = await response.text();
       } catch (error) {
@@ -80,7 +82,7 @@ export function createHtmlLoader(document, registerInline, log) {
     for (const script of modules) {
       const src = script.getAttribute('src');
       if (src !== null && !src.trim()) throw new TypeError('An HTML module script has an empty src.');
-      await import(src === null ? inline[index++] : localUrl(src, url));
+      await import(src === null ? inline[index++] : resolveHtmlAssetUrl(src, url, contentRoot));
     }
     document.readyState = 'interactive';
     document.dispatchEvent(trusted(new Event('DOMContentLoaded', { bubbles: true })));
