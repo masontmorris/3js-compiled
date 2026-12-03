@@ -1,0 +1,83 @@
+# Agent handoff
+
+Start here if you are picking up 3js-compiled in Claude Code, Cursor, Codex, or another agent when Devin is unavailable. The goal is to run the same three.js WebGPU game code on the web and in a native host, not to maintain a native fork of each game. Fetch `origin/main` before starting and refresh the status sections below when major milestones land.
+
+## Architecture
+
+Game JavaScript runs in V8 via `deno_core` inside the Rust host. The three.js `NativeBackend` or the host's browser-style WebGPU API records binary GPU commands in JS. The host hands the stream to the Rust executor, which decodes and replays it with `wgpu`. In windowed mode the game thread owns JS and SDL3 input, while the render thread replays commands, composites overlays, and presents.
+
+| Path | Responsibility |
+| --- | --- |
+| [`crates/host`](../crates/host) | `threejsc-host` builds the `host` binary: JS lifecycle, platform ops, input, windowed presentation, and headless runs. |
+| [`crates/gpu`](../crates/gpu) | `threejsc-gpu` decodes, validates, and replays the [GPU command stream](native-gpu-commands.md). |
+| [`crates/audio`](../crates/audio) | `threejsc-audio` handles [Web Audio](native-audio.md), output, and recording. |
+| [`packages/three-native`](../packages/three-native) | `@3js-compiled/three-native` contains the recording backend and [browser API shims](platform.md). |
+| [`third_party`](../third_party) | Vendored `web-audio-api` crate and its patches. |
+| [`tools`](../tools) | Bundling, shader checks, parity captures, and performance measurement. |
+| [`examples`](../examples) | Runnable clear, scene, platform, Canvas 2D, and audio probes. |
+
+## What is on main (as of 2026-12-03)
+
+Verified at `504dc9e`:
+
+- [#34](https://github.com/masontmorris/3js-compiled/pull/34) adds History/Location for local navigation; [#35](https://github.com/masontmorris/3js-compiled/pull/35) adds dedicated classic and module Workers.
+- Canvas 2D gained paths in [#36](https://github.com/masontmorris/3js-compiled/pull/36) and dash/hit-test work in [#41](https://github.com/masontmorris/3js-compiled/pull/41). [#43](https://github.com/masontmorris/3js-compiled/pull/43) lays out and composites DOM/CSS overlays and routes pointer input. This is not a full browser layout engine.
+- [#42](https://github.com/masontmorris/3js-compiled/pull/42) negotiates cross-platform `wgpu` surfaces; Windows/DX12 is the main desktop target. [#44](https://github.com/masontmorris/3js-compiled/pull/44) exposes the host adapter through `navigator.gpu` and implements the `webgpu` canvas context. [#45](https://github.com/masontmorris/3js-compiled/pull/45) adds offscreen GPU capture and headless startup/error handling.
+- Host hardening: [#37](https://github.com/masontmorris/3js-compiled/pull/37) confines local loads to the content root, [#38](https://github.com/masontmorris/3js-compiled/pull/38) bounds shutdown, [#39](https://github.com/masontmorris/3js-compiled/pull/39) caps GPU command streams, and [#40](https://github.com/masontmorris/3js-compiled/pull/40) makes diagnostic files opt-in.
+- **In flight, not on main at this snapshot:** [#46](https://github.com/masontmorris/3js-compiled/pull/46) adds HTML entry loading, stylesheet handling, and `Option`. Use a JavaScript entry on this version of main; check #46's merge status before depending on its behavior.
+
+## Build, run, and test
+
+Run from the repo root with pinned Rust 1.99.1 and Node.js 24. `npm ci` also applies the three.js patch. See the [build guide](build.md) for prerequisites and pinned V8 archive verification, and the [testing guide](testing.md) for scripted input, GPU leases, and capture/parity tooling.
+
+**Windows.** Load the MSVC Build Tools environment with the Windows SDK and **C++ ATL**. The `wgpu` static DXC dependency (`mach-dxcompiler-rs`) needs `atls.lib`; CMake, LLVM (`LIBCLANG_PATH`), and NASM are also needed.
+
+```powershell
+npm ci
+cargo build --locked --workspace
+target\debug\host.exe --entry examples/clear.js
+npm run build:scenes
+target\debug\host.exe --entry examples/scenes/index.js --scene basic-cube
+cargo fmt --all --check
+cargo clippy --locked --workspace -- -D warnings
+cargo test --locked --workspace
+npm test
+```
+
+For an optimized host, run `cargo build --locked --release -p threejsc-host --bin host`. If you set `CARGO_TARGET_DIR`, use the binary there instead of under `target`.
+
+**Linux (headless).** Use the Unix console feature to build without X11/Wayland development headers. Install the native prerequisites in [build.md](build.md), including ALSA and udev headers for audio. For offscreen GPU capture, install a Vulkan driver (CI uses Mesa lavapipe).
+
+```sh
+npm ci
+cargo build --locked --workspace --features sdl3/build-from-source-unix-console
+cargo clippy --locked --workspace --features sdl3/build-from-source-unix-console -- -D warnings
+cargo test --locked --workspace --features sdl3/build-from-source-unix-console && npm test
+target/debug/host --entry examples/clear.js --headless 257 --dump-clear-colors colors.jsonl
+target/debug/host --entry examples/clear.js --headless 4 --capture frame.png --capture-frame 2
+```
+
+- `--entry <path>` is required. The content root defaults to the entry directory, not the working directory. For shared imports/assets, pass `--content-root <dir>` with the narrowest directory containing the entry and dependencies; traversal and symlinks cannot escape it.
+- For Vite apps deployed under a sub-path, rebuild with `--base=./` for native use, or, once #46 is available, resolve root-relative HTML asset URLs against a content root whose directory layout matches those URLs. Merely widening the root on this version of main does not implement browser URL rewriting.
+- Plain `--headless <frames>` opens neither a window nor a GPU device. `navigator.gpu` exists but `requestAdapter()` returns `null`; stock three.js may then try WebGL2, which the host does not provide. Add `--capture <file>` (one PNG) or `--record <dir>` (all frames) to enable offscreen GPU execution. `--capture-frame <index>` is zero-based and defaults to the last requested frame. `--startup-timeout <ms>` controls the headless startup budget (default 30 seconds); uncaught JS errors or a stalled entry without activity produce a nonzero exit.
+- Add `--log <file>` for host diagnostics and `--frames-csv <file>` for windowed timing. Neither file is created by default.
+
+## Live Driftline status (reported as of 2026-12-03)
+
+On RTX 3060/DX12, [`bborbe/driftline`](https://github.com/bborbe/driftline) booted stock `THREE.WebGPURenderer` with zero JS crashes. This is a boot result, not a render pass: `HTMLElement.getClientRects()` is missing and the frame is still black. Diagnose both without assuming the missing API caused the black frame. The next live test is on Mason's laptop.
+
+## Xbox Series X GDKX status (reported as of 2026-12-03)
+
+Blocked on Microsoft Partner Center company business vetting / D-U-N-S. The public PC GDK lacks the console extensions. Free Xbox Dev Mode/UWP is possible, but skip throwaway UWP packaging unless Mason explicitly needs it.
+
+After access clears, follow the [clear-probe plan](testing.md#embedded-clear-probe): deploy Microsoft's loose-file `SimpleDeviceAndSwapChain` sample first, then test a minimal `deno_core` console title with default JIT policy and `--jitless`. Next drive `requestAnimationFrame` and `setClearColor` through a thin D3D12.x presenter. The milestones are unchanged `examples/clear.js`, then a small three.js scene. Desktop success does not validate the console.
+
+## Next steps and working conventions
+
+1. **Get a non-black Driftline frame.** Keep the DOM geometry fix and render diagnosis moving in parallel. Reproduce `getClientRects()` with a small browser/host fixture, and fix it in the shared layout shim. For the black frame, compare the same scene in the browser and in host capture, record the adapter and JS errors, and check whether scene setup, frame commands, replay, or presentation is the first point of divergence. Save a non-black frame and the exact run command from the laptop test.
+2. **Build reusable platform support.** Validate #46 against representative builds once it lands, then close demonstrated gaps in navigation, Workers, Canvas 2D, and the DOM/UI bridge where browser comparisons justify them. Prefer generic, extensible runtime improvements that help the next app too; don't put Driftline-specific exceptions in the host.
+3. **Resume console bring-up after access is cleared.** Keep the probe, presenter, and scene steps separate so each failure narrows the cause.
+
+Use Mason's `pstack` discipline: reproduce first, keep runtime evidence, compare before/after performance under matching conditions, and keep diffs and commits focused. Use briefing-style PR descriptions that state the change, the verification, and what is still unproven. [`plan.md`](plan.md) describes the original engineering program and points to Mason's local pstack skills; use current code and CI for runnable commands.
+
+[CI](../.github/workflows/ci.yml) runs on PRs and pushes to main. The Windows `rust` job runs formatting, Clippy, Rust tests (including standalone audio), WARP replay and offscreen capture, and a release-build smoke check. The Windows `js` job runs `npm test` and the WGSL gate (`npm run check`, using naga and Windows SDK DXC). `linux-headless` builds, lints, and tests with the console feature, including software Vulkan overlay and offscreen capture checks. `clear-probe` and `clear-probe-windows` check the probe's dependencies and test it on their respective platforms. CI's software GPU checks do not replace a hardware run. Merge only after a clean Devin Review and green CI; an out-of-credits Capy result is not a blocker.
