@@ -3433,6 +3433,7 @@ dependencies = [
  "serde_json",
  "skrifa",
  "threejsc-audio",
+ "threejsc-clear-probe",
  "threejsc-gpu",
  "tokio",
  "unicode-bidi",

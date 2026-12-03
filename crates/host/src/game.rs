@@ -15,11 +15,11 @@ use std::{
     },
     time::Instant,
 };
+use threejsc_clear_probe::{ClearColor, FRAME_CALLBACKS, clear_ext};
 use threejsc_host::{canvas2d, platform};
 
 pub type Log = Rc<RefCell<File>>;
 struct State {
-    color: [f64; 4],
     commands: Option<Vec<u8>>,
     // A stream the page submitted outside a frame's callbacks, at its top level, from an event or from a timer, which
     // runs before the frame's own stream, as a browser's queue runs a page's work in the order the page submits it.
@@ -216,10 +216,6 @@ fn op_wait(state: &mut OpState, until: f64, render: bool) -> bool {
 }
 
 #[op2(fast)]
-fn op_clear(state: &mut OpState, r: f64, g: f64, b: f64, a: f64) {
-    state.borrow_mut::<State>().color = [r, g, b, a];
-}
-#[op2(fast)]
 fn op_gpu_submit(state: &mut OpState, #[buffer] bytes: &[u8]) -> bool {
     let state = state.borrow_mut::<State>();
     if state.commands.is_some() {
@@ -266,7 +262,6 @@ fn op_log(state: &mut OpState, #[string] message: &str) {
 extension!(
     host_ext,
     ops = [
-        op_clear,
         op_gpu_submit,
         op_gpu_carry,
         op_gpu_submitted,
@@ -338,6 +333,7 @@ impl<'a> Game<'a> {
             module_loader: Some(Rc::new(platform::Loader::new())),
             extensions: vec![
                 host_ext::init(),
+                clear_ext::init(),
                 platform::extension::init(),
                 threejsc_host::audio::extension::init(),
                 canvas2d::extension::init(),
@@ -375,7 +371,6 @@ impl<'a> Game<'a> {
             .borrow_mut()
             .put(threejsc_host::audio::Audio::new(audio));
         js.op_state().borrow_mut().put(State {
-            color: [0.0, 0.0, 0.0, 1.0],
             commands: None,
             carried: None,
             readbacks: HashMap::new(),
@@ -383,6 +378,7 @@ impl<'a> Game<'a> {
             log,
             render: None,
         });
+        js.execute_script("host:frame-callbacks", FRAME_CALLBACKS)?;
         js.execute_script("host:bootstrap", include_str!("bootstrap.js"))?;
         let specifier = deno_core::resolve_path(entry, &std::env::current_dir()?)?;
         let scene = serde_json::to_string(&scene)?;
@@ -503,7 +499,10 @@ impl<'a> Game<'a> {
     pub fn frame(&mut self) -> Result<[f64; 4]> {
         self.js.execute_script("host:frame", "__hostFrame()")?;
         self.tick()?;
-        Ok(self.js.op_state().borrow().borrow::<State>().color)
+        Ok(self.clear_color())
+    }
+    fn clear_color(&self) -> [f64; 4] {
+        self.js.op_state().borrow().borrow::<ClearColor>().rgba()
     }
     /// Whether the entry module's top level has finished.
     pub fn evaluated(&self) -> bool {
@@ -581,15 +580,9 @@ mod tests {
         game.frame()?;
         assert_eq!(game.frame()?, [0.0, 1.0, 0.0, 1.0]);
         game.event(&serde_json::json!({"type": "keydown"}))?;
-        assert_eq!(
-            game.js.op_state().borrow().borrow::<State>().color,
-            [1.0, 0.0, 0.0, 1.0]
-        );
+        assert_eq!(game.clear_color(), [1.0, 0.0, 0.0, 1.0]);
         game.event(&serde_json::json!({"type": "keyup"}))?;
-        assert_eq!(
-            game.js.op_state().borrow().borrow::<State>().color,
-            [0.0, 0.0, 1.0, 1.0]
-        );
+        assert_eq!(game.clear_color(), [0.0, 0.0, 1.0, 1.0]);
         game.event(&serde_json::json!({"type": "asyncop"}))?;
         let mut color = [0.0; 4];
         for _ in 0..4 {
@@ -1447,10 +1440,7 @@ mod tests {
             HashMap::from([(5, vec![7; 1280 * 720 * 4])]),
         )?;
         println!("1280x720 readback dispatch took {:?}", started.elapsed());
-        assert_eq!(
-            game.js.op_state().borrow().borrow::<State>().color,
-            [0.0, 1.0, 0.0, 1.0]
-        );
+        assert_eq!(game.clear_color(), [0.0, 1.0, 0.0, 1.0]);
         assert!(
             game.js
                 .op_state()
