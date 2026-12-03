@@ -466,6 +466,46 @@ mod boundary_tests {
         "#).unwrap();
     }
 
+    #[test]
+    fn a_text_stroke_keeps_its_dash_lengths_and_phase_when_scale_is_absorbed() {
+        let mut runtime = JsRuntime::new(RuntimeOptions {
+            extensions: vec![super::extension::init()],
+            ..Default::default()
+        });
+        let id = runtime
+            .op_state()
+            .borrow_mut()
+            .borrow_mut::<super::Canvas2d>()
+            .fonts
+            .load(include_bytes!(
+                "../../../../examples/canvas2d/fonts/Nunito-wght.ttf"
+            ))
+            .unwrap();
+        let script = format!(
+            r#"
+          function stroke(verticalScale) {{
+            const pixels = new Uint8Array(96 * 96 * 4);
+            Deno.core.ops.op_canvas2d_text(pixels, 96, 96, {{text: 'I', x: 10, y: 36, align: 'start',
+              baseline: 'alphabetic', maxWidth: null,
+              stroke: {{width: 2, miterLimit: 10, join: 'miter', dash: [5, 7], dashOffset: 3}},
+              font: {{families: [{{face: {{id: {id}, weight: [400, 400]}}}}], size: 32, weight: 400, italic: false}},
+              style: {{paint: {{kind: 'color', rgba: [0, 0, 0, 1]}}, alpha: 1, transform: [2, 0, 0, verticalScale, 0, 0]}}}});
+            return pixels;
+          }}
+          const uniform = stroke(2), nonuniform = stroke(2.001);
+          let coverage = 0, difference = 0;
+          for (let i = 3; i < uniform.length; i += 4) {{
+            coverage += nonuniform[i];
+            difference += Math.abs(uniform[i] - nonuniform[i]);
+          }}
+          if (coverage < 25500 || difference > coverage * 0.1) {{
+            throw new Error(`text dash coverage ${{coverage}}, difference ${{difference}}`);
+          }}
+        "#
+        );
+        runtime.execute_script("text", script).unwrap();
+    }
+
     /// Draws "I" in 32 px Arial at (10, 40) under scale(4, 4) on a 200x220 canvas, filled or stroked 10 wide with
     /// miter joins and a miter limit of 1, and returns the painted pixels' box: left, top, right, bottom.
     #[cfg(windows)]

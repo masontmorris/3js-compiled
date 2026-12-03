@@ -162,7 +162,7 @@ impl From<&StrokeStyle> for Stroke {
         {
             let mut stroke = stroke.with_dashes(style.dash_offset, &style.dash);
             if !matches!(style.cap, LineCap::Butt) {
-                for pair in stroke.dash_pattern.chunks_exact_mut(2) {
+                for pair in stroke.dash_pattern.as_chunks_mut::<2>().0 {
                     if pair[0] == 0.0 && pair[1] > 0.0 {
                         pair[0] = (pair[1] * 0.5).min(1e-6);
                         pair[1] -= pair[0];
@@ -819,7 +819,26 @@ impl Painter {
         let glyph_transform = (glyph_x_scale != 1.0 || glyph_y_scale != 1.0)
             .then(|| Affine::scale_non_uniform(glyph_x_scale, glyph_y_scale));
         if let Some(s) = stroke {
-            self.context.set_stroke(s.into());
+            let mut stroke = Stroke::from(s);
+            let [a, b, c, d, _, _] =
+                (to_layer * glyph_transform.unwrap_or(Affine::IDENTITY)).as_coeffs();
+            // Glifo absorbs positive uniform scales into the font size. Vello adjusts the width, but not the dashes.
+            const GLYPH_SCALE_TOLERANCE: f64 = 1.0 / 4096.0;
+            if !stroke.dash_pattern.is_empty()
+                && size > 0.0
+                && a > 0.0
+                && d > 0.0
+                && (a - d).abs() <= GLYPH_SCALE_TOLERANCE
+                && b.abs() <= GLYPH_SCALE_TOLERANCE
+                && c.abs() <= GLYPH_SCALE_TOLERANCE
+            {
+                let scale = f64::from(size * d as f32 / size);
+                stroke.dash_offset *= scale;
+                for length in &mut stroke.dash_pattern {
+                    *length *= scale;
+                }
+            }
+            self.context.set_stroke(stroke);
         }
         let mut builder = self
             .context
