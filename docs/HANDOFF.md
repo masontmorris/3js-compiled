@@ -18,13 +18,14 @@ Game JavaScript runs in V8 via `deno_core` inside the Rust host. The three.js `N
 
 ## What is on main (as of 2026-12-03)
 
-Verified at `504dc9e`:
+Verified at `72dbdf3`:
 
 - [#34](https://github.com/masontmorris/3js-compiled/pull/34) adds History/Location for local navigation; [#35](https://github.com/masontmorris/3js-compiled/pull/35) adds dedicated classic and module Workers.
 - Canvas 2D gained paths in [#36](https://github.com/masontmorris/3js-compiled/pull/36) and dash/hit-test work in [#41](https://github.com/masontmorris/3js-compiled/pull/41). [#43](https://github.com/masontmorris/3js-compiled/pull/43) lays out and composites DOM/CSS overlays and routes pointer input. This is not a full browser layout engine.
 - [#42](https://github.com/masontmorris/3js-compiled/pull/42) negotiates cross-platform `wgpu` surfaces; Windows/DX12 is the main desktop target. [#44](https://github.com/masontmorris/3js-compiled/pull/44) exposes the host adapter through `navigator.gpu` and implements the `webgpu` canvas context. [#45](https://github.com/masontmorris/3js-compiled/pull/45) adds offscreen GPU capture and headless startup/error handling.
 - Host hardening: [#37](https://github.com/masontmorris/3js-compiled/pull/37) confines local loads to the content root, [#38](https://github.com/masontmorris/3js-compiled/pull/38) bounds shutdown, [#39](https://github.com/masontmorris/3js-compiled/pull/39) caps GPU command streams, and [#40](https://github.com/masontmorris/3js-compiled/pull/40) makes diagnostic files opt-in.
-- **In flight, not on main at this snapshot:** [#46](https://github.com/masontmorris/3js-compiled/pull/46) adds HTML entry loading, stylesheet handling, and `Option`. Use a JavaScript entry on this version of main; check #46's merge status before depending on its behavior.
+- [#46](https://github.com/masontmorris/3js-compiled/pull/46) adds HTML entry loading, the CSS cascade, `Option`, and `HTMLSelectElement`.
+- [#48](https://github.com/masontmorris/3js-compiled/pull/48) skips painting overlay subtrees with `opacity: 0` and implements `Element.prototype.getClientRects()`. It returns a list with one `DOMRect` for an element with a layout box, or an empty list when there is no box.
 
 ## Build, run, and test
 
@@ -46,7 +47,7 @@ npm test
 
 For an optimized host, run `cargo build --locked --release -p threejsc-host --bin host`. If you set `CARGO_TARGET_DIR`, use the binary there instead of under `target`.
 
-**Linux (headless).** Use the Unix console feature to build without X11/Wayland development headers. Install the native prerequisites in [build.md](build.md), including ALSA and udev headers for audio. For offscreen GPU capture, install a Vulkan driver (CI uses Mesa lavapipe). System-font text uses Fontconfig (`fc-match`) and installed fonts. Fonts loaded through `FontFace` do not need Fontconfig.
+**Linux (headless).** Use the Unix console feature to build without X11/Wayland development headers. Install the native prerequisites in [build.md](build.md), including ALSA and udev headers for audio. For offscreen GPU capture, install a Vulkan driver (CI uses Mesa lavapipe). System-font text uses Fontconfig (`fc-match` and `fc-pattern`) and installed fonts. Fonts loaded through `FontFace` do not need Fontconfig.
 
 ```sh
 npm ci
@@ -58,13 +59,15 @@ target/debug/host --entry examples/clear.js --headless 4 --capture frame.png --c
 ```
 
 - `--entry <path>` is required. The content root defaults to the entry directory, not the working directory. For shared imports/assets, pass `--content-root <dir>` with the narrowest directory containing the entry and dependencies; traversal and symlinks cannot escape it.
-- For Vite apps deployed under a sub-path, rebuild with `--base=./` for native use, or, once #46 is available, resolve root-relative HTML asset URLs against a content root whose directory layout matches those URLs. Merely widening the root on this version of main does not implement browser URL rewriting.
+- For Vite apps deployed under a sub-path, rebuild with `--base=./` for native use, or set a content root whose directory layout matches the root-relative script and stylesheet URLs in the HTML entry.
 - Plain `--headless <frames>` opens neither a window nor a GPU device. `navigator.gpu` exists but `requestAdapter()` returns `null`; stock three.js may then try WebGL2, which the host does not provide. Add `--capture <file>` (one PNG) or `--record <dir>` (all frames) to enable offscreen GPU execution. `--capture-frame <index>` is zero-based and defaults to the last requested frame. `--startup-timeout <ms>` controls the headless startup budget (default 30 seconds); uncaught JS errors or a stalled entry without activity produce a nonzero exit.
 - Add `--log <file>` for host diagnostics and `--frames-csv <file>` for windowed timing. Neither file is created by default.
 
 ## Live Driftline status (reported as of 2026-12-03)
 
-[`bborbe/driftline`](https://github.com/bborbe/driftline) now captures its live 3D start menu with readable text on Mesa lavapipe. The host resolves CSS variables and responsive lengths, lays out the menu's grid and aspect-ratio boxes, and draws installed fonts on Linux. DOM thumbnail images are not painted by this overlay path.
+With #48, [`bborbe/driftline`](https://github.com/bborbe/driftline) renders a non-black 3D scene with stock `THREE.WebGPURenderer` on lavapipe; DX12 scene rendering was also reported. `Element.prototype.getClientRects()` is implemented.
+
+The live 3D start menu now captures with readable text on Mesa lavapipe. The host resolves CSS variables and responsive lengths, lays out the menu's grid and aspect-ratio boxes, and draws installed fonts on Linux. DOM thumbnail images are not painted by this overlay path.
 
 To reproduce, build Driftline with `VITE_BASE=./ make build`. For the capture only, insert an inline module before the app module in `dist/index.html` that calls `history.replaceState(null, '', '?quality=low&bloom=0')` and sets `devicePixelRatio = 0.5`. Run the host with `--entry <driftline>/dist/index.html --content-root <driftline>/dist --headless 24 --capture driftline.png` and select the lavapipe ICD with `VK_DRIVER_FILES`.
 
@@ -77,7 +80,7 @@ After access clears, follow the [clear-probe plan](testing.md#embedded-clear-pro
 ## Next steps and working conventions
 
 1. **Retest Driftline on hardware.** Capture the same menu on Mason's Windows laptop. The lavapipe capture verifies Linux offscreen rendering, not Windows presentation.
-2. **Build reusable platform support.** Validate #46 against representative builds once it lands, then close demonstrated gaps in navigation, Workers, Canvas 2D, and the DOM/UI bridge where browser comparisons justify them. Prefer generic, extensible runtime improvements that help the next app too; don't put Driftline-specific exceptions in the host.
+2. **Build reusable platform support.** Validate #46 against representative builds, then close demonstrated gaps in navigation, Workers, Canvas 2D, and the DOM/UI bridge where browser comparisons justify them. Prefer generic, extensible runtime improvements that help the next app too; don't put Driftline-specific exceptions in the host.
 3. **Resume console bring-up after access is cleared.** Keep the probe, presenter, and scene steps separate so each failure narrows the cause.
 
 Use Mason's `pstack` discipline: reproduce first, keep runtime evidence, compare before/after performance under matching conditions, and keep diffs and commits focused. Use briefing-style PR descriptions that state the change, the verification, and what is still unproven. [`plan.md`](plan.md) describes the original engineering program and points to Mason's local pstack skills; use current code and CI for runnable commands.
