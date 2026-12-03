@@ -56,8 +56,10 @@ export function createNavigation({ href, contentRoot, saved, serialize, deserial
     }
   };
   const writeState = (data, value, replace) => {
-    const target = value == null || value === '' ? url : resolve(value);
     const file = url.protocol === 'file:';
+    const reference = value == null || value === '' ? null : String(value).trim();
+    const samePath = file && reference?.split(/[?#]/, 1)[0] === url.pathname;
+    const target = reference === null ? url : samePath ? new URL(reference, url) : resolve(reference);
     if (target.protocol !== url.protocol || target.host !== url.host || target.origin !== url.origin ||
         (file && target.pathname !== url.pathname)) {
       throw platformError('History cannot rewrite this URL', 'SecurityError');

@@ -51,3 +51,7 @@ test('HTML window load waits for eager markup images but not lazy images', { tim
   assert.deepEqual(beforeDecode, ['interactive']);
   assert.deepEqual(events, ['interactive', 'complete']);
 });
+
+test('HTML asset URLs rebase paths that begin with the content directory', () => {
+  assert.equal(resolveHtmlAssetUrl('/app/main.js', 'file:///app/index.html', 'file:///app/'), 'file:///app/app/main.js');
+});

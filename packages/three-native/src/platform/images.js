@@ -323,10 +323,9 @@ export class Headers {
 export function resolveContentUrl(value, base, contentRoot) {
   const path = String(value).trim();
   const driveQualified = /^file:\/\/\/[a-z]:\//i.test(base) && /^\/[a-z]:(?:[/\\?#]|$)/i.test(path);
-  if (!contentRoot || driveQualified || !/^\/(?![/\\])/.test(path)) return new URL(path, base);
-  const root = new URL(contentRoot);
-  const pathname = encode(path.split(/[?#]/, 1)[0].replace(/\\/g, '/'), 'path');
-  return new URL(pathname.startsWith(root.pathname) ? path : `./${path.slice(1)}`, root);
+  return contentRoot && !driveQualified && /^\/(?![/\\])/.test(path)
+    ? new URL(`./${path.slice(1)}`, contentRoot)
+    : new URL(path, base);
 }
 
 export class Request {
