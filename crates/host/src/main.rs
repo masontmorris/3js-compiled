@@ -520,7 +520,6 @@ fn headless(
         .map(|path| (options.capture_frame.unwrap_or(frames - 1), path));
     for frame in 0..frames {
         let clear = game.frame()?;
-        let overlay = game.take_overlay();
         let commands = game.take_commands();
         let captures = capture_target
             .filter(|(target_frame, _)| *target_frame == frame)
@@ -532,7 +531,11 @@ fn headless(
                     .as_ref()
                     .map(|dir| dir.join(format!("{frame:06}.png"))),
             )
-            .collect();
+            .collect::<Vec<_>>();
+        if !captures.is_empty() {
+            game.prepare_overlay_capture(options.startup_timeout)?;
+        }
+        let overlay = game.take_overlay();
         render_headless_frame(
             &mut game,
             renderer.as_mut(),

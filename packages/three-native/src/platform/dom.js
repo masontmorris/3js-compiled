@@ -4,11 +4,11 @@ import { DOM_METHODS, EVENT_HANDLERS, CSS_PROPERTIES } from './dom-methods.js';
 import { DOMRect } from './geometry.js';
 import { platformError } from './errors.js';
 import { queueAttribute, queueCharacterData, queueChildList } from './observers.js';
-import { CanvasRenderingContext2D, CONTEXT_2D, CONTEXT_GPU, FontFaceSet, RESIZE, parseColor, parseFont, webgpuContext } from './canvas2d.js';
+import { CanvasRenderingContext2D, CONTEXT_2D, CONTEXT_GPU, FontFaceSet, RESIZE, encodeCanvasPNG, parseColor, parseFont, webgpuContext } from './canvas2d.js';
 import { parseMarkup, VOID } from './dom-markup.js';
 import { layoutOverlay, overlayHit, viewport } from './overlay-layout.js';
 import { evaluateMedia } from './media.js';
-import { cssDelimiters, splitCssList } from './css-values.js';
+import { cssDelimiters, cssImageURL, splitCssList } from './css-values.js';
 
 const ATTRIBUTES = Symbol('attributes');
 const CHILDREN = Symbol('children');
@@ -185,6 +185,8 @@ export class CSSStyleDeclaration {
   }
 }
 
+export function declarationBase(style, name) { return style[DECLARATIONS].get(name)?.base; }
+
 // Selectors: compound selectors of type, universal, id, class, attribute and a few pseudo-classes, joined by the
 // descendant, child and sibling combinators, in comma-separated lists. Each list compiles once and is cached.
 const selectorCache = new Map();
@@ -359,11 +361,11 @@ function* styleRules(document) {
   const env = { width: view?.innerWidth ?? 0, height: view?.innerHeight ?? 0, ratio: view?.devicePixelRatio ?? 1 };
   const matches = query => evaluateMedia(query, env, logOnce);
   for (const node of descendants(document)) {
-    let text;
+    let text, base;
     if (node.localName === 'style') text = node.textContent;
     else if (isStylesheetLink(node)) {
       const sheet = document[LINKED_SHEETS].get(node);
-      if (sheet && sheet.href === node.getAttribute('href')) text = sheet.text;
+      if (sheet && sheet.href === node.getAttribute('href')) ({ text, base } = sheet);
     }
     if (!text) continue;
     const media = node.getAttribute('media')?.trim();
@@ -373,7 +375,7 @@ function* styleRules(document) {
       sheet = { text, rules: parseStylesheet(withoutComments(text)) };
       parsedSheets.set(node, sheet);
     }
-    for (const rule of sheet.rules) if (rule.media.every(matches)) yield rule;
+    for (const rule of sheet.rules) if (rule.media.every(matches)) yield { ...rule, base };
   }
 }
 
@@ -407,7 +409,19 @@ function shorthandFields(name, value) {
     const [row, column = row] = splitCssList(value, /\s/);
     return [['row-gap', row], ['column-gap', column]];
   }
-  if (name === 'background') return [['background-color', value]];
+  if (name === 'background') {
+    const properties = ['background-color', 'background-image', 'background-position', 'background-size', 'background-repeat'];
+    if (wideKeyword(value)) return properties.map(property => [property, value]);
+    const [before, after = ''] = splitCssList(value, /\//);
+    const first = splitCssList(before, /\s/), second = splitCssList(after, /\s/);
+    const all = [...first, ...second];
+    const color = all.find(token => token.toLowerCase() === 'currentcolor' || parseColor(token)) ?? 'transparent';
+    const image = all.find(token => cssImageURL(token)) ?? 'none';
+    const repeats = all.filter(token => /^(no-repeat|repeat|repeat-x|repeat-y)$/i.test(token));
+    const position = first.filter(token => token !== color && token !== image && token.toLowerCase() !== 'none' && !repeats.includes(token));
+    const size = second.filter(token => token !== color && !repeats.includes(token));
+    return properties.map((property, i) => [property, [color, image, position.join(' '), size.join(' '), repeats.join(' ')][i]]);
+  }
   if (name === 'border') {
     const tokens = value.match(/(?:\([^)]*\)|[^\s(])+/g) ?? [];
     const wide = wideKeyword(value);
@@ -461,18 +475,18 @@ export function createStyleResolver(document) {
   function resolve(element) {
     if (styles.has(element)) return styles.get(element);
     const winners = new Map();
-    function apply(declarations, specificity) {
+    function apply(declarations, specificity, base) {
       for (const [name, declaration] of declarations) {
         const { priority } = declaration;
         const previous = winners.get(name);
         if (previous && (priority < previous.priority || (priority === previous.priority
           && compareSpecificity(specificity, previous.specificity) < 0))) continue;
-        winners.set(name, { ...declaration, specificity });
+        winners.set(name, { ...declaration, specificity, base });
       }
     }
     if (element.isConnected) for (const rule of rules) {
       const specificity = rule.matchingSpecificity(element);
-      if (specificity) apply(rule.declarations, specificity);
+      if (specificity) apply(rule.declarations, specificity, rule.base);
     }
     if (element[STYLE]) apply(expandedDeclarations(element[STYLE][DECLARATIONS]), INLINE_SPECIFICITY);
     const parent = element.parentElement && resolve(element.parentElement)[DECLARATIONS];
@@ -506,7 +520,7 @@ export function createStyleResolver(document) {
       if (keyword === 'inherit' || (keyword === 'unset' && isInherited(name)) || (keyword === 'currentcolor' && name === 'color')) {
         if (parent?.has(name)) declarations.set(name, parent.get(name));
       } else if (keyword === 'initial' || keyword === 'unset') declarations.delete(name);
-      else if (value !== null) declarations.set(name, { value, priority: '' });
+      else if (value !== null) declarations.set(name, { value, priority: '', base: winner.base });
       else if (name.startsWith('--')) declarations.delete(name);
     }
     const fontSize = declarations.get('font-size')?.value ?? '';
@@ -1242,8 +1256,6 @@ const reflectSize = (name, fallback) => ({
   configurable: true,
   enumerable: true,
 });
-// Edge's data URL prefix for a canvas; the canvas does not encode its pixels here.
-const TRANSPARENT_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABpfZFQAAAAABJRU5ErkJggg==';
 export class HTMLCanvasElement extends HTMLElement {
   getContext(type) {
     if (type === '2d') return this[CONTEXT_GPU] ? null : (this[CONTEXT_2D] ??= new CanvasRenderingContext2D(this, this.ownerDocument?.fonts));
@@ -1252,8 +1264,17 @@ export class HTMLCanvasElement extends HTMLElement {
     return null;
   }
   toDataURL() {
-    logOnce('HTMLCanvasElement.toDataURL is not implemented; it returns a transparent 1x1 PNG');
-    return TRANSPARENT_PNG;
+    const png = encodeCanvasPNG(this);
+    if (!png) return 'data:,';
+    let data = 'data:image/png;base64,';
+    const chunk = 12_288;
+    for (let i = 0; i < png.length; i += chunk) data += globalThis.btoa(String.fromCharCode(...png.subarray(i, i + chunk)));
+    return data;
+  }
+  toBlob(callback) {
+    if (typeof callback !== 'function') throw new TypeError('The callback must be a function.');
+    const png = encodeCanvasPNG(this);
+    setTimeout(() => callback(png ? new globalThis.Blob([png], { type: 'image/png' }) : null), 0);
   }
   get [Symbol.for('threejsc.pixels')]() { return this[CONTEXT_2D]?.[Symbol.for('threejsc.pixels')]; }
 }
@@ -1315,10 +1336,10 @@ export class Document extends Node {
   }
   get nodeType() { return 9; }
   [OVERLAY_HIT](x, y) { return overlayHit(this, x, y, createStyleResolver(this)); }
-  setLinkedStylesheet(link, text) {
+  setLinkedStylesheet(link, text, base) {
     if (link.ownerDocument !== this || link.localName !== 'link') throw new TypeError('Expected a link element owned by this document.');
     if (text === null) this[LINKED_SHEETS].delete(link);
-    else this[LINKED_SHEETS].set(link, { href: link.getAttribute('href'), text: String(text) });
+    else this[LINKED_SHEETS].set(link, { href: link.getAttribute('href'), text: String(text), base });
   }
   get nodeName() { return '#document'; }
   get documentElement() { return this.firstElementChild; }

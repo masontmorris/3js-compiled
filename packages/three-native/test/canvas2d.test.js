@@ -17,6 +17,10 @@ const cases = kind => edge.lines.filter(line => line.kind === kind);
 // context sends and what its pixels hold.
 const calls = [];
 const canvasHost = {
+  encodePNG: (width, height, data) => {
+    calls.push(['encodePNG', { width, height, data }]);
+    return Uint8Array.of(137, 80, 78, 71);
+  },
   fontLoad: () => 1,
   fillRect: (pixels, width, height, draw) => {
     calls.push(['fillRect', draw]);
@@ -375,6 +379,24 @@ test('setting the canvas size clears its pixels and resets the state, even to th
   canvas.height = 3;
   const pixels = canvas[Symbol.for('threejsc.pixels')];
   assert.deepEqual([pixels.width, pixels.height, pixels.data.length], [4, 3, 48]);
+});
+
+test('OffscreenCanvas exports its resized 2D bitmap', async () => {
+  const canvas = new OffscreenCanvas(2, 2);
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = 'red';
+  ctx.fillRect(0, 0, 2, 2);
+  canvas.width = 5;
+  canvas.height = 3;
+  assert.equal(ctx.fillStyle, '#000000');
+  ctx.fillStyle = 'blue';
+  ctx.fillRect(4, 2, 1, 1);
+  const exported = canvas.convertToBlob();
+  const { width, height, data } = lastDraw();
+  assert.deepEqual([width, height, data.length], [5, 3, 60]);
+  assert.deepEqual([...data.subarray(0, -4)], Array(56).fill(0));
+  assert.deepEqual([...data.subarray(-4)], [0, 0, 255, 255]);
+  assert.equal((await exported).type, 'image/png');
 });
 
 test('drawImage draws only the part of the source rectangle inside the image, into the matching destination', () => {

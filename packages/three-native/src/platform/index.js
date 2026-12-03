@@ -86,6 +86,7 @@ setHost({
   },
 });
 setCanvasHost({
+  encodePNG: (width, height, pixels) => ops.op_image_encode_png(width, height, pixels),
   fontLoad: bytes => ops.op_canvas2d_font_load(bytes),
   fillRect: (pixels, width, height, draw) => ops.op_canvas2d_fill_rect(pixels, width, height, draw),
   fillPath: (pixels, width, height, draw) => ops.op_canvas2d_fill_path(pixels, width, height, draw),
@@ -293,7 +294,10 @@ Object.assign(window, {
 // an entry in a task before the next frame.
 const hostFrame = globalThis.__hostFrame;
 const paintOverlay = createOverlayPainter(document, (width, height, bytes) => ops.op_overlay_frame(width, height, bytes));
-globalThis.__hostFrame = () => { hostFrame(); updateIntersections(); paintOverlay(); };
+let pendingOverlayImages;
+globalThis.__hostPaintOverlay = () => { pendingOverlayImages = paintOverlay(); };
+globalThis.__hostWaitForOverlayImages = () => pendingOverlayImages?.size ? Promise.allSettled(pendingOverlayImages) : null;
+globalThis.__hostFrame = () => { hostFrame(); updateIntersections(); globalThis.__hostPaintOverlay(); };
 installWorkers();
 
 // HTML's unhandled promise rejections: a trusted, cancelable unhandledrejection event at the window, and Edge's

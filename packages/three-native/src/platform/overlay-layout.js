@@ -1,5 +1,5 @@
 import { parseColor } from './canvas2d.js';
-import { splitCssList } from './css-values.js';
+import { cssImageURL, splitCssList } from './css-values.js';
 
 export const OVERLAY_MEASURE = Symbol('overlayMeasure');
 const SKIP = new Set(['head', 'link', 'meta', 'script', 'style', 'template', 'title']);
@@ -16,7 +16,7 @@ export function viewport(document) {
   return rect(0, 0, document.defaultView?.innerWidth ?? 0, document.defaultView?.innerHeight ?? 0);
 }
 
-function length(value, basis, view) {
+export function length(value, basis, view) {
   value = value?.trim() ?? '';
   const scaled = /^calc\((.*)\)$/is.exec(value);
   if (scaled) {
@@ -107,6 +107,7 @@ function computed(style, relativeTo, view) {
   return {
     style, visibility, pointerEvents, text, font, lineHeight, padding, borders,
     background: parseColor(background)?.[3] ? background : null,
+    backgroundImage: cssImageURL(style.backgroundImage),
     borderColor: parseColor(borderColor)?.[3] ? borderColor : null,
     rowGap: nonnegative(length(style.rowGap, relativeTo.height, view)),
     columnGap: nonnegative(length(style.columnGap, relativeTo.width, view)),
@@ -166,13 +167,22 @@ export function layoutOverlay(document, styleFor) {
     const y = axis(outOfFlow ? t : null, outOfFlow ? b : null, style.height, basis.height, vertical, view, borderBox);
     const shiftX = relative(style) ? length(l, basis.width, view) ?? -(length(r, basis.width, view) ?? 0) : 0;
     const shiftY = relative(style) ? length(t, basis.height, view) ?? -(length(b, basis.height, view) ?? 0) : 0;
-    let width = x.extent ?? (fill.width ? nonnegative(basis.width - horizontal) : null);
-    let height = y.extent ?? (fill.height ? nonnegative(basis.height - vertical) : null);
-    const ratio = aspectRatio(style.aspectRatio);
+    const image = element.localName === 'img';
+    const attributeSize = name => /^\d+$/.test(element.getAttribute(name)?.trim()) ? Number(element.getAttribute(name)) : null;
+    let width = x.extent ?? (image ? attributeSize('width') : fill.width ? nonnegative(basis.width - horizontal) : null);
+    let height = y.extent ?? (image ? attributeSize('height') : fill.height ? nonnegative(basis.height - vertical) : null);
+    const intrinsicRatio = image && element.naturalWidth > 0 && element.naturalHeight > 0
+      ? element.naturalWidth / element.naturalHeight : null;
+    const specifiedRatio = aspectRatio(style.aspectRatio);
+    const ratio = specifiedRatio || intrinsicRatio;
     if (ratio) {
-      const extraWidth = borderBox ? horizontal : 0, extraHeight = borderBox ? vertical : 0;
+      const extraWidth = borderBox && specifiedRatio ? horizontal : 0, extraHeight = borderBox && specifiedRatio ? vertical : 0;
       if (width !== null && height === null) height = nonnegative((width + extraWidth) / ratio - extraHeight);
       else if (height !== null && width === null) width = nonnegative((height + extraHeight) * ratio - extraWidth);
+    }
+    if (image) {
+      width ??= element.naturalWidth || 0;
+      height ??= element.naturalHeight || 0;
     }
     const available = rect(0, 0, width ?? nonnegative(basis.width - horizontal), height ?? 0);
     const isFlex = flex(style);
@@ -292,7 +302,7 @@ export function layoutOverlay(document, styleFor) {
       return 0;
     }
     const floating = positioned(style);
-    if (floating || relative(style) || flex(style) || grid(style)) {
+    if (floating || relative(style) || flex(style) || grid(style) || element.localName === 'img' || cssImageURL(style.backgroundImage)) {
       const box = size(element, view, { width: !floating && style.display !== 'inline-flex' && style.display !== 'inline-grid' });
       place(box, floating ? view : rect(view.x, y, view.width, view.height), view, layers);
       return floating ? 0 : box.rect.height;

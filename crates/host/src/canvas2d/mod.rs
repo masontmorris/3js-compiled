@@ -190,8 +190,15 @@ struct ImageDraw {
     /// The rectangle inside the image to draw, in image pixels, which may be fractional: x, y, width, height.
     source: [f64; 4],
     dest: [f64; 4],
+    pattern: Option<ImagePattern>,
     smoothing: bool,
     style: Style,
+}
+
+#[derive(Deserialize)]
+struct ImagePattern {
+    area: [f64; 4],
+    repeat: [bool; 2],
 }
 
 #[op2]
@@ -217,6 +224,10 @@ fn op_canvas2d_draw_image(
         ));
     }
     let [dx, dy, dw, dh] = draw.dest;
+    let pattern = draw.pattern.map(|pattern| {
+        let [x, y, w, h] = pattern.area;
+        (Rect::new(x, y, x + w, y + h), pattern.repeat)
+    });
     state.borrow_mut::<Canvas2d>().painter.draw_image(
         &mut surface,
         &draw.style,
@@ -225,6 +236,7 @@ fn op_canvas2d_draw_image(
         draw.premultiplied,
         Rect::new(sx, sy, sx + sw, sy + sh),
         Rect::new(dx, dy, dx + dw, dy + dh),
+        pattern,
         draw.smoothing,
     );
     Ok(())

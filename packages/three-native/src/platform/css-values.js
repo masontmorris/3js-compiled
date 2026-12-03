@@ -23,3 +23,12 @@ export function splitCssList(text, delimiter) {
   if (start < text.length) parts.push(text.slice(start).trim());
   return parts;
 }
+
+export function cssImageURL(value) {
+  const match = /^url\(\s*(?:"((?:\\[\s\S]|[^"\\])*)"|'((?:\\[\s\S]|[^'\\])*)'|((?:\\[\s\S]|[^\s"'()\\])+))\s*\)$/i.exec(value);
+  return (match?.[1] ?? match?.[2] ?? match?.[3])?.replace(/\\([0-9a-f]{1,6})(?:\r\n|[\t\n\f\r ])?|\\([\s\S])/gi, (_, hex, char) => {
+    const code = Number.parseInt(hex, 16);
+    return hex ? String.fromCodePoint(code > 0 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff) ? code : 0xfffd)
+      : /^[\n\f\r]$/.test(char) ? '' : char;
+  }) || null;
+}

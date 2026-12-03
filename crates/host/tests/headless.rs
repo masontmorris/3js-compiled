@@ -749,3 +749,173 @@ fn headless_replays_gpu_commands_and_captures_dom_overlay() -> anyhow::Result<()
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a GPU or software Vulkan/DX12 adapter (e.g. lavapipe or WARP)"]
+fn headless_captures_images_on_the_first_frame() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let entry = dir.path().join("images.js");
+    let setup = r#"
+        setClearColor(0, 0, 1, 1);
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 4;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = 'red';
+        ctx.fillRect(0, 0, 4, 4);
+        const url = canvas.toDataURL();
+        "#;
+    let capture = dir.path().join("first.png");
+    for (markup, samples) in [
+        (
+            r#"<div style="position:fixed;width:40px;height:40px;background-image:url(${url})"></div>
+               <img src="${url}" style="position:fixed;left:50px">"#,
+            &[(15, 15), (52, 2)][..],
+        ),
+        (
+            r#"<img src="${url}" style="position:fixed;right:0;bottom:0">"#,
+            &[(1278, 718)][..],
+        ),
+    ] {
+        fs::write(
+            &entry,
+            format!("{setup}\ndocument.body.innerHTML = `{markup}`;"),
+        )?;
+        let output = Command::new(env!("CARGO_BIN_EXE_host"))
+            .current_dir(dir.path())
+            .arg("--entry")
+            .arg(&entry)
+            .args(["--headless", "1", "--capture"])
+            .arg(&capture)
+            .output()?;
+        assert_success(output);
+        let pixels = image::open(&capture)?.to_rgba8();
+        for &(x, y) in samples {
+            assert_eq!(pixels.get_pixel(x, y).0, [255, 0, 0, 255], "({x}, {y})");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GPU or software Vulkan/DX12 adapter (e.g. lavapipe or WARP)"]
+fn headless_captures_dom_images_and_css_backgrounds() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("content");
+    fs::create_dir_all(root.join("page/styles"))?;
+    let red = image::Rgba([255u8, 0, 0, 255]);
+    let green = image::Rgba([0u8, 255, 0, 255]);
+    let blue = image::Rgba([0u8, 0, 255, 255]);
+    image::RgbaImage::from_fn(12, 4, |x, _| if (4..8).contains(&x) { red } else { green })
+        .save(root.join("stripes.png"))?;
+    image::RgbaImage::from_pixel(8, 4, green).save(root.join("page/styles/tile.png"))?;
+    image::RgbaImage::from_pixel(8, 4, red).save(dir.path().join("outside.png"))?;
+    fs::write(
+        root.join("page/styles/menu.css"),
+        r#"
+        #contain { width: 40px; height: 40px; left: 80px;
+          background: lime url(tile.png) center / contain no-repeat; background-color: blue; }
+        #repeat { width: 40px; height: 40px; left: 140px;
+          background-image: url(/stripes.png); background-size: 12px auto; background-repeat: repeat-x; }
+        "#,
+    )?;
+    let entry = root.join("page/index.html");
+    fs::write(
+        &entry,
+        r#"
+        <link rel="stylesheet" href="styles/menu.css">
+        <style>
+          .overlay { position:fixed; top:20px; }
+          #cover { left:20px; width:40px; height:40px; padding:4px; object-fit:cover; background:lime; }
+          #data { left:200px; top:22px; }
+          #blob { left:240px; width:32px; height:32px; object-fit:contain; }
+          #broken { left:300px; width:32px; height:32px; }
+          #removed { left:350px; width:32px; height:32px; }
+          #blob-bg { left:410px; width:40px; height:40px; background-size:cover; }
+          #marker { position:fixed; left:20px; top:20px; width:4px; height:4px; background:red; z-index:1; }
+        </style>
+        <img id="cover" class="overlay" src="/stripes.png">
+        <div id="contain" class="overlay"></div>
+        <div id="repeat" class="overlay"></div>
+        <img id="data" class="overlay" width="16">
+        <img id="blob" class="overlay" src="does-not-exist.png">
+        <img id="broken" class="overlay" src="../../outside.png">
+        <img id="removed" class="overlay" src="/stripes.png">
+        <div id="blob-bg" class="overlay"></div>
+        <div id="marker"></div>
+        <script type="module">
+          setClearColor(0, 0, 1, 1);
+          const canvas = document.createElement('canvas');
+          canvas.width = 8;
+          canvas.height = 4;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = 'red';
+          ctx.fillRect(0, 0, 8, 4);
+          const data = document.querySelector('#data');
+          data.setAttribute('src', canvas.toDataURL());
+          const pending = new Promise(resolve => canvas.toBlob(resolve));
+          ctx.fillStyle = 'lime';
+          ctx.fillRect(0, 0, 8, 4);
+          const blob = document.querySelector('#blob');
+          const url = URL.createObjectURL(await pending);
+          blob.src = url;
+          const offscreen = new OffscreenCanvas(8, 4);
+          const offscreenCtx = offscreen.getContext('2d');
+          offscreenCtx.fillStyle = 'red';
+          offscreenCtx.fillRect(0, 0, 8, 4);
+          document.querySelector('#blob-bg').style.backgroundImage =
+            'url("' + URL.createObjectURL(await offscreen.convertToBlob()) + '")';
+          const removed = document.querySelector('#removed');
+          removed.removeAttribute('src');
+          await Promise.all([data.decode(), blob.decode(), document.querySelector('#cover').decode()]);
+          URL.revokeObjectURL(url);
+          await new Promise(resolve => setTimeout(resolve, 350));
+        </script>
+        "#,
+    )?;
+    let capture = root.join("images.png");
+    let output = Command::new(env!("CARGO_BIN_EXE_host"))
+        .current_dir(&root)
+        .arg("--content-root")
+        .arg(&root)
+        .arg("--entry")
+        .arg(&entry)
+        .args(["--headless", "1", "--capture"])
+        .arg(&capture)
+        .output()?;
+    assert_success(output);
+    let pixels = image::open(capture)?.to_rgba8();
+    for (x, y, color, what) in [
+        (22, 22, red, "foreground sibling"),
+        (22, 34, green, "image padding"),
+        (31, 34, red, "cover crops image sides"),
+        (56, 34, red, "cover fills content box"),
+        (70, 34, blue, "cover stays inside its box"),
+        (90, 25, blue, "background contain letterbox"),
+        (90, 40, green, "linked stylesheet-relative image"),
+        (146, 21, red, "content-root background"),
+        (158, 21, red, "background repeats horizontally"),
+        (158, 27, blue, "background does not repeat vertically"),
+        (207, 26, red, "canvas data URL and intrinsic height"),
+        (207, 31, blue, "intrinsic ratio ends the image"),
+        (
+            253,
+            31,
+            red,
+            "canvas blob keeps its snapshot after drawing and revocation",
+        ),
+        (253, 23, blue, "object-fit contain letterbox"),
+        (310, 33, blue, "image outside the content root is not read"),
+        (360, 33, blue, "removed src leaves the scene visible"),
+        (420, 33, red, "offscreen canvas blob background"),
+    ] {
+        let pixel = pixels.get_pixel(x, y).0;
+        assert!(
+            pixel
+                .iter()
+                .zip(color.0)
+                .all(|(actual, expected)| actual.abs_diff(expected) <= 2),
+            "{what} at ({x}, {y}): expected {color:?}, got {pixel:?}"
+        );
+    }
+    Ok(())
+}

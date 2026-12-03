@@ -870,6 +870,39 @@ impl<'a> Game<'a> {
     pub fn take_overlay(&mut self) -> Option<overlay::OverlayFrame> {
         overlay::take(&mut self.js.op_state().borrow_mut())
     }
+    pub fn prepare_overlay_capture(&mut self, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let wait = self
+                .js
+                .execute_script("host:overlay-images", "__hostWaitForOverlayImages()")?;
+            if wait.open(self.js.v8_isolate()).is_null() {
+                return Ok(());
+            }
+            let resolved = self.js.resolve(wait);
+            let elapsed = self.runtime.block_on(async {
+                match tokio::time::timeout(
+                    deadline.saturating_duration_since(Instant::now()),
+                    self.js
+                        .with_event_loop_promise(Box::pin(resolved), Default::default()),
+                )
+                .await
+                {
+                    Ok(result) => {
+                        result?;
+                        Ok::<_, anyhow::Error>(false)
+                    }
+                    Err(_) => Ok(true),
+                }
+            })?;
+            let _ = self.take_overlay();
+            self.js
+                .execute_script("host:paint-overlay", "__hostPaintOverlay()")?;
+            if elapsed || Instant::now() >= deadline {
+                return Ok(());
+            }
+        }
+    }
     fn clear_color(&self) -> [f64; 4] {
         self.js.op_state().borrow().borrow::<ClearColor>().rgba()
     }
