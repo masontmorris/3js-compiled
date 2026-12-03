@@ -228,6 +228,11 @@ function randomId() {
 }
 
 const BYTES = Symbol('bytes');
+function objectURLBlob(url) { return objectURLs.get(url.replace(/#.*/, '')); }
+export function objectURLText(url) {
+  const blob = objectURLBlob(url);
+  return blob && new TextDecoder().decode(blob[BYTES]);
+}
 const utf8 = text => new TextEncoder().encode(text);
 export class Blob {
   constructor(parts = [], { type = '' } = {}) {
@@ -399,7 +404,7 @@ async function fetchResponse(request) {
     return response;
   };
   if (url.protocol === 'blob:') {
-    const blob = objectURLs.get(url.href.replace(/#.*/, ''));
+    const blob = objectURLBlob(url.href);
     if (!blob || request.method !== 'GET') throw new TypeError('Failed to fetch');
     return respond(blob[BYTES], blob.type);
   }

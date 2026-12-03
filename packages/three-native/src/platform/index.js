@@ -13,6 +13,7 @@ import { DOMMatrix, DOMMatrixReadOnly, DOMPoint, DOMPointReadOnly, DOMRect, DOMR
 import { MutationObserver, MutationRecord, NodeList, IntersectionObserver, IntersectionObserverEntry, updateIntersections } from './observers.js';
 import * as audio from './audio.js';
 import { XMLHttpRequest, ProgressEvent } from './xhr.js';
+import { installWorkers } from './workers.js';
 
 const ops = Deno.core.ops;
 const config = globalThis.__hostConfig;
@@ -277,6 +278,7 @@ Object.assign(window, {
 // an entry in a task before the next frame.
 const hostFrame = globalThis.__hostFrame;
 globalThis.__hostFrame = () => { hostFrame(); updateIntersections(); };
+installWorkers();
 
 // HTML's unhandled promise rejections: a trusted, cancelable unhandledrejection event at the window, and Edge's
 // console line unless a listener cancels it. The handler always reports the rejection as handled, so deno_core never

@@ -1,0 +1,83 @@
+function check(condition, message) {
+  if (!condition) throw new Error(message);
+}
+const receive = (worker, type = 'message') => new Promise(resolve => worker.addEventListener(type, resolve, { once: true }));
+
+globalThis.pageOnly = true;
+const classic = new Worker('./fixtures/worker-classic.js', { name: 'classic' });
+const sent = {
+  binary: new Uint8Array([18, 24]),
+  map: new Map([[1, new Set([2n])]]),
+  date: new Date(4100),
+};
+sent.cycle = sent;
+const reply = new Promise(resolve => { classic.onmessage = resolve; });
+classic.postMessage(sent);
+sent.binary[0] = 0;
+try {
+  classic.postMessage(() => {});
+  throw new Error('uncloneable data did not throw');
+} catch (error) {
+  check(error.name === 'DataCloneError', String(error));
+}
+const event = await reply;
+check(event instanceof MessageEvent && event.target === classic && event.isTrusted, 'message event');
+const { payload, sum, name, isolated } = event.data;
+check(isolated && name === 'classic' && sum === 42, 'classic scope, name or importScripts');
+check(payload === payload.cycle && payload.binary instanceof Uint8Array && payload.binary[0] === 18, 'cyclic clone or snapshot');
+check(payload.map instanceof Map && payload.map.get(1) instanceof Set && payload.map.get(1).has(2n), 'Map or Set clone');
+check(payload.date instanceof Date && payload.date.getTime() === 4100, 'date clone');
+classic.terminate();
+classic.terminate();
+
+const module = new Worker(new URL('./fixtures/worker-module.js', import.meta.url), { type: 'module' });
+const failure = new Promise(resolve => {
+  module.onerror = error => {
+    error.preventDefault();
+    resolve(error);
+  };
+});
+module.postMessage('throw');
+const error = await failure;
+check(error instanceof ErrorEvent && error.message.includes('worker listener failed'), 'worker listener error');
+check(error.filename.endsWith('/worker-module.js') && error.lineno > 0, `worker error location: ${JSON.stringify(error)}`);
+const afterError = receive(module);
+module.postMessage(21);
+check((await afterError).data === 42, 'module imports, top-level await or recovery after error');
+
+for (const type of ['classic', 'module']) {
+  const url = URL.createObjectURL(new Blob([
+    `onmessage = event => { postMessage(event.data + 1); close(); postMessage('closed'); };`,
+  ], { type: 'text/javascript' }));
+  const worker = new Worker(url, { type });
+  URL.revokeObjectURL(url);
+  let seen = 0;
+  worker.addEventListener('message', () => seen++);
+  const answer = receive(worker);
+  worker.postMessage(41);
+  worker.postMessage(42);
+  check((await answer).data === 42, 'blob worker');
+  await new Promise(resolve => setTimeout(resolve, 30));
+  check(seen === 1, 'close did not discard pending work');
+}
+
+const badUrl = URL.createObjectURL(new Blob(['throw new Error("worker startup failed");']));
+const bad = new Worker(badUrl);
+URL.revokeObjectURL(badUrl);
+bad.addEventListener('error', event => event.preventDefault());
+check((await receive(bad, 'error')).message.includes('worker startup failed'), 'worker startup error');
+
+const loopUrl = URL.createObjectURL(new Blob(['onmessage = () => { postMessage("running"); postMessage("drop"); for (;;) {} };']));
+const loop = new Worker(loopUrl);
+URL.revokeObjectURL(loopUrl);
+const seen = [];
+loop.onmessage = event => {
+  seen.push(event.data);
+  loop.terminate();
+};
+const running = receive(loop);
+loop.postMessage(null);
+await running;
+await new Promise(resolve => setTimeout(resolve, 30));
+check(seen.length === 1 && seen[0] === 'running', 'terminate leaked a queued reply');
+setClearColor(0, 1, 0, 1);
