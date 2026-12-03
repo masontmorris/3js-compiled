@@ -64,7 +64,7 @@ test('omitted end tags leave options, list items, paragraphs and table cells as 
 test('template markup stays in detached content until inserted elsewhere', () => {
   const { document } = page();
   applyDocumentMarkup(document, '<body><template><button id=x>inert</button><style>#x { display: none; }</style></template>' +
-    '<button id=x style="width: 30px">live</button>');
+    '<button id=x style="position: fixed; width: 30px; height: 20px">live</button>');
   const template = document.querySelector('template');
   const live = document.getElementById('x');
   assert.equal(live.textContent, 'live');
@@ -131,7 +131,7 @@ test('matching specificity, importance, shorthand order and sheet order decide t
     const { width, height, paddingLeft, color } = getComputedStyle(button);
     return [width, height, paddingLeft, color];
   };
-  assert.deepEqual(values(), ['6px', '24px', '1px', 'blue']);
+  assert.deepEqual(values(), ['6px', '24px', '1px', 'purple']);
   button.style.cssText = 'width: 10px; height: 30px; padding: 3px; color: green !important; color: red';
   assert.deepEqual(values(), ['10px', '24px', '3px', 'green']);
   button.style.setProperty('height', '32px', 'important');
@@ -164,6 +164,31 @@ test('only connected stylesheet sources apply, and edits show up in the next sty
   assert.equal(getComputedStyle(canvas).color, 'blue');
   link.remove();
   assert.equal(getComputedStyle(canvas).color, '');
+});
+
+test('stylesheet media follows viewport changes for computed style, layout and hit testing', () => {
+  const { window, document } = page();
+  const router = new InputRouter(window, document);
+  document.head.innerHTML = `<style media="print">#hud { display: none !important; }</style>
+    <link rel="stylesheet" href="hud.css" media="screen and (min-width: 100px)">
+    <style>@media (min-width: 180px) {
+      @media print { #hud { display: none; } }
+      @media (max-height: 150px) { #hud { width: 80px; } }
+    }</style>`;
+  document.body.innerHTML = '<button id=hud></button>';
+  const hud = document.getElementById('hud');
+  const link = document.querySelector('link');
+  document.setLinkedStylesheet(link, '#hud { position: fixed; width: 40px; height: 20px; }');
+  assert.deepEqual(bounds(hud), [0, 0, 80, 20]);
+  assert.equal(router.hit(5, 5), hud);
+  window.innerWidth = 150;
+  assert.deepEqual(bounds(hud), [0, 0, 40, 20]);
+  assert.equal(getComputedStyle(hud).position, 'fixed');
+  window.innerWidth = 90;
+  assert.equal(getComputedStyle(hud).position, '');
+  document.querySelector('style').setAttribute('media', 'all');
+  assert.deepEqual(bounds(hud), [0, 0, 0, 0]);
+  assert.notEqual(router.hit(5, 5), hud);
 });
 
 test('innerHTML creates editable text and element nodes with inert script content', () => {

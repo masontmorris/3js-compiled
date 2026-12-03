@@ -7,6 +7,7 @@ import { queueAttribute, queueCharacterData, queueChildList } from './observers.
 import { CanvasRenderingContext2D, CONTEXT_2D, FontFaceSet, RESIZE, parseColor, parseFont } from './canvas2d.js';
 import { parseMarkup, VOID } from './dom-markup.js';
 import { layoutOverlay, overlayHit, viewport } from './overlay-layout.js';
+import { evaluateMedia } from './window.js';
 
 const ATTRIBUTES = Symbol('attributes');
 const CHILDREN = Symbol('children');
@@ -341,8 +342,7 @@ const isInherited = name => INHERITED.has(name) || name.startsWith('font-') || n
 export const isStylesheetLink = node => node.localName === 'link'
   && (node.getAttribute('rel') ?? '').toLowerCase().split(/\s+/).includes('stylesheet');
 
-function parseStylesheet(source) {
-  const text = withoutComments(source);
+function parseStylesheet(text, media = []) {
   const rules = [];
   let start = 0, body = 0, depth = 0;
   for (const end of cssDelimiters(text, /[{};]/)) {
@@ -351,11 +351,15 @@ function parseStylesheet(source) {
     } else if (text[end] === '}') {
       if (depth > 0 && --depth === 0) {
         const selector = text.slice(start, body - 1).trim();
-        if (selector && !selector.startsWith('@')) {
+        const contents = text.slice(body, end);
+        const query = /^@media\b\s*(.+)$/is.exec(selector)?.[1];
+        if (query) {
+          for (const rule of parseStylesheet(contents, [...media, query])) rules.push(rule);
+        } else if (selector && !selector.startsWith('@')) {
           let matchingSpecificity;
           try { ({ matchingSpecificity } = compile(selector)); }
           catch (error) { if (error.name !== 'SyntaxError') throw error; }
-          if (matchingSpecificity) rules.push({ matchingSpecificity, declarations: [...expandedDeclarations(declarationList(text.slice(body, end)))] });
+          if (matchingSpecificity) rules.push({ matchingSpecificity, media, declarations: [...expandedDeclarations(declarationList(contents))] });
         }
       }
       if (depth === 0) start = end + 1;
@@ -365,6 +369,9 @@ function parseStylesheet(source) {
 }
 
 function* styleRules(document) {
+  const view = document.defaultView;
+  const env = { width: view?.innerWidth ?? 0, height: view?.innerHeight ?? 0, ratio: view?.devicePixelRatio ?? 1 };
+  const matches = query => evaluateMedia(query, env);
   for (const node of descendants(document)) {
     let text;
     if (node.localName === 'style') text = node.textContent;
@@ -373,12 +380,14 @@ function* styleRules(document) {
       if (sheet && sheet.href === node.getAttribute('href')) text = sheet.text;
     }
     if (!text) continue;
+    const media = node.getAttribute('media')?.trim();
+    if (media && !matches(media)) continue;
     let sheet = parsedSheets.get(node);
     if (sheet?.text !== text) {
-      sheet = { text, rules: parseStylesheet(text) };
+      sheet = { text, rules: parseStylesheet(withoutComments(text)) };
       parsedSheets.set(node, sheet);
     }
-    yield* sheet.rules;
+    for (const rule of sheet.rules) if (rule.media.every(matches)) yield rule;
   }
 }
 
