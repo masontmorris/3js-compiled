@@ -21,7 +21,7 @@ use std::{
 };
 use threejsc_clear_probe::{ClearColor, FRAME_CALLBACKS, clear_ext};
 use threejsc_host::audio::{Audio, Recording};
-use threejsc_host::{canvas2d, platform};
+use threejsc_host::{canvas2d, platform, web_worker};
 
 pub type Log = Rc<RefCell<File>>;
 struct State {
@@ -478,6 +478,7 @@ impl<'a> Game<'a> {
                 platform::extension::init(),
                 threejsc_host::audio::extension::init(),
                 canvas2d::extension::init(),
+                web_worker::main_ext::init(),
             ],
             ..Default::default()
         });
@@ -504,6 +505,9 @@ impl<'a> Game<'a> {
             render: window.render.clone(),
             navigation: None,
         });
+        js.op_state()
+            .borrow_mut()
+            .put(web_worker::Workers::default());
         js.execute_script("host:frame-callbacks", FRAME_CALLBACKS)?;
         js.execute_script("host:bootstrap", include_str!("bootstrap.js"))?;
         let scene = serde_json::to_string(&window.scene)?;
@@ -719,6 +723,7 @@ impl<'a> Game<'a> {
                 // so the old one is current while dropping it; then reenter the new one.
                 unsafe { js.v8_isolate().exit() };
                 self.evaluation = None;
+                self.shutdown_workers();
                 drop(std::mem::replace(&mut self.js, js));
                 unsafe { self.js.v8_isolate().enter() };
                 self.evaluation = Some(evaluation);
@@ -761,6 +766,19 @@ impl<'a> Game<'a> {
             })
             .await
         })
+    }
+    fn shutdown_workers(&mut self) {
+        self.js
+            .op_state()
+            .borrow_mut()
+            .borrow_mut::<web_worker::Workers>()
+            .shutdown();
+    }
+}
+
+impl Drop for Game<'_> {
+    fn drop(&mut self) {
+        self.shutdown_workers();
     }
 }
 
@@ -809,6 +827,16 @@ mod tests {
     /// returns its log.
     fn run_until_green(name: &str, entry: &str, scene: Option<&str>) -> Result<String> {
         run_paced(name, entry, scene, std::time::Duration::from_millis(1))
+    }
+
+    #[test]
+    fn workers_exchange_messages_and_errors_in_the_game_loop() -> Result<()> {
+        run_until_green(
+            "workers",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/workers.js"),
+            None,
+        )?;
+        Ok(())
     }
 
     /// Runs `entry` a frame every `period`, as a display's refresh paces them, until it turns
