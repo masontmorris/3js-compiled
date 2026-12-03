@@ -373,8 +373,8 @@ fn run(
         }
         js.op_state().borrow_mut().put(Scope {
             inbox: Rc::new(AsyncMutex::new(inbox)),
-            stop,
-            outbox,
+            stop: Arc::clone(&stop),
+            outbox: outbox.clone(),
             start: Instant::now(),
         });
         let worker = async {
@@ -403,7 +403,12 @@ fn run(
                     Some(source) => source.clone(),
                     None => read_script(url)?,
                 };
-                js.execute_script(url.to_string(), source)?;
+                if let Err(error) = js.execute_script(url.to_string(), source) {
+                    if stop.lock().unwrap().sender.is_none() {
+                        return Ok(());
+                    }
+                    outbox.error(WorkerError::new(&error.into(), url));
+                }
                 None
             };
             js.execute_script("host:worker-start", "__workerStart();")?;

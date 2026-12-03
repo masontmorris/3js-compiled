@@ -70,11 +70,17 @@ for (const type of ['classic', 'module']) {
   check(seen === 1, 'close did not discard pending work');
 }
 
-const badUrl = URL.createObjectURL(new Blob(['throw new Error("worker startup failed");']));
+const badUrl = URL.createObjectURL(new Blob([`
+  onmessage = event => { postMessage(event.data); close(); };
+  throw new Error("worker startup failed");
+`]));
 const bad = new Worker(badUrl);
 URL.revokeObjectURL(badUrl);
 bad.addEventListener('error', event => event.preventDefault());
 check((await receive(bad, 'error')).message.includes('worker startup failed'), 'worker startup error');
+const afterStartupError = receive(bad);
+bad.postMessage('still listening');
+check((await afterStartupError).data === 'still listening', 'classic worker stopped after a top-level error');
 
 const loopUrl = URL.createObjectURL(new Blob(['onmessage = () => { postMessage("running"); postMessage("drop"); for (;;) {} };']));
 const loop = new Worker(loopUrl);
