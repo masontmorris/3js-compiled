@@ -207,23 +207,26 @@ export function layoutOverlay(document) {
     }
   }
 
-  const roots = [];
-  function discover(element, parent) {
-    if (!element || skip(element)) return;
+  function discover(element, parent, y) {
+    if (!element || skip(element)) return 0;
     if (viewportCanvas(element)) {
       rememberCanvas(element, parent);
-      return;
+      return 0;
     }
-    if (positioned(element.style) || relative(element.style) || flex(element.style)) {
-      roots.push(size(element, parent, view, { width: !positioned(element.style) && element.style.display !== 'inline-flex' }));
-      return;
+    const style = element.style;
+    const floating = positioned(style);
+    if (floating || relative(style) || flex(style)) {
+      const box = size(element, parent, view, { width: !floating && style.display !== 'inline-flex' });
+      place(box, floating ? view : rect(view.x, y, view.width, view.height), view, layers);
+      return floating ? 0 : box.rect.height;
     }
-    const style = computed(element, parent, view, view);
+    const inherited = computed(element, parent, view, view);
     if (element.localName === 'canvas') rememberCanvas(element, parent);
-    for (const child of element.children) discover(child, style);
+    let height = 0;
+    for (const child of element.children) height += discover(child, inherited, y + height);
+    return height;
   }
-  discover(document.documentElement, initial);
-  for (const root of roots) place(root, view, view, layers);
+  discover(document.documentElement, initial, view.y);
   flatten(layers);
   return { boxes, paintOrder, canvases };
 }

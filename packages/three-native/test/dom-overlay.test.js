@@ -180,3 +180,17 @@ test('a relative wrapper with auto z-index does not trap its fixed child below o
   click();
   assert.deepEqual(seen, ['high', 'low']);
 });
+
+test('relative block siblings stack in flow without reserving their visual offsets', () => {
+  const { document } = page();
+  document.body.innerHTML = `<main>
+    <section id="first" style="position:relative;top:7px;width:80px;height:20px"></section>
+    <span id="fixed" style="position:fixed;top:2px;width:8px;height:8px"></span>
+    <div><section id="second" style="position:relative;width:80px;height:30px"></section></div>
+    <section id="third" style="position:relative;top:-4px;width:80px;height:20px"></section>
+    </main>`;
+  assert.deepEqual(bounds(document.getElementById('first')), [0, 7, 80, 20]);
+  assert.deepEqual(bounds(document.getElementById('second')), [0, 20, 80, 30]);
+  assert.deepEqual(bounds(document.getElementById('third')), [0, 46, 80, 20]);
+  assert.deepEqual(bounds(document.getElementById('fixed')), [0, 2, 8, 8]);
+});
