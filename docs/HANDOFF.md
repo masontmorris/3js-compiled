@@ -187,6 +187,30 @@ Each comparison interleaved three release runs per build on Linux lavapipe with 
 
 All three builds matched the deterministic menu reference (`AE=0`) and the main-branch HUD painter on every checked race frame (116 for style reuse, 125 each with text caching and the recorder change). Early style and text trials used stale embedded JavaScript and were discarded. No paint change was kept: the profile pointed to rectangle fills, but did not isolate a cheaper path with equivalent fractional coverage, alpha blending and clipping. Reproduction and decision records are in `~/work/perf/ROUND3-BASELINE.md` and `~/work/perf/decision.tsv`.
 
+### Round 5: large-window overlay paint
+
+Mason's DX12 log showed maximized race windows with **87–89 ms overlay paint** and **6.2 ms bridge/upload** at p50, versus **8–11 ms paint** in some smaller-window windows. The following are Linux lavapipe release measurements from host base `6f68b88` and Driftline `efeedc5`, not DX12 FPS. The production headless command fixes its size at 1280×720; the out-of-tree probe distinguished physical target size from the CSS viewport and supplied DPR. Rows below are medians of the per-run medians of post-startup `--log` window p50s (wall milliseconds, not pooled frame percentiles).
+
+| Physical size / DPR | Workload | Build | Paint | Bridge + upload | Total frame |
+| --- | --- | --- | ---: | ---: | ---: |
+| 640×360 / 1 | Race | Baseline | 12.61 | 0.34 | 583.84 |
+| 640×360 / 1 | Menu | Baseline | 0.00 | 0.00 | 178.70 |
+| 640×360 / 1 | Race | Cropped rasterization, one paired run | 3.22 | 0.35 | 252.41 |
+| 2560×1440 / 1.25 | Race | Paired control | 88.37 | 2.56 | 2574.57 |
+| 2560×1440 / 1.25 | Race | Cropped solid-color rasterization | 13.65 | 2.96 | 2516.00 |
+| 2560×1440 / 1.25 | Menu | Paired control | 0.00 | 0.00 | 1667.61 |
+| 2560×1440 / 1.25 | Menu | Cropped solid-color rasterization | 0.00 | 0.00 | 1275.57 |
+| 3840×2160 / 1.5 | Race | Baseline | 216.68 | 9.07 | 2929.43 |
+| 3840×2160 / 1.5 | Menu | Baseline | 0.00 | 0.00 | 2882.10 |
+
+The 2560×1440 trial used three interleaved runs per build and workload. Race paint ranges did not overlap (86.37–161.38 ms versus 13.49–18.26 ms); total-frame and menu total ranges overlapped. Software GPU replay dominated the whole frame. Zero menu medians mean the overlay was cached for most sampled frames, not that repaint work was free. Concurrent CPU work increased spread; the data support a paint improvement, not a repeatable FPS gain or an upload improvement. The 640×360 candidate row is one paired control/candidate run with 24 requested frames; its values are the median of post-startup log-window p50s, not an N=3 benchmark. The corresponding control was **6.89 / 0.41 / 315.70 ms** for paint/upload/total.
+
+For scale context, the 640×360 race baseline paint was 7.11, 12.61 and 13.21 ms across its three runs (median **12.61 ms**); bridge/upload was 0.30–0.36 ms (median **0.34 ms**). At 3840×2160 / DPR 1.5, race paint was 208.22–342.90 ms (median **216.68 ms**) and bridge/upload 7.29–10.23 ms (median **9.07 ms**). Pixel area is 24× larger there. At 640×360, whole-frame medians were 366–607 ms, and at 2560×1440 they were 1,801–2,800 ms. Those anomalously large totals reflect CPU contention/software GPU replay and are not application frame-rate estimates.
+
+Separate diagnostic runs at 640×360 and 3840×2160 (DPR 1.5 at the larger size) showed rectangle fills rising from **5.00 to 270.14 ms** per painted race frame, versus **0.09 to 4.79 ms** for reset and **3.28 to 10.01 ms** for text (27 painted frames per size with text; instrumentation and contention affect the timings). No overlay image-pattern draws were observed in those frames. The overlay borrows its premultiplied canvas buffer without an unpremultiply or readback. However, each non-fast-path rectangle called vello with the whole canvas as both scene and destination; its source-over rasterizer unpacked and packed even untouched rows. The candidate restricts the canvas slice to the rows touched by solid-color rectangles whose global alpha is 1; the color's own alpha may still be fractional and is blended by vello. It preserves vello's device-coordinate precision before rebasing. The randomized Rust test now replays commands on 37×31, 640×360 and 2560×1440 surfaces, including fractional 1.25/1.5 scales, large y coordinates, partial rows, offscreen and degenerate rectangles. Deterministic menu captures with cropped versus full rectangle rasterization had AE=0 at 640×360 and 2560×1440 (`round5-menu-ae.txt`). For deterministic race parity, the out-of-tree probe replayed the actual race paint commands and compared each candidate draw with an identical full-rasterizer reference for two headless frames at each size; both runs reached `ROUND5_BEGIN` and had no assertion, panic or GPU-error output (`round5-race-parity-{640x360,2560x1440}.console`). This command-level comparison avoids relying on nondeterministic frame timing, but is not a long race-frame capture.
+
+This is **not** retained overlay dirty-rectangle repaint. A separate probe observed the previous prototype's animation gate true on all 17 sampled race paints; effect flags were also present on paint items. The animation gate alone made the bounded branch unreachable in those frames. This does not establish that removing that gate would be sufficient or pixel-correct. Neither retained bounded overlay repaint nor partial texture upload was implemented in this round; the compositor still uploads whole changed overlays. Logs and the headless probe harness are under `~/work/perf/round5-*`.
+
 ## Xbox Series X GDKX status (reported as of 2026-12-03)
 
 Blocked on Microsoft Partner Center company business vetting / D-U-N-S. The public PC GDK lacks the console extensions. Free Xbox Dev Mode/UWP is possible, but skip throwaway UWP packaging unless Mason explicitly needs it.
