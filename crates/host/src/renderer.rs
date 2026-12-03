@@ -6,6 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 use threejsc_gpu::{GPU_TIMEOUT, map_buffer, wait_for_gpu};
+use wgpu::rwh::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle};
+
+const CANVAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
 /// One frame the game thread recorded, handed to the render thread.
 pub struct Frame {
@@ -35,14 +38,15 @@ pub struct Rendered {
 }
 
 /// The window's raw handles, from which the render thread makes a surface for a new device.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct WindowHandles {
-    display: Option<wgpu::rwh::RawDisplayHandle>,
+    display: wgpu::rwh::RawDisplayHandle,
     window: wgpu::rwh::RawWindowHandle,
 }
-// SAFETY: the SDL window outlives the render thread, and DXGI makes a swap chain for a window on any
-// thread, as the surface the main thread hands the render thread already does.
+// SAFETY: SDL keeps the window and display alive until the render thread and its wgpu instance
+// exit. Only wgpu uses the handles, and Metal surfaces are created on the main thread.
 unsafe impl Send for WindowHandles {}
+unsafe impl Sync for WindowHandles {}
 
 /// The window surface and its device. The main thread creates it from the window, and the render
 /// thread owns it.
@@ -184,127 +188,172 @@ fn checked_surface<T>(device: &wgpu::Device, operation: impl FnOnce() -> T) -> R
     Ok(result)
 }
 
+impl HasDisplayHandle for WindowHandles {
+    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        Ok(unsafe { DisplayHandle::borrow_raw(self.display) })
+    }
+}
+
 impl WindowHandles {
+    fn new(window: &Window) -> Result<Self> {
+        #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+        {
+            let driver = window.subsystem().current_video_driver();
+            if !matches!(driver, "x11" | "wayland") {
+                bail!("SDL video driver {driver:?} does not expose a supported window handle");
+            }
+        }
+        Ok(Self {
+            display: window.display_handle()?.as_raw(),
+            window: window.window_handle()?.as_raw(),
+        })
+    }
+
     fn target(self) -> wgpu::SurfaceTargetUnsafe {
         wgpu::SurfaceTargetUnsafe::RawHandle {
-            raw_display_handle: self.display,
+            raw_display_handle: Some(self.display),
             raw_window_handle: self.window,
         }
     }
 }
+
+fn backend_order(os: &str) -> &'static [wgpu::Backend] {
+    use wgpu::Backend::*;
+    match os {
+        "windows" => &[Dx12, Vulkan, Gl],
+        "macos" | "ios" => &[Metal],
+        _ => &[Vulkan, Gl],
+    }
+}
+
+fn surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
+    use wgpu::TextureFormat::*;
+    [CANVAS_FORMAT, Rgba8Unorm, Bgra8UnormSrgb, Rgba8UnormSrgb]
+        .into_iter()
+        .find(|format| formats.contains(format))
+}
+
+fn surface_config(
+    caps: wgpu::SurfaceCapabilities,
+    (width, height): (u32, u32),
+    vsync: bool,
+) -> Option<wgpu::SurfaceConfiguration> {
+    Some(wgpu::SurfaceConfiguration {
+        usage: caps.usages
+            & (wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST),
+        format: surface_format(&caps.formats)?,
+        width: width.max(1),
+        height: height.max(1),
+        present_mode: if vsync {
+            wgpu::PresentMode::Fifo
+        } else {
+            wgpu::PresentMode::AutoNoVsync
+        },
+        desired_maximum_frame_latency: 2,
+        alpha_mode: *caps.alpha_modes.first()?,
+        view_formats: vec![],
+        color_space: wgpu::SurfaceColorSpace::Auto,
+    })
+}
+
 impl Target {
     pub async fn new(window: &Window, vsync: bool) -> Result<(Self, String)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::DX12,
-            flags: wgpu::InstanceFlags::default(),
-            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-            backend_options: wgpu::BackendOptions::default(),
-            display: None,
-        });
-        // The SDL window outlives the renderer and its surface.
-        let handles =
-            match unsafe { wgpu::SurfaceTargetUnsafe::from_display_and_window(window, window)? } {
-                wgpu::SurfaceTargetUnsafe::RawHandle {
-                    raw_display_handle,
-                    raw_window_handle,
-                } => WindowHandles {
-                    display: raw_display_handle,
-                    window: raw_window_handle,
-                },
-                _ => bail!("the window has no raw handle"),
-            };
-        let surface = unsafe { instance.create_surface_unsafe(handles.target())? };
-        let mut adapters: Vec<_> = instance
-            .enumerate_adapters(wgpu::Backends::DX12)
-            .await
-            .into_iter()
-            .filter(|adapter| {
-                let info = adapter.get_info();
-                matches!(
-                    info.device_type,
-                    wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-                ) && !info.name.to_ascii_lowercase().contains("virtual")
-                    && adapter.is_surface_supported(&surface)
-            })
-            .collect();
-        adapters.sort_by_key(|adapter| {
-            if adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu {
-                0
-            } else {
-                1
-            }
-        });
-        let adapter = adapters
-            .into_iter()
-            .next()
-            .context("no hardware DX12 adapter supports the window")?;
-        let info = adapter.get_info();
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("threejsc"),
-                // WebGPU's defaults, as a browser's device has until the game asks for more.
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
-                experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                memory_hints: wgpu::MemoryHints::Performance,
-                trace: wgpu::Trace::Off,
-            })
-            .await?;
-        let caps = surface.get_capabilities(&adapter);
-        if !caps
-            .usages
-            .contains(wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST)
-        {
-            bail!("surface does not support copies");
-        }
-        let format = caps
-            .formats
+        let handles = WindowHandles::new(window).context("get SDL window and display handles")?;
+        let order = backend_order(std::env::consts::OS);
+        let backends = order
             .iter()
             .copied()
-            .find(|f| *f == wgpu::TextureFormat::Bgra8Unorm)
-            .context("surface does not support bgra8unorm")?;
-        let (width, height) = window.size_in_pixels();
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::COPY_DST,
-            format,
-            width: width.max(1),
-            height: height.max(1),
-            present_mode: if vsync {
-                wgpu::PresentMode::Fifo
-            } else {
-                wgpu::PresentMode::AutoNoVsync
-            },
-            desired_maximum_frame_latency: 2,
-            alpha_mode: caps.alpha_modes[0],
-            view_formats: vec![],
-            color_space: wgpu::SurfaceColorSpace::Auto,
-        };
-        let health = DeviceHealth::watch(&device);
-        let configured = checked_surface(&device, || surface.configure(&device, &config));
-        health.check()?;
-        configured.context("configure the window surface")?;
-        let description = format!(
-            "adapter: {} ({:?}, {:?}), maxTextureDimension2D {}",
-            info.name,
-            info.backend,
-            info.device_type,
-            adapter.limits().max_texture_dimension_2d
-        );
-        Ok((
-            Self {
-                surface,
-                instance,
-                handles,
-                adapter,
-                device,
-                health,
-                queue,
-                config,
-            },
-            description,
-        ))
+            .map(wgpu::Backends::from)
+            .fold(wgpu::Backends::empty(), |all, backend| all | backend);
+        let backends = backends.with_env() & backends & wgpu::Instance::enabled_backend_features();
+        if backends.is_empty() {
+            bail!("no enabled wgpu backend matches the platform and WGPU_BACKEND");
+        }
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            ..wgpu::InstanceDescriptor::new_with_display_handle(Box::new(handles))
+        });
+        let surface = unsafe { instance.create_surface_unsafe(handles.target())? };
+        let mut adapters: Vec<_> = instance
+            .enumerate_adapters(backends)
+            .await
+            .into_iter()
+            .filter_map(|adapter| {
+                let info = adapter.get_info();
+                let device_rank = match info.device_type {
+                    wgpu::DeviceType::DiscreteGpu => 0,
+                    wgpu::DeviceType::IntegratedGpu => 1,
+                    wgpu::DeviceType::Other if info.backend == wgpu::Backend::Gl => 2,
+                    _ => return None,
+                };
+                if info.name.to_ascii_lowercase().contains("virtual") {
+                    return None;
+                }
+                let backend_rank = order.iter().position(|backend| *backend == info.backend)?;
+                Some(((backend_rank, device_rank), info, adapter))
+            })
+            .collect();
+        adapters.sort_by_key(|(rank, _, _)| *rank);
+        let size = window.size_in_pixels();
+        let mut last_error = None;
+        for (_, info, adapter) in adapters {
+            let Some(config) = surface_config(surface.get_capabilities(&adapter), size, vsync)
+            else {
+                continue;
+            };
+            let opened = async {
+                let (device, queue) = adapter
+                    .request_device(&wgpu::DeviceDescriptor {
+                        label: Some("threejsc"),
+                        // WebGPU's defaults, as a browser's device has until the game asks for more.
+                        required_features: wgpu::Features::empty(),
+                        required_limits: wgpu::Limits::default(),
+                        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                        memory_hints: wgpu::MemoryHints::Performance,
+                        trace: wgpu::Trace::Off,
+                    })
+                    .await
+                    .context("request the window device")?;
+                let health = DeviceHealth::watch(&device);
+                let configured = checked_surface(&device, || surface.configure(&device, &config));
+                health.check()?;
+                configured.context("configure the window surface")?;
+                Ok::<_, anyhow::Error>((device, queue, health))
+            }
+            .await;
+            let (device, queue, health) = match opened {
+                Ok(opened) => opened,
+                Err(error) => {
+                    last_error = Some(error.context(format!("{} ({:?})", info.name, info.backend)));
+                    continue;
+                }
+            };
+            let description = format!(
+                "adapter: {} ({:?}, {:?}), maxTextureDimension2D {}",
+                info.name,
+                info.backend,
+                info.device_type,
+                adapter.limits().max_texture_dimension_2d
+            );
+            return Ok((
+                Self {
+                    surface,
+                    instance,
+                    handles,
+                    adapter,
+                    device,
+                    health,
+                    queue,
+                    config,
+                },
+                description,
+            ));
+        }
+        Err(last_error.unwrap_or_else(|| {
+            anyhow::anyhow!("no hardware adapter in {backends:?} supports an 8-bit window surface")
+        }))
     }
 }
 impl Target {
@@ -499,7 +548,12 @@ impl Presenter {
     fn replace_surface(&mut self) -> Result<()> {
         self.drain(Instant::now() + GPU_TIMEOUT)
             .context("drain the previous window surface")?;
-        self.surface = unsafe { self.instance.create_surface_unsafe(self.handles.target())? };
+        if !matches!(
+            self.handles.window,
+            wgpu::rwh::RawWindowHandle::AppKit(_) | wgpu::rwh::RawWindowHandle::UiKit(_)
+        ) {
+            self.surface = unsafe { self.instance.create_surface_unsafe(self.handles.target())? };
+        }
         Ok(())
     }
 
@@ -560,7 +614,7 @@ impl Presenter {
         clear: [f64; 4],
         capture: bool,
     ) -> (wgpu::CommandBuffer, Option<wgpu::Buffer>) {
-        let frame = &shown.surface;
+        let target = &shown.surface.texture;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -571,16 +625,37 @@ impl Presenter {
             height: self.config.height,
             depth_or_array_layers: 1,
         };
+        let capture_texture = (capture && !target.usage().contains(wgpu::TextureUsages::COPY_SRC))
+            .then(|| {
+                self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("capture image"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: target.format(),
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                })
+            });
+        let destinations = std::iter::once(target).chain(capture_texture.as_ref());
         if !drawn {
             let [r, g, b, a] = clear;
-            let view = frame.texture.create_view(&Default::default());
-            window_pass(&mut encoder, &view, wgpu::Color { r, g, b, a });
-        } else if canvas.size() == size {
-            encoder.copy_texture_to_texture(
-                canvas.as_image_copy(),
-                frame.texture.as_image_copy(),
-                size,
-            );
+            let [r, g, b] = if target.format().is_srgb() {
+                [r, g, b].map(srgb_to_linear)
+            } else {
+                [r, g, b]
+            };
+            for dest in destinations {
+                let view = dest.create_view(&Default::default());
+                window_pass(&mut encoder, &view, wgpu::Color { r, g, b, a });
+            }
+        } else if canvas.size() == size
+            && canvas.format() == target.format()
+            && target.usage().contains(wgpu::TextureUsages::COPY_DST)
+            && capture_texture.is_none()
+        {
+            encoder.copy_texture_to_texture(canvas.as_image_copy(), target.as_image_copy(), size);
         } else {
             if self
                 .scaled
@@ -595,11 +670,13 @@ impl Presenter {
                 copy.as_image_copy(),
                 canvas.size(),
             );
-            let view = frame.texture.create_view(&Default::default());
-            let mut pass = window_pass(&mut encoder, &view, wgpu::Color::TRANSPARENT);
-            pass.set_pipeline(&self.stretch);
-            pass.set_bind_group(0, group, &[]);
-            pass.draw(0..3, 0..1);
+            for dest in destinations {
+                let view = dest.create_view(&Default::default());
+                let mut pass = window_pass(&mut encoder, &view, wgpu::Color::TRANSPARENT);
+                pass.set_pipeline(&self.stretch);
+                pass.set_bind_group(0, group, &[]);
+                pass.draw(0..3, 0..1);
+            }
         }
         // Overlays that composite over the game frame, such as E2's UI, draw here so captures
         // include them.
@@ -612,7 +689,7 @@ impl Presenter {
             });
             encoder.copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &frame.texture,
+                    texture: capture_texture.as_ref().unwrap_or(target),
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
@@ -648,12 +725,17 @@ impl Presenter {
         .context("map the window capture buffer")?;
         let data = slice.get_mapped_range().inspect_err(|_| buffer.unmap())?;
         let mut rgba = Vec::with_capacity((self.config.width * self.config.height * 4) as usize);
+        let bgra = self.config.format.remove_srgb_suffix() == CANVAS_FORMAT;
         for row in data
             .chunks(stride as usize)
             .take(self.config.height as usize)
         {
             for pixel in row[..(self.config.width * 4) as usize].as_chunks::<4>().0 {
-                rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+                rgba.extend_from_slice(&if bgra {
+                    [pixel[2], pixel[1], pixel[0], pixel[3]]
+                } else {
+                    *pixel
+                });
             }
         }
         drop(data);
@@ -671,6 +753,14 @@ impl Presenter {
             )?;
         }
         Ok(())
+    }
+}
+
+fn srgb_to_linear(channel: f64) -> f64 {
+    if channel <= 0.04045 {
+        channel / 12.92
+    } else {
+        ((channel + 0.055) / 1.055).powf(2.4)
     }
 }
 
@@ -715,7 +805,10 @@ fn stretch_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu:
         fragment: Some(wgpu::FragmentState {
             module: &shader,
             entry_point: None,
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &[("decode_srgb", if format.is_srgb() { 1.0 } else { 0.0 })],
+                ..Default::default()
+            },
             targets: &[Some(format.into())],
         }),
         multiview_mask: None,
@@ -764,7 +857,7 @@ fn scaled(
     (copy, group)
 }
 
-/// A texture with the surface's size, format and the usages a stream sees on the surface.
+/// A texture with the window's initial size and the format and usages a stream sees on the canvas.
 fn game_texture(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("game"),
@@ -776,7 +869,7 @@ fn game_texture(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> w
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: config.format,
+        format: CANVAS_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     })
@@ -785,6 +878,41 @@ fn game_texture(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> w
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backend_preferences_are_platform_specific() {
+        use wgpu::Backend::*;
+        assert_eq!(backend_order("windows"), &[Dx12, Vulkan, Gl]);
+        assert_eq!(backend_order("linux"), &[Vulkan, Gl]);
+        assert_eq!(backend_order("macos"), &[Metal]);
+    }
+
+    #[test]
+    fn surface_formats_prefer_the_canvas_then_other_8_bit_formats() {
+        use wgpu::TextureFormat::*;
+        assert_eq!(surface_format(&[Rgba8Unorm, Bgra8Unorm]), Some(Bgra8Unorm));
+        assert_eq!(
+            surface_format(&[Bgra8UnormSrgb, Rgba8Unorm]),
+            Some(Rgba8Unorm)
+        );
+        assert_eq!(surface_format(&[Rgba8UnormSrgb]), Some(Rgba8UnormSrgb));
+        assert_eq!(surface_format(&[Rgba16Float]), None);
+    }
+
+    #[test]
+    fn surface_with_no_copy_usages_can_still_present() {
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let caps = wgpu::SurfaceCapabilities {
+            formats: vec![wgpu::TextureFormat::Rgba8Unorm],
+            usages: usage,
+            ..Default::default()
+        };
+        let config = surface_config(caps, (0, 720), false).unwrap();
+        assert_eq!(config.usage, usage);
+        assert_eq!(config.format, wgpu::TextureFormat::Rgba8Unorm);
+        assert_eq!((config.width, config.height), (1, 720));
+        assert_eq!(config.present_mode, wgpu::PresentMode::AutoNoVsync);
+    }
 
     #[test]
     fn acquisition_statuses_skip_recover_or_fail() {
