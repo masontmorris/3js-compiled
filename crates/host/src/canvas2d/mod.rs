@@ -13,7 +13,7 @@ use deno_error::JsErrorBox;
 use paint::{FillRule, Painter, Path, StrokeStyle, Style, Surface};
 use serde::{Deserialize, Serialize};
 use text::FontSpec;
-use vello_cpu::kurbo::Rect;
+use vello_cpu::kurbo::{Point, Rect};
 
 pub use fonts::Fonts;
 
@@ -140,9 +140,45 @@ fn op_canvas2d_stroke_path(
         &draw.style,
         &draw.path.0,
         draw.path_transform,
-        stroke,
+        &stroke,
     );
     Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PathHit {
+    path: Path,
+    path_transform: [f64; 6],
+    transform: [f64; 6],
+    fill_rule: FillRule,
+    x: f64,
+    y: f64,
+    stroke: Option<StrokeStyle>,
+}
+
+#[op2]
+fn op_canvas2d_point_in_path(#[serde] query: PathHit) -> bool {
+    paint::point_in_path(
+        &query.path.0,
+        query.path_transform,
+        Point::new(query.x, query.y),
+        query.fill_rule,
+    )
+}
+
+#[op2]
+fn op_canvas2d_point_in_stroke(#[serde] query: PathHit) -> Result<bool, JsErrorBox> {
+    let stroke = query
+        .stroke
+        .ok_or_else(|| JsErrorBox::type_error("missing canvas stroke style"))?;
+    Ok(paint::point_in_stroke(
+        &query.path.0,
+        query.path_transform,
+        query.transform,
+        Point::new(query.x, query.y),
+        &stroke,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -355,6 +391,8 @@ deno_core::extension!(
         op_canvas2d_clear_rect,
         op_canvas2d_fill_path,
         op_canvas2d_stroke_path,
+        op_canvas2d_point_in_path,
+        op_canvas2d_point_in_stroke,
         op_canvas2d_draw_image,
         op_canvas2d_text,
         op_canvas2d_measure,
@@ -431,6 +469,56 @@ mod boundary_tests {
           catch (e) { error = e; }
           if (!(error instanceof TypeError)) throw new Error('expected a TypeError');
         "#).unwrap();
+    }
+
+    #[test]
+    fn a_text_stroke_keeps_its_dash_lengths_and_phase_when_scale_is_absorbed() {
+        let mut runtime = JsRuntime::new(RuntimeOptions {
+            extensions: vec![super::extension::init()],
+            ..Default::default()
+        });
+        let id = runtime
+            .op_state()
+            .borrow_mut()
+            .borrow_mut::<super::Canvas2d>()
+            .fonts
+            .load(include_bytes!(
+                "../../../../examples/canvas2d/fonts/Nunito-wght.ttf"
+            ))
+            .unwrap();
+        let script = format!(
+            r#"
+          function stroke(verticalScale, dash = [5, 7], dashOffset = 3) {{
+            const pixels = new Uint8Array(96 * 96 * 4);
+            Deno.core.ops.op_canvas2d_text(pixels, 96, 96, {{text: 'I', x: 10, y: 36, align: 'start',
+              baseline: 'alphabetic', maxWidth: null,
+              stroke: {{width: 2, miterLimit: 10, join: 'miter', dash, dashOffset}},
+              font: {{families: [{{face: {{id: {id}, weight: [400, 400]}}}}], size: 32, weight: 400, italic: false}},
+              style: {{paint: {{kind: 'color', rgba: [0, 0, 0, 1]}}, alpha: 1, transform: [2, 0, 0, verticalScale, 0, 0]}}}});
+            return pixels;
+          }}
+          const uniform = stroke(2), nonuniform = stroke(2.001);
+          let coverage = 0, difference = 0;
+          for (let i = 3; i < uniform.length; i += 4) {{
+            coverage += nonuniform[i];
+            difference += Math.abs(uniform[i] - nonuniform[i]);
+          }}
+          if (coverage < 25500 || difference > coverage * 0.1) {{
+            throw new Error(`text dash coverage ${{coverage}}, difference ${{difference}}`);
+          }}
+          const solid = stroke(2, []);
+          for (const [dash, offset] of [
+            [[8e307, 8e307], -1],
+            [[5, 7], -1e308],
+          ]) {{
+            const overflow = stroke(2, dash, offset);
+            if (overflow.some((value, i) => value !== solid[i])) {{
+              throw new Error('overflowing text dash should render a solid stroke');
+            }}
+          }}
+        "#
+        );
+        runtime.execute_script("text", script).unwrap();
     }
 
     /// Draws "I" in 32 px Arial at (10, 40) under scale(4, 4) on a 200x220 canvas, filled or stroked 10 wide with
