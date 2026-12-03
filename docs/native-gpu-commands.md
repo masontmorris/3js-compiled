@@ -20,7 +20,7 @@ The executor accepts a wgpu device, queue, and current frame view. It does not c
 
 ### Per-frame stream limits
 
-The host accepts up to 64 MiB (67,108,864 bytes) and 1,000,000 records per frame. The totals include stream headers, record headers, and payloads from both work carried into the frame and work submitted during its callbacks. The limits are inclusive. The host checks before copying each submitted stream into Rust, and the GPU executor checks the whole frame before decoding or replaying any stream. Exceeding either limit throws an error at submission and discards that frame's queued GPU streams; the next frame has a fresh budget.
+The host accepts up to 64 MiB (67,108,864 bytes) and 1,000,000 records per frame. The totals include stream headers, record headers, and payloads from both work carried into the frame and work submitted during its callbacks. The limits are inclusive. The host checks before copying each submitted stream into Rust, and the GPU executor checks the whole frame before decoding or replaying any stream. Exceeding either limit throws an error at submission, discards that frame's queued GPU streams, and ends the host with a nonzero exit status even if the game catches the error. The recording device rejects awaited GPU requests with the same error rather than continuing with resources the host never created.
 
 Set `THREEJSC_GPU_FRAME_MAX_BYTES` and/or `THREEJSC_GPU_FRAME_MAX_RECORDS` in the host process environment to override the defaults. Each value must be a positive integer. Raising the limits allows larger host allocations. These limits apply to encoded input at the host boundary, not the game's JavaScript heap, GPU resources, or readback output.
 

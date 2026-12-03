@@ -2,7 +2,7 @@ mod game;
 mod renderer;
 
 use anyhow::{Context, Result, bail};
-use game::{Game, Log, Page, RenderProgress};
+use game::{Game, Log, Page, RenderProgress, fatal_gpu_error};
 use renderer::{Frame, Rendered, Renderer, Target};
 use sdl3::event::Event;
 use serde_json::{Value, json};
@@ -235,6 +235,7 @@ fn finish(
             }
             values
         }
+        Some(Err(error)) if fatal_gpu_error(error) => return game.fail_gpu(error),
         Some(Err(error)) => {
             log(
                 log_file,

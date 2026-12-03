@@ -643,13 +643,17 @@ function stream() {
 }
 
 // The host replays every NativeBackend in the realm with one executor, and it has one window surface.
-const host = { ...stream(), device: null };
+const host = { ...stream(), device: null, failure: null };
 
 // The host calls this at the end of a frame in which the page submitted no command stream. While the page awaits a
 // response to the work recorded since the last one, such as compileAsync()'s error scopes before the page's first
 // frame, that work goes to the executor, as Chrome flushes for a pending callback, so what waits on it settles.
 globalThis.__gpuFrameEnd = () => {
   if (host.device && !host.device.destroyed && host.device.waiting) submitGpuCommands(host.device.takeFrame());
+};
+globalThis.__gpuFrameFailed = error => {
+  host.failure = error;
+  host.device?.fail(error);
 };
 
 // A device has the features its descriptor requires and the limits deviceLimits() gives for them, as a
@@ -1180,6 +1184,20 @@ export class RecordingDevice {
     this.resolveLost({ reason: 'destroyed', message: '' });
   }
 
+  fail(error) {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    globalThis.removeEventListener?.('gpu-response', this.onResponse);
+    for (const [request, pending] of this.pending) {
+      if ('lost' in pending && !this.awaited.has(request)) pending.resolve(pending.lost);
+      else pending.reject(error);
+    }
+    this.pending.clear();
+    this.awaited.clear();
+    this.unsent.clear();
+    this.resolveLost({ reason: 'unknown', message: error.message });
+  }
+
   takeFrame() {
     if (this.destroyed) throw new Error('Device is destroyed');
     if (this.context) this.resizeSurface(...this.context.takeSize());
@@ -1191,6 +1209,7 @@ export class RecordingDevice {
 }
 
 function assertSurfaceFree() {
+  if (host.failure) throw host.failure;
   if (host.device && !host.device.destroyed) throw new Error('Only one live NativeBackend is supported, because the native host has one window surface. Dispose the current renderer first.');
 }
 
