@@ -89,13 +89,13 @@ export function createOverlayPainter(document, submit) {
     }
     const pending = new Set();
     const visible = paintOrder.filter(({ element, parent, text, computed, rect }) => {
-      if (computed.visibility !== 'visible' || isTransparent(element ?? parent)
-        || rect.x >= view.width || rect.y >= view.height || rect.x + rect.width < 0 || rect.y + rect.height < 0) return false;
+      if (computed.visibility !== 'visible' || isTransparent(element ?? parent)) return false;
       const image = element?.localName === 'img' && element;
       if (image?.loaded && !image.complete) pending.add(image.loaded);
       return (text || image?.[PIXELS] || computed.background || computed.backgroundImage
         || (computed.borderColor && computed.borders.some(Boolean)))
-        && rect.width > 0 && rect.height > 0 && rect.x + rect.width > 0 && rect.y + rect.height > 0;
+        && rect.width > 0 && rect.height > 0 && rect.x < view.width && rect.y < view.height
+        && rect.x + rect.width > 0 && rect.y + rect.height > 0;
     });
     const previous = backgrounds;
     backgrounds = new Map();

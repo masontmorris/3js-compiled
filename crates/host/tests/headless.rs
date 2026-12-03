@@ -755,9 +755,7 @@ fn headless_replays_gpu_commands_and_captures_dom_overlay() -> anyhow::Result<()
 fn headless_captures_images_on_the_first_frame() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let entry = dir.path().join("images.js");
-    fs::write(
-        &entry,
-        r#"
+    let setup = r#"
         setClearColor(0, 0, 1, 1);
         const canvas = document.createElement('canvas');
         canvas.width = canvas.height = 4;
@@ -765,23 +763,35 @@ fn headless_captures_images_on_the_first_frame() -> anyhow::Result<()> {
         ctx.fillStyle = 'red';
         ctx.fillRect(0, 0, 4, 4);
         const url = canvas.toDataURL();
-        document.body.innerHTML = `
-          <div style="position:fixed;width:40px;height:40px;background-image:url(${url})"></div>
-          <img src="${url}" style="position:fixed;left:50px">`;
-        "#,
-    )?;
+        "#;
     let capture = dir.path().join("first.png");
-    let output = Command::new(env!("CARGO_BIN_EXE_host"))
-        .current_dir(dir.path())
-        .arg("--entry")
-        .arg(&entry)
-        .args(["--headless", "1", "--capture"])
-        .arg(&capture)
-        .output()?;
-    assert_success(output);
-    let pixels = image::open(capture)?.to_rgba8();
-    for (x, y) in [(15, 15), (52, 2)] {
-        assert_eq!(pixels.get_pixel(x, y).0, [255, 0, 0, 255], "({x}, {y})");
+    for (markup, samples) in [
+        (
+            r#"<div style="position:fixed;width:40px;height:40px;background-image:url(${url})"></div>
+               <img src="${url}" style="position:fixed;left:50px">"#,
+            &[(15, 15), (52, 2)][..],
+        ),
+        (
+            r#"<img src="${url}" style="position:fixed;right:0;bottom:0">"#,
+            &[(1278, 718)][..],
+        ),
+    ] {
+        fs::write(
+            &entry,
+            format!("{setup}\ndocument.body.innerHTML = `{markup}`;"),
+        )?;
+        let output = Command::new(env!("CARGO_BIN_EXE_host"))
+            .current_dir(dir.path())
+            .arg("--entry")
+            .arg(&entry)
+            .args(["--headless", "1", "--capture"])
+            .arg(&capture)
+            .output()?;
+        assert_success(output);
+        let pixels = image::open(&capture)?.to_rgba8();
+        for &(x, y) in samples {
+            assert_eq!(pixels.get_pixel(x, y).0, [255, 0, 0, 255], "({x}, {y})");
+        }
     }
     Ok(())
 }
