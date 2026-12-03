@@ -135,6 +135,32 @@ for (const terminate of [true, false]) {
 }
 URL.revokeObjectURL(creatorUrl);
 
+const throwUrl = URL.createObjectURL(new Blob([`
+  onmessage = ({ data }) => {
+    if (data === 'throw') throw new Error('nested failure');
+    postMessage('drained');
+  };
+`]));
+for (const cancelAt of ['never', 'child', 'handler', 'global']) {
+  const worker = new Worker('./fixtures/worker-nested-errors.js');
+  const delivered = [];
+  worker.addEventListener('error', event => {
+    event.preventDefault();
+    delivered.push(event instanceof ErrorEvent && event.message.includes('nested failure') && event.filename === throwUrl ? 'parent' : 'invalid');
+  });
+  const drained = new Promise(resolve => {
+    worker.onmessage = ({ data }) => {
+      if (data === 'drained') resolve();
+      else delivered.push(data);
+    };
+  });
+  worker.postMessage({ url: throwUrl, cancelAt });
+  await drained;
+  const expected = cancelAt === 'child' ? 'child' : cancelAt === 'never' ? 'child,handler,global,parent' : 'child,handler,global';
+  check(String(delivered) === expected, `nested error handling at ${cancelAt}: ${delivered}`);
+}
+URL.revokeObjectURL(throwUrl);
+
 const loopUrl = URL.createObjectURL(new Blob(['onmessage = () => { postMessage("running"); postMessage("drop"); for (;;) {} };']));
 const loop = new Worker(loopUrl);
 URL.revokeObjectURL(loopUrl);

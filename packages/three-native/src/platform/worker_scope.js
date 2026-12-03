@@ -9,10 +9,33 @@ const config = scope.__workerConfig;
 delete scope.__workerConfig;
 
 let closing = false;
+let reporting = false;
+function reportToOwner(details, thrown = null) {
+  if (reporting) {
+    ops.op_worker_error(details);
+    return;
+  }
+  reporting = true;
+  try {
+    const event = events.trusted(new events.ErrorEvent('error', { ...details, error: thrown, cancelable: true }));
+    try {
+      if (typeof scope.onerror === 'function' &&
+          scope.onerror(event.message, event.filename, event.lineno, event.colno, event.error) === true) {
+        event.preventDefault();
+      }
+    } catch (error) {
+      report(error);
+    }
+    if (events.asHost(() => scope.dispatchEvent(event))) ops.op_worker_error(details);
+  } finally {
+    reporting = false;
+  }
+}
+
 function report(error) {
   const { exceptionMessage: message, frames } = core.destructureError(error);
   const { fileName: filename = config.href, lineNumber: lineno = 0, columnNumber: colno = 0 } = frames[0] ?? {};
-  ops.op_worker_error({ message, filename: filename ?? config.href, lineno: lineno ?? 0, colno: colno ?? 0 });
+  reportToOwner({ message, filename: filename ?? config.href, lineno: lineno ?? 0, colno: colno ?? 0 }, error);
 }
 
 const timers = new Map();
@@ -66,6 +89,7 @@ Object.assign(scope, {
   addEventListener: (type, callback, options) => events.addEventListener.call(scope, type, callback, options),
   removeEventListener: (type, callback, options) => events.removeEventListener.call(scope, type, callback, options),
   dispatchEvent: event => events.dispatchEvent.call(scope, event),
+  onerror: null,
   postMessage(message, options) {
     if (!arguments.length) throw new TypeError('postMessage requires a message');
     if (!closing) ops.op_worker_send(serializeMessage(message, options));
@@ -88,7 +112,7 @@ Object.assign(scope, {
   reportError: report,
 });
 events.defineHandlers(scope, ['message', 'messageerror']);
-installWorkers();
+installWorkers(reportToOwner);
 core.setUnhandledPromiseRejectionHandler((_promise, reason) => { if (!closing) report(reason); return true; });
 scope.__workerStart = () => {
   delete scope.__workerStart;

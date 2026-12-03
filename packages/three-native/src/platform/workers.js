@@ -25,7 +25,7 @@ export function dispatchMessage(target, bytes) {
   asHost(() => target.dispatchEvent(trusted(event)));
 }
 
-export function installWorkers() {
+export function installWorkers(onUnhandledError = ({ message }) => console.error(message)) {
   shareObjectURLs(ops);
   const workers = new Map();
   class Worker extends EventTarget {
@@ -67,7 +67,7 @@ export function installWorkers() {
       else if (event.type === 'message') dispatchMessage(worker, event.data);
       else {
         const error = trusted(new ErrorEvent('error', { ...event.error, cancelable: true }));
-        if (asHost(() => worker.dispatchEvent(error))) console.error(error.message);
+        if (asHost(() => worker.dispatchEvent(error))) onUnhandledError(event.error);
       }
     }
   }
