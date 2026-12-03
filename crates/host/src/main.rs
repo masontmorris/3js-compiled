@@ -358,13 +358,14 @@ fn run(options: &Options, steps: &[Step], log_file: &Log) -> Result<()> {
     let clock = game.clock_origin();
     let progress = Arc::new(RenderProgress::default());
     game.set_render_progress(progress.clone());
+    let initializing = progress.clone();
     let rendering = progress.clone();
     // With vsync off the swap chain presents at once, so an acquire that waits does so for the
     // GPU, not for a display refresh, and paces nothing.
     let vsync = options.vsync;
     let mut render = Worker::spawn(
         "render",
-        || Ok(Renderer::new(target)),
+        move || Renderer::new(target).inspect_err(|_| initializing.finish()),
         move |renderer, frame| {
             let rendered = renderer.frame(frame);
             if let Some(at) = rendered.as_ref().ok().and_then(|rendered| rendered.refresh)
@@ -582,7 +583,8 @@ fn run(options: &Options, steps: &[Step], log_file: &Log) -> Result<()> {
             game.event(&fact)?;
         }
         let (width, height) = window.size_in_pixels();
-        if width > 0 && height > 0 && (width, height) != size {
+        let drawable = !window.is_minimized() && width > 0 && height > 0;
+        if drawable && (width, height) != size {
             size = (width, height);
             let (new_ratio, (css_width, css_height)) = css_size(&window);
             ratio = new_ratio;
@@ -606,7 +608,7 @@ fn run(options: &Options, steps: &[Step], log_file: &Log) -> Result<()> {
         let rendered = render.submit(Frame {
             index: frame,
             started,
-            size,
+            size: if drawable { size } else { (0, 0) },
             clear,
             commands,
             captures,
