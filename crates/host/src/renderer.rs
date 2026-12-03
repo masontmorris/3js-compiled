@@ -233,6 +233,18 @@ fn surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat
         .find(|format| formats.contains(format))
 }
 
+fn present_mode(modes: &[wgpu::PresentMode], vsync: bool) -> wgpu::PresentMode {
+    use wgpu::PresentMode::*;
+    if vsync {
+        Fifo
+    } else {
+        [Immediate, Mailbox]
+            .into_iter()
+            .find(|mode| modes.contains(mode))
+            .unwrap_or(Fifo)
+    }
+}
+
 fn surface_config(
     caps: wgpu::SurfaceCapabilities,
     (width, height): (u32, u32),
@@ -246,11 +258,7 @@ fn surface_config(
         format: surface_format(&caps.formats)?,
         width: width.max(1),
         height: height.max(1),
-        present_mode: if vsync {
-            wgpu::PresentMode::Fifo
-        } else {
-            wgpu::PresentMode::AutoNoVsync
-        },
+        present_mode: present_mode(&caps.present_modes, vsync),
         desired_maximum_frame_latency: 2,
         alpha_mode: *caps.alpha_modes.first()?,
         view_formats: vec![],
@@ -276,6 +284,7 @@ impl Target {
             ..wgpu::InstanceDescriptor::new_with_display_handle(Box::new(handles))
         });
         let surface = unsafe { instance.create_surface_unsafe(handles.target())? };
+        let size = window.size_in_pixels();
         let mut adapters: Vec<_> = instance
             .enumerate_adapters(backends)
             .await
@@ -292,17 +301,19 @@ impl Target {
                     return None;
                 }
                 let backend_rank = order.iter().position(|backend| *backend == info.backend)?;
-                Some(((backend_rank, device_rank), info, adapter))
+                let config = surface_config(surface.get_capabilities(&adapter), size, vsync)?;
+                let refresh_capped = !vsync && config.present_mode == wgpu::PresentMode::Fifo;
+                Some((
+                    (refresh_capped, backend_rank, device_rank),
+                    info,
+                    adapter,
+                    config,
+                ))
             })
             .collect();
-        adapters.sort_by_key(|(rank, _, _)| *rank);
-        let size = window.size_in_pixels();
+        adapters.sort_by_key(|(rank, _, _, _)| *rank);
         let mut last_error = None;
-        for (_, info, adapter) in adapters {
-            let Some(config) = surface_config(surface.get_capabilities(&adapter), size, vsync)
-            else {
-                continue;
-            };
+        for ((refresh_capped, _, _), info, adapter, config) in adapters {
             let opened = async {
                 let (device, queue) = adapter
                     .request_device(&wgpu::DeviceDescriptor {
@@ -330,13 +341,18 @@ impl Target {
                     continue;
                 }
             };
-            let description = format!(
+            let mut description = format!(
                 "adapter: {} ({:?}, {:?}), maxTextureDimension2D {}",
                 info.name,
                 info.backend,
                 info.device_type,
                 adapter.limits().max_texture_dimension_2d
             );
+            if refresh_capped {
+                description.push_str(
+                    "\nwarning: uncapped mode is unavailable on this surface; presentation will use vsync",
+                );
+            }
             return Ok((
                 Self {
                     surface,
@@ -904,6 +920,7 @@ mod tests {
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
         let caps = wgpu::SurfaceCapabilities {
             formats: vec![wgpu::TextureFormat::Rgba8Unorm],
+            present_modes: vec![wgpu::PresentMode::Fifo],
             usages: usage,
             ..Default::default()
         };
@@ -911,7 +928,16 @@ mod tests {
         assert_eq!(config.usage, usage);
         assert_eq!(config.format, wgpu::TextureFormat::Rgba8Unorm);
         assert_eq!((config.width, config.height), (1, 720));
-        assert_eq!(config.present_mode, wgpu::PresentMode::AutoNoVsync);
+        assert_eq!(config.present_mode, wgpu::PresentMode::Fifo);
+    }
+
+    #[test]
+    fn no_vsync_prefers_immediate_then_mailbox_then_fifo() {
+        use wgpu::PresentMode::*;
+        assert_eq!(present_mode(&[Fifo, Mailbox, Immediate], false), Immediate);
+        assert_eq!(present_mode(&[Fifo, Mailbox], false), Mailbox);
+        assert_eq!(present_mode(&[Fifo], false), Fifo);
+        assert_eq!(present_mode(&[Fifo, Mailbox, Immediate], true), Fifo);
     }
 
     #[test]
