@@ -1,6 +1,6 @@
 import { layoutOverlay, length, OVERLAY_MEASURE, viewport } from './overlay-layout.js';
 import { declarationBase, invalidateOverlay, overlayRevision, overlayStyleResolver } from './dom.js';
-import { DRAW_IMAGE_PATTERN } from './canvas2d.js';
+import { DRAW_IMAGE_PATTERN, OVERLAY_TEXT_WIDTH } from './canvas2d.js';
 import { decodeURL, PIXELS, resolveContentUrl } from './images.js';
 import { splitCssList } from './css-values.js';
 
@@ -58,6 +58,8 @@ export function createOverlayPainter(document, submit, clear = () => {}) {
   let canvas, context;
   let backgrounds = new Map();
   let previous, animated = false, transitionUntil = 0, transitionDuration = 0;
+  const textWidths = new Map();
+  let measuredFonts = [];
   for (const type of ['load', 'error']) {
     document.addEventListener(type, event => {
       if (event.target?.localName === 'img') invalidateOverlay(event.target);
@@ -77,6 +79,7 @@ export function createOverlayPainter(document, submit, clear = () => {}) {
     ctx.font = font;
     return ctx.measureText(text).width;
   };
+  const measureWidth = (font, text) => drawingContext()[OVERLAY_TEXT_WIDTH](font, text, textWidths);
 
   return () => {
     const view = viewport(document);
@@ -91,7 +94,11 @@ export function createOverlayPainter(document, submit, clear = () => {}) {
     const current = { revision, width: view.width, height: view.height, ratio, fonts };
     if (!(view.width > 0 && view.height > 0)) { clear(); previous = current; return; }
     const styleFor = overlayStyleResolver(document);
-    const { paintOrder } = layoutOverlay(document, styleFor);
+    if (measuredFonts.length !== fonts.length || fonts.some((font, index) => font !== measuredFonts[index])) {
+      textWidths.clear();
+      measuredFonts = fonts;
+    }
+    const { paintOrder } = layoutOverlay(document, styleFor, false, measureWidth);
     if (changed) {
       let duration = 0;
       animated = false;

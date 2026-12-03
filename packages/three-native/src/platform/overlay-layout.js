@@ -139,7 +139,7 @@ function alignment(self, items) {
   return self && self !== 'auto' ? self : items || 'normal';
 }
 
-export function layoutOverlay(document, styleFor, measureScroll = false) {
+export function layoutOverlay(document, styleFor, measureScroll = false, measureText = document[OVERLAY_MEASURE]) {
   const view = viewport(document);
   const boxes = new Map();
   const canvases = new Set();
@@ -153,7 +153,7 @@ export function layoutOverlay(document, styleFor, measureScroll = false) {
   const textBox = (node, style) => {
     const text = node.data.replace(/[\t\n\r\f ]+/g, ' ').trim();
     if (!text) return null;
-    const width = document[OVERLAY_MEASURE]?.(style.font, text) ?? text.length * style.text.fontSize * 0.6;
+    const width = measureText?.(style.font, text) ?? text.length * style.text.fontSize * 0.6;
     return { text, rect: rect(0, 0, width, style.lineHeight) };
   };
 
