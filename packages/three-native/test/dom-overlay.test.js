@@ -186,7 +186,14 @@ test('stylesheet media follows viewport changes for computed style, layout and h
   assert.equal(getComputedStyle(hud).position, 'fixed');
   window.innerWidth = 90;
   assert.equal(getComputedStyle(hud).position, '');
-  document.querySelector('style').setAttribute('media', 'all');
+  assert.equal(link.media, 'screen and (min-width: 100px)');
+  link.media = '';
+  assert.equal(link.getAttribute('media'), '');
+  assert.deepEqual(bounds(hud), [0, 0, 40, 20]);
+  const style = document.querySelector('style');
+  assert.equal(style.media, 'print');
+  style.media = 'all';
+  assert.equal(style.getAttribute('media'), 'all');
   assert.deepEqual(bounds(hud), [0, 0, 0, 0]);
   assert.notEqual(router.hit(5, 5), hud);
 });

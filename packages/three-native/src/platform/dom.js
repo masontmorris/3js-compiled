@@ -1212,8 +1212,14 @@ export class HTMLCanvasElement extends HTMLElement {
 }
 Object.defineProperties(HTMLCanvasElement.prototype, { width: reflectSize('width', 300), height: reflectSize('height', 150) });
 
+class StylesheetElement extends HTMLElement {
+  get media() { return this.getAttribute('media') ?? ''; }
+  set media(value) { this.setAttribute('media', value); }
+}
+export class HTMLStyleElement extends StylesheetElement {}
+
 // Element classes by tag name. images.js adds the image element.
-export class HTMLLinkElement extends HTMLElement {
+export class HTMLLinkElement extends StylesheetElement {
   get href() {
     const href = this.getAttribute('href');
     if (href === null) return '';
@@ -1232,6 +1238,7 @@ export const ELEMENT_CLASSES = new Map([
   ['optgroup', HTMLOptGroupElement],
   ['option', HTMLOptionElement],
   ['select', HTMLSelectElement],
+  ['style', HTMLStyleElement],
   ['template', HTMLTemplateElement],
   ['textarea', HTMLTextAreaElement],
 ]);
