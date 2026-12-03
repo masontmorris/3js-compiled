@@ -73,6 +73,8 @@ With #48, [`bborbe/driftline`](https://github.com/bborbe/driftline) renders a no
 
 The DOM overlay paints PNG, JPEG, and WebP images from the content root, data URLs, and blob URLs. It also paints a single CSS `url(...)` background per element, with `object-fit` for image elements and `background-size` for backgrounds. Relative URLs in linked stylesheets resolve against the stylesheet. Canvas 2D can export PNG pixels to a data URL or blob for use as an image source. The overlay does not implement CSS gradients or multiple background layers.
 
+Overlay reuse and selector indexing reduced median host-thread CPU time per frame from 40.5 to 6.1 ms in the menu and from 37.9 to 29.7 ms in the race on Linux lavapipe; laptop DX12 performance is unverified. `Element.prototype.scrollIntoView()` is implemented. The next performance target is cross-document navigation: `location.assign` took about 3.4 s to the first rendered race frame, with 46 render pipelines recreated. Remaining race hotspots include selector matching and computed style, JavaScript (~14 ms), and overlay paint (~6 ms).
+
 To reproduce, build Driftline with `VITE_BASE=./ make build`. For the capture only, insert an inline module before the app module in `dist/index.html` that calls `history.replaceState(null, '', '?quality=low&bloom=0')` and sets `devicePixelRatio = 0.5`. Run the host with `--entry <driftline>/dist/index.html --content-root <driftline>/dist --headless 24 --capture driftline.png` and select the lavapipe ICD with `VK_DRIVER_FILES`. The image regression `headless_captures_dom_images_and_css_backgrounds` checks final capture pixels on lavapipe and WARP in CI.
 
 ## Xbox Series X GDKX status (reported as of 2026-12-03)
