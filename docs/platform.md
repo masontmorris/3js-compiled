@@ -80,7 +80,7 @@ A promise rejected with no handler fires a trusted, cancelable `unhandledrejecti
 
 When module evaluation first yields at a top-level await, incoming messages can be delivered; register a listener before yielding because messages delivered without one are discarded.
 
-Workers can start nested workers. Blob URLs are shared across the page and its workers until revoked, and a classic worker can pass them to `importScripts()`.
+Workers can start nested workers. Blob URLs are shared across the page and its workers until revoked, and a classic worker can pass them to `importScripts()`. A worker's blob URLs are revoked when it closes or is terminated, even if it already sent the URLs in a reply. Send the `Blob` itself with `postMessage()` to keep the data after the worker exits.
 
 Transfer lists, shared memory, `SharedWorker`, service workers and network scripts are not supported.
 
