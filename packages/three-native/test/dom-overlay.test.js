@@ -101,3 +101,22 @@ test('an unstyled game canvas inside a flex wrapper still fills the viewport and
   assert.deepEqual(seen, ['canvas', 'button']);
   assert.deepEqual(bounds(canvas), [0, 0, 200, 120]);
 });
+
+test('host clicks do not focus or activate disabled HUD buttons', () => {
+  const { document, window } = page();
+  document.body.innerHTML = `<button disabled style="position:fixed;left:20px;top:20px;width:60px;height:30px"><span>Play</span></button>`;
+  const button = document.querySelector('button');
+  const router = new InputRouter(window, document);
+  const seen = [];
+  button.addEventListener('click', event => seen.push(event.isTrusted));
+  function click() {
+    for (const type of ['pointerdown', 'pointerup']) router.pointer({ type, clientX: 22, clientY: 22, button: 0 });
+  }
+  click();
+  assert.deepEqual(seen, []);
+  assert.equal(document.activeElement, document.body);
+  button.disabled = false;
+  click();
+  assert.deepEqual(seen, [true]);
+  assert.equal(document.activeElement, button);
+});

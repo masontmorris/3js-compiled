@@ -302,6 +302,10 @@ function keyLocation(code) {
 const BUTTON_BITS = [1, 4, 2, 8, 16];
 const POINTER = { pointerId: 1, pointerType: 'mouse', isPrimary: true, width: 1, height: 1 };
 const ancestors = node => { const list = []; for (; node; node = node.parentNode) list.push(node); return list; };
+const DISABLEABLE_CONTROLS = new Set(['button', 'input', 'optgroup', 'option', 'select', 'textarea']);
+const isInDisabledControl = node => ancestors(node).some(element =>
+  element.namespaceURI === 'http://www.w3.org/1999/xhtml' &&
+  DISABLEABLE_CONTROLS.has(element.localName) && element.hasAttribute('disabled'));
 
 // Turns the host's input facts into the DOM events Edge fires for them, in Edge's order. A key goes to the focused
 // element. Pointer and wheel events hit the overlay first, then fall back to the game canvas or the body.
@@ -444,7 +448,7 @@ export class InputRouter {
     const mouseProceed = this.suppressMouse || this.fire(target, MouseEvent, mouseType, mouse);
     if (fact.type === 'pointerdown') {
       this.pressed.set(fact.button, target);
-      if (mouseProceed) {
+      if (mouseProceed && !isInDisabledControl(target)) {
         let focus = target;
         while (focus?.nodeType === 1 && !focus.hasAttribute('tabindex') && focus.tabIndex < 0) focus = focus.parentElement;
         if (focus?.nodeType === 1) focus.focus(); else this.document.setFocus(null);
@@ -454,7 +458,7 @@ export class InputRouter {
       const downTarget = this.pressed.get(fact.button);
       this.pressed.delete(fact.button);
       const common = downTarget?.contains?.(target) ? downTarget : target.contains?.(downTarget) ? target : null;
-      if (common && clicked) {
+      if (common && clicked && !isInDisabledControl(common)) {
         const click = { ...this.mouseInit(init, {}), ...POINTER, button: fact.button, detail, pressure: 0, isPrimary: false, movementX: 0, movementY: 0 };
         this.fire(common, PointerEvent, fact.button === 0 ? 'click' : 'auxclick', click);
         if (fact.button === 0 && detail === 2) this.fire(common, MouseEvent, 'dblclick', mouse);

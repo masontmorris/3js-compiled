@@ -676,16 +676,19 @@ export class HTMLElement extends Element {
 }
 defineHandlers(HTMLElement.prototype, EVENT_HANDLERS.element);
 
+class DisableableElement extends HTMLElement {
+  get disabled() { return this.hasAttribute('disabled'); }
+  set disabled(value) { this.toggleAttribute('disabled', !!value); }
+}
+
 // Inputs keep their value and type, so a game's guard on text fields can read them.
-export class HTMLInputElement extends HTMLElement {
+export class HTMLInputElement extends DisableableElement {
   get value() { return this._value ?? this.getAttribute('value') ?? ''; }
   set value(value) { this._value = String(value); }
   get type() { return this.getAttribute('type') ?? 'text'; }
   set type(value) { this.setAttribute('type', value); }
   get checked() { return this.hasAttribute('checked'); }
   set checked(value) { this.toggleAttribute('checked', !!value); }
-  get disabled() { return this.hasAttribute('disabled'); }
-  set disabled(value) { this.toggleAttribute('disabled', !!value); }
 }
 export class HTMLTextAreaElement extends HTMLInputElement {}
 
@@ -713,6 +716,7 @@ Object.defineProperties(HTMLCanvasElement.prototype, { width: reflectSize('width
 
 // Element classes by tag name. images.js adds the image element.
 export const ELEMENT_CLASSES = new Map([
+  ['button', DisableableElement],
   ['canvas', HTMLCanvasElement],
   ['input', HTMLInputElement],
   ['textarea', HTMLTextAreaElement],
