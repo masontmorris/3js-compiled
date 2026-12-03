@@ -727,12 +727,15 @@ impl<'a> Game<'a> {
                     let html = std::fs::read_to_string(&checked)
                         .with_context(|| format!("read HTML entry {}", checked.display()))?;
                     let markup = serde_json::to_string(html.trim_start_matches('\u{feff}'))?;
+                    let content_root = ModuleSpecifier::from_directory_path(window.content_root.directory())
+                        .map_err(|()| anyhow::anyhow!("Invalid content root URL"))?;
+                    let root_url = serde_json::to_string(content_root.as_str())?;
                     js.op_state().borrow_mut().put(platform::HtmlEntry {
                         source: source.clone(),
                         loader,
                     });
                     let code = format!(
-                        "import {{ loadHtml }} from '{}'; await loadHtml({markup}, import.meta.url);",
+                        "import {{ loadHtml }} from '{}'; await loadHtml({markup}, import.meta.url, {root_url});",
                         platform::ENTRY
                     );
                     js.load_main_es_module_from_code(source, code).await?
@@ -1273,6 +1276,33 @@ mod tests {
             ))?);
             game.close()?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn html_entry_resolves_root_relative_assets_inside_the_content_root() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/html-entry");
+        let page = Page {
+            content_root: Some(PathBuf::from(root)),
+            ..Page::default()
+        };
+        let mut game = Game::open(
+            &format!("{root}/nested/root-relative.html"),
+            Rc::new(RefCell::new(None)),
+            &runtime,
+            None,
+            (96, 72),
+            None,
+            &page,
+        )?;
+        finish_entry(&mut game)?;
+        assert!(game.condition(
+            "globalThis.rootRelativeColors === 'navy,green' && globalThis.rootRelativeLinkEvent === 'load'"
+        )?);
+        game.close()?;
         Ok(())
     }
 
