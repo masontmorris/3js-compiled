@@ -1045,6 +1045,8 @@ export function createOptionConstructor(document) {
 
 const COLLECTION = Symbol('collection');
 const SELECT = Symbol('select');
+const SET_OPTION = Symbol('setOption');
+const MAX_OPTIONS = 100000;
 const isOptionIndex = key => /^(0|[1-9]\d*)$/.test(key) && Number(key) < 0xFFFFFFFF;
 export class HTMLCollection {
   constructor(list) {
@@ -1056,6 +1058,13 @@ export class HTMLCollection {
       },
       has: (target, key) => Reflect.has(target, key) || (typeof key === 'string' &&
         (isOptionIndex(key) ? target.item(key) : target.namedItem(key)) !== null),
+      set: (target, key, value, receiver) => {
+        if (typeof key !== 'string' || !isOptionIndex(key) || !target[SET_OPTION]) {
+          return Reflect.set(target, key, value, receiver);
+        }
+        target[SET_OPTION](Number(key), value);
+        return true;
+      },
     });
   }
   get length() { return this[COLLECTION]().length; }
@@ -1073,6 +1082,18 @@ export class HTMLOptionsCollection extends HTMLCollection {
   set length(value) { this[SELECT].length = value; }
   get selectedIndex() { return this[SELECT].selectedIndex; }
   set selectedIndex(value) { this[SELECT].selectedIndex = value; }
+  [SET_OPTION](index, value) {
+    const select = this[SELECT];
+    if (value == null) { select.remove(index); return; }
+    if (!(value instanceof HTMLOptionElement)) throw new TypeError('The assigned value is not an HTMLOptionElement.');
+    const option = this.item(index);
+    if (option) {
+      if (option !== value) option.parentNode.replaceChild(value, option);
+    } else if (index < MAX_OPTIONS) {
+      if (index > this.length) this.length = index;
+      select.append(value);
+    }
+  }
   add(element, before) { this[SELECT].add(element, before); }
   remove(index) {
     if (!arguments.length) throw new TypeError("Failed to execute 'remove' on 'HTMLOptionsCollection': 1 argument required.");
@@ -1091,7 +1112,7 @@ export class HTMLSelectElement extends DisableableElement {
     const options = listOptions(this);
     if (length < options.length) {
       for (let i = options.length - 1; i >= length; i--) options[i].remove();
-    } else if (length > options.length && length <= 100000) {
+    } else if (length > options.length && length <= MAX_OPTIONS) {
       const fragment = this.ownerDocument.createDocumentFragment();
       for (let i = options.length; i < length; i++) fragment.append(this.ownerDocument.createElement('option'));
       this.append(fragment);

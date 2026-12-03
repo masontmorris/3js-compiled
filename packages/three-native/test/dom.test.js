@@ -137,6 +137,30 @@ test('select exposes live options and selected options, including optgroups', ()
   assert.equal(options.length, 1);
 });
 
+test('indexed option assignment replaces, pads, appends and removes options', () => {
+  const { document } = page();
+  const Option = createOptionConstructor(document);
+  const select = document.createElement('select');
+  const group = document.createElement('optgroup');
+  group.append(new Option('old'));
+  select.add(group);
+  const options = select.options;
+  const replacement = new Option('replacement');
+  options[0] = replacement;
+  assert.equal(group.firstChild, replacement);
+  assert.equal(select.value, 'replacement');
+  assert.throws(() => { options[0] = group; }, TypeError);
+  assert.equal(options[0], replacement);
+  options[3] = new Option('padded');
+  options[4] = new Option('appended');
+  assert.deepEqual([...options].map(option => option.text), ['replacement', '', '', 'padded', 'appended']);
+  options[0] = null;
+  assert.equal(group.firstChild, null);
+  assert.equal(select.selectedIndex, 0);
+  options[8] = null;
+  assert.equal(options.length, 4);
+});
+
 test('option list follows subtree changes without including options owned by a nested select', () => {
   const { document } = page();
   const Option = createOptionConstructor(document);
