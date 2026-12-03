@@ -48,14 +48,13 @@ impl ContentRoot {
 
     pub fn check(&self, path: &Path) -> Result<PathBuf, Denied> {
         let path = normalize(path).ok_or(Denied::OutsideRoot)?;
-        let relative = strip_root(&path, &self.lexical)
-            .or_else(|| strip_root(&path, &self.canonical_lexical))
-            .ok_or(Denied::OutsideRoot)?;
-        let candidate = self.canonical.join(relative);
-        match fs::canonicalize(&candidate) {
+        if !has_root(&path, &self.lexical) && !has_root(&path, &self.canonical_lexical) {
+            return Err(Denied::OutsideRoot);
+        }
+        match fs::canonicalize(&path) {
             Ok(canonical) => self.inside(canonical),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                for ancestor in candidate.ancestors().skip(1) {
+                for ancestor in path.ancestors().skip(1) {
                     match fs::canonicalize(ancestor) {
                         Ok(canonical) => {
                             self.inside(canonical)?;
@@ -81,23 +80,17 @@ impl ContentRoot {
 }
 
 #[cfg(not(windows))]
-fn strip_root<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
-    path.strip_prefix(root).ok()
+fn has_root(path: &Path, root: &Path) -> bool {
+    path.starts_with(root)
 }
 
 #[cfg(windows)]
-fn strip_root<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+fn has_root(path: &Path, root: &Path) -> bool {
     let mut path = path.components();
-    for component in root.components() {
-        if !path
-            .next()?
-            .as_os_str()
-            .eq_ignore_ascii_case(component.as_os_str())
-        {
-            return None;
-        }
-    }
-    Some(path.as_path())
+    root.components().all(|component| {
+        path.next()
+            .is_some_and(|next| next.as_os_str().eq_ignore_ascii_case(component.as_os_str()))
+    })
 }
 
 fn normalize(path: &Path) -> Option<PathBuf> {
@@ -189,6 +182,34 @@ mod tests {
         let root = ContentRoot::new(&dir)?;
         let differently_cased = temp.path().join("cOnTeNt").join("asset.txt");
         assert_eq!(root.check(&differently_cased)?, file.canonicalize()?);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checks_the_requested_root_alias_instead_of_rebasing_it() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("content");
+        let outside = temp.path().join("outside");
+        let alias = temp.path().join("alias");
+        fs::create_dir(&dir)?;
+        fs::create_dir(&outside)?;
+        fs::write(dir.join("asset.txt"), "asset")?;
+        fs::write(outside.join("asset.txt"), "outside")?;
+        std::os::unix::fs::symlink(&dir, &alias)?;
+        let root = ContentRoot::new(&alias)?;
+        assert_eq!(
+            root.check(&alias.join("asset.txt"))?,
+            dir.join("asset.txt").canonicalize()?
+        );
+        fs::remove_file(&alias)?;
+        std::os::unix::fs::symlink(&outside, &alias)?;
+        for name in ["asset.txt", "missing.txt"] {
+            assert!(matches!(
+                root.check(&alias.join(name)),
+                Err(Denied::OutsideRoot)
+            ));
+        }
         Ok(())
     }
 
