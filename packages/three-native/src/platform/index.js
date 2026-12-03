@@ -13,6 +13,7 @@ import { DOMMatrix, DOMMatrixReadOnly, DOMPoint, DOMPointReadOnly, DOMRect, DOMR
 import { MutationObserver, MutationRecord, NodeList, IntersectionObserver, IntersectionObserverEntry, updateIntersections } from './observers.js';
 import * as audio from './audio.js';
 import { XMLHttpRequest, ProgressEvent } from './xhr.js';
+import { createNavigation, HashChangeEvent, PopStateEvent } from './navigation.js';
 
 const ops = Deno.core.ops;
 const config = globalThis.__hostConfig;
@@ -32,16 +33,38 @@ window.dispatchEvent = event => events.dispatchEvent.call(window, event);
 events.defineHandlers(window, EVENT_HANDLERS.window.filter(type => type !== 'error'));
 
 const document = new Document(window);
-const cookies = new CookieJar(config.cookies ?? [], new URL(config.href).pathname, () => Date.now(), saved => ops.op_cookies_save(JSON.stringify(saved)));
+const savedPage = ops.op_navigation_data();
+const restored = savedPage && Deno.core.deserialize(savedPage);
+const cookies = new CookieJar(restored?.cookies ?? config.cookies, new URL(config.href).pathname, () => Date.now(), saved => ops.op_cookies_save(JSON.stringify(saved)));
 Object.defineProperty(document, 'cookie', { get: () => cookies.get(), set: value => cookies.set(value), configurable: true, enumerable: true });
-const location = new URL(config.href);
 const router = new events.InputRouter(window, document);
 const gamepads = new Gamepads(window);
-const localStorage = new Storage(config.storage, {
+const localStorage = new Storage(restored?.storage ?? config.storage, {
   set: (key, value) => ops.op_storage_set(key, value),
   remove: key => ops.op_storage_remove(key),
   clear: () => ops.op_storage_clear(),
 });
+const sessionStorage = new Storage(restored?.sessionStorage);
+const storageEntries = storage => Array.from({ length: storage.length }, (_, i) => {
+  const key = storage.key(i);
+  return [key, storage.getItem(key)];
+});
+const navigation = createNavigation({
+  href: config.href,
+  saved: restored?.navigation,
+  serialize: value => Deno.core.serialize(value, { forStorage: true }),
+  deserialize: value => Deno.core.deserialize(value, { forStorage: true }),
+  navigate: (entry, navigation) => ops.op_navigate(entry.source, entry.href, Deno.core.serialize({
+    navigation, storage: storageEntries(localStorage), sessionStorage: storageEntries(sessionStorage), cookies: cookies.cookies,
+  })),
+  dispatch: window.dispatchEvent,
+  enqueue: task => setTimeout(task, 0),
+});
+Object.defineProperties(window, {
+  location: { get: () => navigation.location, set: value => { navigation.location.href = value; }, enumerable: true },
+  history: { get: () => navigation.history, enumerable: true },
+});
+if (restored?.navigation.traverse) globalThis.__hostNavigationPopState = navigation.popState;
 setHost({
   readFile: async path => {
     const bytes = await ops.op_read_file(path);
@@ -211,28 +234,6 @@ const screen = {
   pixelDepth: 24,
   orientation: { type: 'landscape-primary', angle: 0 },
 };
-const locationObject = {
-  get href() { return location.href; },
-  set href(value) { logOnce('location: navigation is not implemented'); },
-  get protocol() { return location.protocol; },
-  get host() { return location.host; },
-  get hostname() { return location.hostname; },
-  get port() { return location.port; },
-  get pathname() { return location.pathname; },
-  get search() { return location.search; },
-  get origin() { return location.origin; },
-  get hash() { return location.hash; },
-  set hash(value) {
-    const old = location.href;
-    location.hash = value;
-    if (location.href !== old) setTimeout(() => window.dispatchEvent(Object.assign(new events.Event('hashchange'), { oldURL: old, newURL: location.href })), 0);
-  },
-  assign() { logOnce('location: navigation is not implemented'); },
-  replace() { logOnce('location: navigation is not implemented'); },
-  reload() { logOnce('location: navigation is not implemented'); },
-  toString() { return location.href; },
-};
-
 Object.assign(window, {
   ...Object.fromEntries(['Event', 'CustomEvent', 'ErrorEvent', 'PromiseRejectionEvent', 'UIEvent', 'FocusEvent', 'KeyboardEvent', 'MouseEvent', 'PointerEvent', 'WheelEvent', 'EventTarget'].map(name => [name, events[name]])),
   Node, Element, HTMLElement, HTMLCanvasElement, HTMLInputElement, HTMLTextAreaElement, HTMLImageElement, Text, Document,
@@ -241,7 +242,7 @@ Object.assign(window, {
   Storage, URL, URLSearchParams, Blob, File, Headers, Request, Response, ImageBitmap, MediaQueryList, MediaQueryListEvent,
   AbortController, AbortSignal, CanvasGradient, CanvasRenderingContext2D, FontFace, FontFaceSet, FontFaceSetLoadEvent, ImageData, OffscreenCanvas, Path2D, TextMetrics,
   DOMMatrix, DOMMatrixReadOnly, DOMPoint, DOMPointReadOnly, DOMRect, DOMRectReadOnly,
-  XMLHttpRequest, ProgressEvent,
+  XMLHttpRequest, ProgressEvent, HashChangeEvent, PopStateEvent,
   AudioContext: audio.AudioContext, OfflineAudioContext: audio.OfflineAudioContext, BaseAudioContext: audio.BaseAudioContext,
   AudioNode: audio.AudioNode, AudioParam: audio.AudioParam, AudioBuffer: audio.AudioBuffer, AudioListener: audio.AudioListener,
   AudioDestinationNode: audio.AudioDestinationNode, AudioScheduledSourceNode: audio.AudioScheduledSourceNode,
@@ -251,8 +252,7 @@ Object.assign(window, {
   OfflineAudioCompletionEvent: audio.OfflineAudioCompletionEvent, HTMLMediaElement: audio.HTMLMediaElement, HTMLAudioElement: audio.HTMLAudioElement,
   atob, btoa, fetch, createImageBitmap, document, navigator, screen, localStorage, QuotaExceededError, Crypto,
   crypto: new Crypto(bytes => ops.op_random_fill(bytes)),
-  sessionStorage: new Storage(),
-  location: locationObject,
+  sessionStorage,
   Image: imageConstructor(document),
   Audio: audio.audioConstructor(document),
   matchMedia: query => new MediaQueryList(query),

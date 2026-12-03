@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
-use deno_core::{JsRuntime, ModuleSpecifier, OpState, RuntimeOptions, extension, op2};
+use deno_core::{JsRuntime, ModuleSpecifier, OpState, RuntimeOptions, ToJsBuffer, extension, op2};
+use deno_error::JsErrorBox;
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -28,6 +29,45 @@ struct State {
     start: Instant,
     log: Log,
     render: Option<Arc<RenderProgress>>,
+    navigation: Option<Navigation>,
+}
+
+struct Navigation {
+    source: ModuleSpecifier,
+    href: ModuleSpecifier,
+    data: Box<[u8]>,
+}
+
+#[op2(fast)]
+fn op_navigate(
+    state: &mut OpState,
+    #[string] source: &str,
+    #[string] href: &str,
+    #[buffer] data: &[u8],
+) -> Result<(), JsErrorBox> {
+    let parse = |value| ModuleSpecifier::parse(value).map_err(JsErrorBox::from_err);
+    let source = parse(source)?;
+    let href = parse(href)?;
+    let path = source
+        .to_file_path()
+        .map_err(|()| JsErrorBox::type_error("Location navigation requires a local module URL"))?;
+    if !path.is_file() {
+        return Err(JsErrorBox::type_error(format!(
+            "No local entry module at {source}"
+        )));
+    }
+    state.borrow_mut::<State>().navigation = Some(Navigation {
+        source,
+        href,
+        data: data.into(),
+    });
+    Ok(())
+}
+
+#[op2]
+#[serde]
+fn op_navigation_data(state: &mut OpState) -> Option<ToJsBuffer> {
+    state.try_take::<ToJsBuffer>()
 }
 
 /// How many frames the game thread has handed to the render thread, and how many it has
@@ -271,16 +311,37 @@ extension!(
         op_host_alive,
         op_gpu_readback,
         op_now,
-        op_log
+        op_log,
+        op_navigate,
+        op_navigation_data
     ]
 );
 
 /// The entry module's evaluation, which frames keep polling while its top level awaits.
 type Evaluation = Pin<Box<dyn Future<Output = Result<(), deno_core::error::CoreError>>>>;
 pub struct Game<'a> {
+    evaluation: Option<Evaluation>,
     js: JsRuntime,
     runtime: &'a tokio::runtime::Runtime,
-    evaluation: Option<Evaluation>,
+    window: WindowState,
+    generation: u64,
+}
+
+struct WindowState {
+    log: Log,
+    storage: Option<Rc<platform::storage::Store>>,
+    cookies: Option<Rc<platform::storage::Store>>,
+    scene: Option<String>,
+    size: (u32, u32),
+    ratio: f64,
+    screen: (u32, u32),
+    audio: threejsc_host::audio::Options,
+    limits: Option<wgpu::Limits>,
+    features: Option<wgpu::Features>,
+    display_interval: Option<f64>,
+    vsync: Option<bool>,
+    frame_pacing: Option<f64>,
+    render: Option<Arc<RenderProgress>>,
 }
 /// What the page's platform shims start from: `location.hash`, the `localStorage` file, the window's device
 /// pixel ratio and the screen size in CSS pixels. A page with no storage file keeps `localStorage` in memory.
@@ -325,21 +386,26 @@ impl<'a> Game<'a> {
         log: Log,
         runtime: &'a tokio::runtime::Runtime,
         scene: Option<&str>,
-        (width, height): (u32, u32),
+        size: (u32, u32),
         adapter: Option<(&wgpu::Limits, wgpu::Features)>,
         page: &Page,
     ) -> Result<Self> {
-        let mut js = JsRuntime::new(RuntimeOptions {
-            module_loader: Some(Rc::new(platform::Loader::new())),
-            extensions: vec![
-                host_ext::init(),
-                clear_ext::init(),
-                platform::extension::init(),
-                threejsc_host::audio::extension::init(),
-                canvas2d::extension::init(),
-            ],
-            ..Default::default()
-        });
+        let mut window = WindowState {
+            log,
+            storage: None,
+            cookies: None,
+            scene: scene.map(str::to_owned),
+            size,
+            ratio: page.ratio,
+            screen: page.screen,
+            audio: page.audio.clone(),
+            limits: adapter.map(|(limits, _)| limits.clone()),
+            features: adapter.map(|(_, features)| features),
+            display_interval: None,
+            vsync: None,
+            frame_pacing: None,
+            render: None,
+        };
         let mut storage = Vec::new();
         let mut cookies = serde_json::json!([]);
         if let Some(path) = &page.storage {
@@ -351,17 +417,67 @@ impl<'a> Game<'a> {
                     eprintln!("{message}");
                 })
             };
-            let (store, entries) = platform::storage::Store::open(path.clone(), logger(&log)?)?;
-            js.op_state().borrow_mut().put(store);
+            let (store, entries) =
+                platform::storage::Store::open(path.clone(), logger(&window.log)?)?;
+            window.storage = Some(Rc::new(store));
             storage = entries.into_iter().collect();
-            let (store, entries) = platform::storage::Store::open(cookies_path, logger(&log)?)?;
-            js.op_state().borrow_mut().put(platform::Cookies(store));
+            let (store, entries) =
+                platform::storage::Store::open(cookies_path, logger(&window.log)?)?;
+            window.cookies = Some(Rc::new(store));
             if let Some(saved) = entries.get("cookies") {
                 cookies = serde_json::from_str(saved).unwrap_or(cookies);
             }
         }
-        let mut audio = page.audio.clone();
-        let audio_log = Rc::clone(&log);
+        let source = deno_core::resolve_path(entry, &std::env::current_dir()?)?;
+        let mut href = source.clone();
+        href.set_fragment((!page.hash.is_empty()).then_some(page.hash.trim_start_matches('#')));
+        let (js, evaluation) =
+            Self::start_document(runtime, &window, &source, &href, storage, cookies, None)?;
+        let mut game = Self {
+            js,
+            runtime,
+            evaluation: Some(evaluation),
+            window,
+            generation: 0,
+        };
+        game.tick().context("load entry module")?;
+        Ok(game)
+    }
+
+    fn start_document(
+        runtime: &tokio::runtime::Runtime,
+        window: &WindowState,
+        source: &ModuleSpecifier,
+        href: &ModuleSpecifier,
+        storage: Vec<(String, String)>,
+        cookies: serde_json::Value,
+        navigation: Option<Box<[u8]>>,
+    ) -> Result<(JsRuntime, Evaluation)> {
+        let _entered = runtime.enter();
+        let mut js = JsRuntime::new(RuntimeOptions {
+            module_loader: Some(Rc::new(platform::Loader::new())),
+            extensions: vec![
+                host_ext::init(),
+                clear_ext::init(),
+                platform::extension::init(),
+                threejsc_host::audio::extension::init(),
+                canvas2d::extension::init(),
+            ],
+            ..Default::default()
+        });
+        if let Some(store) = &window.storage {
+            js.op_state().borrow_mut().put(Rc::clone(store));
+        }
+        if let Some(store) = &window.cookies {
+            js.op_state()
+                .borrow_mut()
+                .put(platform::Cookies(Rc::clone(store)));
+        }
+        if let Some(navigation) = navigation {
+            js.op_state().borrow_mut().put(ToJsBuffer::from(navigation));
+        }
+        let mut audio = window.audio.clone();
+        let audio_log = Rc::clone(&window.log);
         audio.log = Some(Rc::new(move |message: String| {
             let _ = writeln!(audio_log.borrow_mut(), "{message}");
             eprintln!("{message}");
@@ -374,27 +490,24 @@ impl<'a> Game<'a> {
             carried: None,
             readbacks: HashMap::new(),
             start: Instant::now(),
-            log,
-            render: None,
+            log: Rc::clone(&window.log),
+            render: window.render.clone(),
+            navigation: None,
         });
         js.execute_script("host:frame-callbacks", FRAME_CALLBACKS)?;
         js.execute_script("host:bootstrap", include_str!("bootstrap.js"))?;
-        let specifier = deno_core::resolve_path(entry, &std::env::current_dir()?)?;
-        let scene = serde_json::to_string(&scene)?;
+        let scene = serde_json::to_string(&window.scene)?;
         // NativeBackend checks a device's requested limits and features against the adapter's, as requestDevice()
         // does.
-        let limits = serde_json::to_string(&adapter.map(|(limits, _)| limits))?;
-        let features = serde_json::to_string(
-            &adapter.map(|(_, features)| threejsc_gpu::webgpu_features(features)),
-        )?;
-        let mut href = specifier.clone();
-        href.set_fragment((!page.hash.is_empty()).then_some(page.hash.trim_start_matches('#')));
+        let limits = serde_json::to_string(&window.limits)?;
+        let features = serde_json::to_string(&window.features.map(threejsc_gpu::webgpu_features))?;
+        let (width, height) = window.size;
         let config = serde_json::json!({
             "href": href.as_str(),
             "storage": storage,
             "cookies": cookies,
-            "ratio": page.ratio,
-            "screen": [page.screen.0, page.screen.1],
+            "ratio": window.ratio,
+            "screen": [window.screen.0, window.screen.1],
             "cores": std::thread::available_parallelism().map_or(4, std::num::NonZero::get),
         });
         js.execute_script(
@@ -403,6 +516,21 @@ impl<'a> Game<'a> {
                 "globalThis.__sceneName = {scene}; globalThis.__gpuAdapterLimits = {limits}; globalThis.__gpuAdapterFeatures = {features}; globalThis.innerWidth = {width}; globalThis.innerHeight = {height}; globalThis.__hostConfig = {config};"
             ),
         )?;
+        for (property, value) in [
+            ("__vsync", window.vsync.map(|value| value.to_string())),
+            (
+                "__framePacing",
+                window.frame_pacing.map(|value| value.to_string()),
+            ),
+            (
+                "__displayInterval",
+                window.display_interval.map(|value| value.to_string()),
+            ),
+        ] {
+            if let Some(value) = value {
+                js.execute_script("host:window", format!("globalThis.{property} = {value};"))?;
+            }
+        }
         runtime
             .block_on(async {
                 let id = js
@@ -417,29 +545,25 @@ impl<'a> Game<'a> {
         // As in a browser, frames and timers run while the module's top level awaits.
         let evaluation = runtime
             .block_on(async {
-                let id = js.load_main_es_module(&specifier).await?;
+                let id = js.load_main_es_module(source).await?;
                 Ok::<_, anyhow::Error>(js.mod_evaluate(id))
             })
             .context("load entry module")?;
-        let mut game = Self {
-            js,
-            runtime,
-            evaluation: Some(Box::pin(evaluation)),
-        };
-        game.tick().context("load entry module")?;
-        Ok(game)
+        Ok((js, Box::pin(evaluation)))
     }
     /// Starts each frame no sooner than `ms` after the frame before began its callbacks, as on a
     /// display of that interval, for testing a slower display than the one at hand.
     pub fn set_frame_pacing(&mut self, ms: f64) -> Result<()> {
         self.js
             .execute_script("host:pacing", format!("globalThis.__framePacing = {ms};"))?;
+        self.window.frame_pacing = Some(ms);
         Ok(())
     }
     /// Tells the page's frames whether the display paces them, as with vsync on.
     pub fn set_vsync(&mut self, on: bool) -> Result<()> {
         self.js
             .execute_script("host:vsync", format!("globalThis.__vsync = {on};"))?;
+        self.window.vsync = Some(on);
         Ok(())
     }
     /// Lets the frame's turn of timers end once the render thread has caught up with `render`.
@@ -449,6 +573,7 @@ impl<'a> Game<'a> {
             .name("timer alarm".into())
             .spawn(move || alarm(progress))
             .expect("the timer alarm thread starts");
+        self.window.render = Some(render.clone());
         self.js.op_state().borrow_mut().borrow_mut::<State>().render = Some(render);
     }
     /// Sets the display's refresh interval in ms, which ends a frame's turn of timers when no
@@ -464,11 +589,23 @@ impl<'a> Game<'a> {
             "host:display",
             format!("globalThis.__displayInterval = {ms};"),
         )?;
+        self.window.display_interval = Some(ms);
         Ok(())
     }
     pub fn event(&mut self, event: &serde_json::Value) -> Result<()> {
         self.js
             .execute_script("host:event", format!("__hostDispatch({event})"))?;
+        if event["type"] == "resize" {
+            if let (Some(width), Some(height)) = (
+                event["width"].as_u64().and_then(|n| u32::try_from(n).ok()),
+                event["height"].as_u64().and_then(|n| u32::try_from(n).ok()),
+            ) {
+                self.window.size = (width, height);
+            }
+            if let Some(ratio) = event["ratio"].as_f64() {
+                self.window.ratio = ratio;
+            }
+        }
         self.tick()
     }
     /// Dispatches a frame's GPU responses. A readback's bytes stay in the host until the
@@ -496,6 +633,7 @@ impl<'a> Game<'a> {
         Ok(result.open(self.js.v8_isolate()).is_true())
     }
     pub fn frame(&mut self) -> Result<[f64; 4]> {
+        self.navigate();
         self.js.execute_script("host:frame", "__hostFrame()")?;
         self.tick()?;
         Ok(self.clear_color())
@@ -506,6 +644,16 @@ impl<'a> Game<'a> {
     /// Whether the entry module's top level has finished.
     pub fn evaluated(&self) -> bool {
         self.evaluation.is_none()
+            && self
+                .js
+                .op_state()
+                .borrow()
+                .borrow::<State>()
+                .navigation
+                .is_none()
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
     /// Runs timers as they fall due until the render thread has caught up. The host calls it
     /// after it takes a frame's commands and before it hands the frame to the render thread.
@@ -525,7 +673,45 @@ impl<'a> Game<'a> {
             .chain(state.commands.take())
             .collect()
     }
+    fn navigate(&mut self) {
+        let pending = self
+            .js
+            .op_state()
+            .borrow_mut()
+            .borrow_mut::<State>()
+            .navigation
+            .take();
+        let Some(Navigation { source, href, data }) = pending else {
+            return;
+        };
+        match Self::start_document(
+            self.runtime,
+            &self.window,
+            &source,
+            &href,
+            Vec::new(),
+            serde_json::json!([]),
+            Some(data),
+        ) {
+            Ok((mut js, evaluation)) => {
+                // Both runtimes are on this thread. Leave the new isolate with no open scopes
+                // so the old one is current while dropping it; then reenter the new one.
+                unsafe { js.v8_isolate().exit() };
+                self.evaluation = None;
+                drop(std::mem::replace(&mut self.js, js));
+                unsafe { self.js.v8_isolate().enter() };
+                self.evaluation = Some(evaluation);
+                self.generation += 1;
+            }
+            Err(error) => {
+                let message = format!("Navigation to {href} failed: {error:#}");
+                let _ = writeln!(self.window.log.borrow_mut(), "{message}");
+                eprintln!("{message}");
+            }
+        }
+    }
     fn tick(&mut self) -> Result<()> {
+        let evaluating = self.evaluation.is_some();
         self.runtime.block_on(async {
             tokio::task::yield_now().await;
             std::future::poll_fn(|cx| {
@@ -544,9 +730,15 @@ impl<'a> Game<'a> {
                 }
                 std::task::Poll::Ready(Ok(()))
             })
-            .await?;
-            Ok(())
-        })
+            .await
+        })?;
+        if evaluating && self.evaluation.is_none() {
+            self.js.execute_script(
+                "host:navigation",
+                "if (globalThis.__hostNavigationPopState) { setTimeout(globalThis.__hostNavigationPopState, 0); delete globalThis.__hostNavigationPopState; }",
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -1615,6 +1807,39 @@ mod tests {
         );
         assert_eq!(std::fs::read(&path)?, saved);
         assert!(!dir.path().join("cookies.json.lock").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn navigation_reloads_local_modules_and_restores_session_history() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let dir = std::env::temp_dir().join(format!("threejsc-navigation-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let log_path = dir.join("navigation.log");
+        let log = Rc::new(RefCell::new(File::create(&log_path)?));
+        let page = Page {
+            storage: Some(dir.join("localStorage.json")),
+            ..Page::default()
+        };
+        let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/navigation.js");
+        let mut game = Game::open(entry, log, &runtime, None, (1280, 720), None, &page)?;
+        game.event(
+            &serde_json::json!({"type": "resize", "width": 1024, "height": 640, "ratio": 2}),
+        )?;
+        let started = Instant::now();
+        while game.frame()? != [0.0, 1.0, 0.0, 1.0] {
+            assert!(
+                started.elapsed().as_secs() < 10,
+                "navigation did not resume rendering: {}",
+                std::fs::read_to_string(&log_path)?
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(game.generation(), 5);
+        drop(game);
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 
