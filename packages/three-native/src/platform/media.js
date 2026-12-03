@@ -19,7 +19,7 @@ function feature(name, value, env, log) {
     return prefix ? compare(ranged[base], prefix[1] === 'min' ? '>=' : '<=', wanted) : ranged[base] === wanted;
   }
   const discrete = {
-    orientation: ['landscape', 'portrait'][env.height > env.width ? 1 : 0], color: '8', hover: 'hover', 'any-hover': 'hover',
+    orientation: env.width > env.height ? 'landscape' : 'portrait', color: '8', hover: 'hover', 'any-hover': 'hover',
     pointer: 'fine', 'any-pointer': 'fine', 'prefers-color-scheme': 'light', 'display-mode': 'browser', scan: 'progressive',
   };
   const none = ['prefers-reduced-motion', 'prefers-reduced-transparency', 'prefers-contrast', 'monochrome', 'inverted-colors', 'forced-colors', 'grid', 'prefers-reduced-data'];

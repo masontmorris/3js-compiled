@@ -63,6 +63,13 @@ test('media conditions can be joined with or, including in a parenthesized group
   assert.equal(evaluateMedia('print or (width)', env), false);
 });
 
+test('media orientation treats square and taller viewports as portrait', () => {
+  for (const [width, height, portrait] of [[100, 100, true], [100, 101, true], [101, 100, false]]) {
+    assert.equal(evaluateMedia('(orientation: portrait)', { width, height }), portrait);
+    assert.equal(evaluateMedia('(orientation: landscape)', { width, height }), !portrait);
+  }
+});
+
 test('window.open sends http and https URLs to the default browser and returns null', () => {
   const opened = [];
   const logged = [];
