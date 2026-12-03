@@ -245,7 +245,7 @@ fn finish(
             vec![json!({"type": "error", "message": error.to_string()})]
         }
     };
-    if !responses.is_empty() {
+    if !responses.is_empty() && rendered.generation == game.generation() {
         game.gpu_responses(responses, readbacks)?;
     }
     let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
@@ -644,7 +644,11 @@ fn run(options: &Options, steps: &[Step], log_file: &Log) -> Result<()> {
             ratio = new_ratio;
             game.event(&json!({"type": "resize", "width": css_width, "height": css_height, "ratio": ratio}))?;
         }
+        let generation = game.generation();
         let clear = game.frame()?;
+        if game.generation() != generation {
+            gamepads.reset_snapshot();
+        }
         let captures = capture
             .into_iter()
             .chain(
@@ -661,6 +665,7 @@ fn run(options: &Options, steps: &[Step], log_file: &Log) -> Result<()> {
         game.idle()?;
         let rendered = render.submit(Frame {
             index: frame,
+            generation: game.generation(),
             started,
             size: if drawable { size } else { (0, 0) },
             clear,

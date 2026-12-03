@@ -49,7 +49,9 @@ The host holds an exclusive lock beside each persistent file while the game runs
 ## Images and loading
 
 - `fetch` reads `file:` URLs from disk, answers a missing file with status 404 as a development server does, and serves `blob:` and `data:` URLs. Network URLs reject with a `TypeError`, as a failed request does in Edge.
-- `location` is the entry module's `file:` URL with the `--hash` fragment, and its origin is `file://`, as Edge gives a file page. A blob URL made there starts `blob:null/`, as in Edge. Setting `location.hash` fires `hashchange`. Navigation is not implemented.
+- `location` starts at the entry module's `file:` URL with the `--hash` fragment; its origin is `file://` and a blob URL made there starts `blob:null/`, as in Edge. `assign`, `replace`, `reload` and writes to `href`, `pathname`, `search` and `hash` navigate within the host. Fragment-only navigation keeps the current document and dispatches `hashchange`; navigation to a different local module or query loads a fresh document. The host loads local JavaScript entry modules, not HTML or network pages.
+- `history` keeps the window's entries and structured-cloned state through document loads. `pushState` and `replaceState` can change the query and fragment of the current file URL without loading it. `back`, `forward` and `go` traverse asynchronously and dispatch `popstate`; `go(0)` reloads. `scrollRestoration` records the requested mode, but the inert DOM does not scroll.
+  A history rewrite changes the document URL (`location.href`), not the entry module's source URL (`import.meta.url`). Reloading or revisiting that entry still loads the same module source.
 - `URL` parses and resolves URLs as WHATWG URL does for the file, blob, data and HTTP schemes, with its percent-encode sets for paths, queries and fragments, and `URL.createObjectURL()` makes blob URLs.
 - `Blob`, `File`, `Headers`, `Request`, `Response`, `AbortController` and `AbortSignal` cover what three's `FileLoader` and `ImageBitmapLoader` use, including `AbortSignal.any()`, `abort()` and `timeout()`. `fetch` rejects with the signal's reason when the signal aborts first. An abort removes each listener added for the signal's callback, including one added again without the signal, as Edge 157 does. Bodies are not streams.
 - The image element and `new Image()` load their `src` and fire `load` or `error`. `createImageBitmap()` takes a `Blob`, a loaded image, an `ImageBitmap` or `ImageData`, with a crop rectangle, `imageOrientation: 'flipY'` and `premultiplyAlpha: 'premultiply'`.
@@ -99,6 +101,6 @@ None is reached by three.js or folio.
 - Audio, `Audio` and `XMLHttpRequest`, which E7 adds ("Play sound through Web Audio (E7)" in plan PR #4).
 - HTML parsing, stylesheets, layout beyond the inline-style rule above, hit testing below the canvas, and `getComputedStyle`, which returns the inline style.
 - Touch events, `visibilitychange`, pointer lock, fullscreen, text input and IME composition.
-- Workers, `WebSocket`, network `fetch`, response streams, `crypto.subtle`, and navigation.
+- Workers, `WebSocket`, network `fetch`, response streams, and `crypto.subtle`.
 - EXIF orientation, `createImageBitmap` resizing and color conversion of an image element's pixels with `'none'`, and video sources for images.
 - WebP decodes about 2.3 times slower than in Edge: 41.5 ms against 18.1 ms for folio's 20 largest WebP files (swarm lane P at 9652f72).
