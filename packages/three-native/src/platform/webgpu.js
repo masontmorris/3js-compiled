@@ -1264,7 +1264,7 @@ export function createGPU(supportedLimits, supportedFeatures) {
     wgslLanguageFeatures: new Set(),
     getPreferredCanvasFormat: () => surfaceFormat,
     async requestAdapter({ forceFallbackAdapter = false } = {}) {
-      if (forceFallbackAdapter) return null;
+      if (!supportedLimits || forceFallbackAdapter) return null;
       return {
         info,
         limits,

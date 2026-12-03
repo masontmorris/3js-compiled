@@ -2087,7 +2087,14 @@ mod tests {
             .build()?;
         let _entered = runtime.enter();
         let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/standard-webgpu.js");
-        let mut game = Game::new(entry, Default::default(), &runtime, None, (64, 32), None)?;
+        let mut game = Game::new(
+            entry,
+            Default::default(),
+            &runtime,
+            None,
+            (64, 32),
+            Some((&wgpu::Limits::default(), wgpu::Features::empty())),
+        )?;
         let mut draws = 0;
         let deadline = Instant::now() + Duration::from_secs(10);
         while !game.condition("globalThis.webgpuRendered")? {

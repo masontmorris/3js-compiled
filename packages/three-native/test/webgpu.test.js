@@ -33,7 +33,7 @@ test('GPU adapter exposes capabilities and validates the device descriptor', asy
 
 test('WebGPU canvases acquire one texture per frame and submit recorded work', async () => {
   setCanvasWebGPU(RecordingCanvasContext);
-  const gpu = createGPU();
+  const gpu = createGPU({});
   const adapter = await gpu.requestAdapter();
   const device = await adapter.requestDevice();
   const frames = [];

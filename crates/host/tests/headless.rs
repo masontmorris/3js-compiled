@@ -181,6 +181,21 @@ fn assert_success(output: Output) {
 }
 
 #[test]
+fn headless_reports_no_webgpu_adapter() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let entry = dir.path().join("entry.js");
+    fs::write(
+        &entry,
+        "console.log('WebGPU adapter:', String(await navigator.gpu.requestAdapter()));",
+    )?;
+    let output = run_content(dir.path(), &entry, &[])?;
+    let log = fs::read_to_string(dir.path().join("host.log"))?;
+    assert_success(output);
+    assert!(log.contains("WebGPU adapter: null"), "{log}");
+    Ok(())
+}
+
+#[test]
 fn content_root_confines_fetch_import_and_navigation() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("content");
