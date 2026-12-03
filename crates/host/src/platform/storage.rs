@@ -4,6 +4,8 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::{
+    fs::{self, OpenOptions, TryLockError},
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
     thread::JoinHandle,
@@ -106,7 +108,7 @@ enum File {
 
 /// Reads a store file, which holds an array of key and value pairs or an older JSON object of string values.
 pub fn read(path: &Path) -> Result<Entries> {
-    match std::fs::read(path) {
+    match fs::read(path) {
         Ok(bytes) => {
             let file: File = serde_json::from_slice(&bytes)
                 .with_context(|| format!("parse {}", path.display()))?;
@@ -115,19 +117,54 @@ pub fn read(path: &Path) -> Result<Entries> {
                 File::Object(object) => Entries(object.into_iter().collect()),
             })
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Entries::default()),
+        Err(error)
+            if error.kind() == ErrorKind::NotFound
+                && matches!(fs::symlink_metadata(path), Err(error) if error.kind() == ErrorKind::NotFound) =>
+        {
+            Ok(Entries::default())
+        }
         Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
     }
 }
 
+// Leave the sidecar in place so all processes always lock the same file, even after replacing the save.
+fn lock(path: &Path) -> Result<fs::File> {
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("open storage lock for {}", path.display()))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => {
+            anyhow::bail!("storage already in use: {}", path.display())
+        }
+        Err(TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("lock storage for {}", path.display()))
+        }
+    }
+}
+
+fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 /// Replaces the file in one rename, so a crash leaves the old contents or the new ones.
 fn write(path: &Path, entries: &Entries) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let partial = path.with_extension("json.partial");
-    std::fs::write(&partial, serde_json::to_vec(&entries.0)?)?;
-    std::fs::rename(&partial, path)?;
+    let parent = parent(path);
+    let mut partial = tempfile::NamedTempFile::new_in(parent)?;
+    partial.write_all(&serde_json::to_vec(&entries.0)?)?;
+    partial.as_file().sync_all()?;
+    partial.persist(path)?;
+    #[cfg(unix)]
+    fs::File::open(parent)?
+        .sync_all()
+        .context("sync storage directory after replacement")?;
     Ok(())
 }
 
@@ -171,18 +208,23 @@ fn run(path: &Path, mut entries: Entries, changes: &Receiver<Change>, log: &dyn 
 }
 
 impl Store {
-    /// Opens the store at `path` and returns it with its entries. A file that cannot be read or parsed is logged
-    /// and gives an empty store, which replaces it on the first change.
+    /// Opens the store and holds its exclusive lock until the writer has flushed the last changes.
+    /// A file that cannot be read or parsed is left untouched and prevents the store from opening.
     pub fn open(path: PathBuf, log: impl Fn(String) + Send + 'static) -> Result<(Self, Entries)> {
-        let entries = read(&path).unwrap_or_else(|error| {
-            log(format!("localStorage: starting empty: {error:#}"));
-            Entries::default()
-        });
+        let parent = parent(&path);
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create storage directory {}", parent.display()))?;
+        let lock = lock(&path)?;
+        let entries = read(&path)?;
         let (changes, received) = mpsc::channel();
         let initial = entries.clone();
         let writer = std::thread::Builder::new()
             .name("storage".into())
-            .spawn(move || run(&path, initial, &received, &log))?;
+            .spawn(move || {
+                run(&path, initial, &received, &log);
+                drop(lock);
+            })
+            .context("start storage writer")?;
         Ok((
             Self {
                 changes: Some(changes),
@@ -293,18 +335,93 @@ mod tests {
     }
 
     #[test]
-    fn a_corrupt_file_gives_an_empty_store() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("threejsc-storage-bad-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join("localStorage.json");
-        std::fs::write(&path, b"{not json")?;
-        let logged = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = logged.clone();
-        let (_store, entries) =
-            Store::open(path, move |message| sink.lock().unwrap().push(message))?;
-        assert!(entries.is_empty());
-        assert!(logged.lock().unwrap()[0].starts_with("localStorage: starting empty"));
-        std::fs::remove_dir_all(&dir)?;
+    fn a_corrupt_file_is_preserved_and_reported() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("localStorage.json");
+        let corrupt = b"{not json";
+        fs::write(&path, corrupt)?;
+
+        let Err(error) = Store::open(path.clone(), |_| {}) else {
+            anyhow::bail!("opened a corrupt store");
+        };
+        assert_eq!(error.to_string(), format!("parse {}", path.display()));
+        assert_eq!(fs::read(&path)?, corrupt);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_storage_path_is_preserved_and_reported() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("localStorage.json");
+        fs::create_dir(&path)?;
+        let existing = path.join("keep");
+        fs::write(&existing, b"existing data")?;
+
+        let Err(error) = Store::open(path.clone(), |_| {}) else {
+            anyhow::bail!("opened an unreadable store");
+        };
+        assert_eq!(error.to_string(), format!("read {}", path.display()));
+        assert_eq!(fs::read(existing)?, b"existing data");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_is_not_an_absent_store() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("localStorage.json");
+        let target = dir.path().join("absent.json");
+        std::os::unix::fs::symlink(&target, &path)?;
+
+        let Err(error) = Store::open(path.clone(), |_| {}) else {
+            anyhow::bail!("opened a dangling symlink as a new store");
+        };
+        assert_eq!(error.to_string(), format!("read {}", path.display()));
+        assert_eq!(fs::read_link(&path)?, target);
+        Ok(())
+    }
+
+    #[test]
+    fn only_one_writer_can_open_the_same_store() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("localStorage.json");
+        let (store, _) = Store::open(path.clone(), |_| {})?;
+        store.change(Change::Set("saved".into(), "value".into()));
+
+        let Err(error) = Store::open(path.clone(), |_| {}) else {
+            anyhow::bail!("opened a second writer");
+        };
+        assert_eq!(
+            error.to_string(),
+            format!("storage already in use: {}", path.display())
+        );
+        drop(store);
+        let (_store, entries) = Store::open(path, |_| {})?;
+        assert_eq!(entries.get("saved").map(String::as_str), Some("value"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_replacement_is_reported_and_cleans_up_the_temp_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("localStorage.json");
+        let (logged, messages) = mpsc::channel();
+        let (store, _) = Store::open(path.clone(), move |message| logged.send(message).unwrap())?;
+        fs::create_dir(&path)?;
+
+        store.change(Change::Set("key".into(), "value".into()));
+        drop(store);
+
+        assert!(messages.try_recv()?.starts_with(&format!(
+            "localStorage: could not write {}:",
+            path.display()
+        )));
+        assert!(path.is_dir());
+        assert_eq!(
+            fs::read_dir(dir.path())?.count(),
+            2,
+            "only the lock and destination remain"
+        );
         Ok(())
     }
 }
