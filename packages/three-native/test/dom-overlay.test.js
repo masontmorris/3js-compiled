@@ -79,7 +79,7 @@ test('host pointer facts target the frontmost overlay box, bubble, and fall thro
 
 test('reverse flex places the first child at the main-axis end and inherits font shorthand', () => {
   const { document } = page();
-  document.body.innerHTML = `<section style="display:flex;flex-direction:column-reverse;gap:2px;width:40px;height:50px;font:20px sans-serif">
+  document.body.innerHTML = `<section style="display:flex;flex-direction:column-reverse;align-items:flex-start;gap:2px;width:40px;height:50px;font:20px sans-serif">
     <div>Hi</div><div style="width:8px;height:12px"></div></section>`;
   const [first, second] = document.body.firstElementChild.children;
   assert.deepEqual(bounds(first), [0, 26, 24, 24]);
@@ -129,4 +129,18 @@ test('an absolute HUD control uses its non-flex relative wrapper as the containi
   assert.deepEqual(bounds(document.querySelector('button')), [103, 59, 20, 10]);
   assert.deepEqual(bounds(document.querySelector('section')), [40, 25, 90, 50]);
   assert.deepEqual(bounds(document.querySelector('span')), [192, 0, 8, 8]);
+});
+
+test('a flex row stretches auto-height items to its content height by default', () => {
+  const { document } = page();
+  document.body.innerHTML = `<section style="position:fixed;left:10px;top:20px;width:80px;height:40px;padding:4px;border:2px solid black;display:flex">
+    <button style="width:20px;padding:2px;border:1px solid black"></button>
+    <div style="width:12px;height:8px"></div>
+    <div style="width:10px;align-self:flex-start"></div>
+    <div style="width:18px;height:0"></div></section>`;
+  const [button, fixedHeight, start, zeroHeight] = document.querySelector('section').children;
+  assert.deepEqual(bounds(button), [16, 26, 26, 40]);
+  assert.deepEqual(bounds(fixedHeight), [42, 26, 12, 8]);
+  assert.deepEqual(bounds(start), [54, 26, 10, 0]);
+  assert.deepEqual(bounds(zeroHeight), [64, 26, 18, 0]);
 });

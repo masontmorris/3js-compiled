@@ -89,6 +89,10 @@ function spacing(mode, free, count) {
   return [0, 0];
 }
 
+function alignment(self, items) {
+  return self && self !== 'auto' ? self : items || 'normal';
+}
+
 export function layoutOverlay(document) {
   const view = viewport(document);
   const boxes = new Map();
@@ -107,7 +111,7 @@ export function layoutOverlay(document) {
     return { text, rect: rect(0, 0, width, style.lineHeight) };
   };
 
-  function size(element, parentStyle, basis, fill) {
+  function size(element, parentStyle, basis, fill = {}) {
     const computedStyle = computed(element, parentStyle, basis, view);
     const { style, padding, borders } = computedStyle;
     const [top, right, bottom, left] = padding.map((value, i) => value + borders[i]);
@@ -119,8 +123,9 @@ export function layoutOverlay(document) {
     const y = axis(outOfFlow ? t : null, outOfFlow ? b : null, style.height, basis.height, vertical, view, borderBox);
     const shiftX = relative(style) ? length(l, basis.width, view) ?? -(length(r, basis.width, view) ?? 0) : 0;
     const shiftY = relative(style) ? length(t, basis.height, view) ?? -(length(b, basis.height, view) ?? 0) : 0;
-    const width = x.extent ?? (fill ? nonnegative(basis.width - horizontal) : null);
-    const available = rect(0, 0, width ?? nonnegative(basis.width - horizontal), y.extent ?? 0);
+    const width = x.extent ?? (fill.width ? nonnegative(basis.width - horizontal) : null);
+    const height = y.extent ?? (fill.height ? nonnegative(basis.height - vertical) : null);
+    const available = rect(0, 0, width ?? nonnegative(basis.width - horizontal), height ?? 0);
     const isFlex = flex(style);
     const column = !isFlex || style.flexDirection.startsWith('column');
     const main = column ? 'height' : 'width', cross = column ? 'width' : 'height';
@@ -133,21 +138,27 @@ export function layoutOverlay(document) {
       } else if (child.nodeType === 1 && !skip(child)) {
         if (positioned(child.style)) floating.push(child);
         else if (child.localName === 'canvas' && !child.style.width && !child.style.height) rememberCanvas(child, computedStyle);
-        else children.push(size(child, computedStyle, available, !isFlex && width !== null));
+        else {
+          const align = alignment(child.style.alignSelf, style.alignItems);
+          const stretch = align === 'normal' || align === 'stretch';
+          children.push(size(child, computedStyle, available, {
+            width: width !== null && (!isFlex || (column && stretch)),
+            height: height !== null && isFlex && !column && stretch,
+          }));
+        }
       }
     }
     const occupied = children.reduce((total, child) => total + child.rect[main], gap * Math.max(0, children.length - 1));
     const widest = children.reduce((max, child) => Math.max(max, child.rect[cross]), 0);
     const contentWidth = width ?? (column ? widest : occupied);
-    const contentHeight = y.extent ?? (column ? occupied : widest);
+    const contentHeight = height ?? (column ? occupied : widest);
     const content = rect(left, top, contentWidth, contentHeight);
     const [start, between] = spacing(style.justifyContent, content[main] - occupied, children.length);
     const reversed = isFlex && style.flexDirection.endsWith('-reverse');
     let cursor = reversed ? content[main] - start : isFlex ? start : 0;
     for (const child of children) {
       if (reversed) cursor -= child.rect[main];
-      const self = child.computed?.style.alignSelf;
-      const align = self && self !== 'auto' ? self : style.alignItems;
+      const align = alignment(child.computed?.style.alignSelf, style.alignItems);
       const [offset] = isFlex ? spacing(align, content[cross] - child.rect[cross], 1) : [0];
       child.rect.x = left + (column ? offset : cursor);
       child.rect.y = top + (column ? cursor : offset);
@@ -171,7 +182,7 @@ export function layoutOverlay(document) {
     const children = box.children.map(child => ({ child, origin: box.rect }));
     for (const child of box.floating) {
       const basis = child.style.position === 'fixed' ? view : containing;
-      children.push({ child: size(child, box.computed, basis, false), origin: basis });
+      children.push({ child: size(child, box.computed, basis), origin: basis });
     }
     children.sort((a, b) => (a.child.computed?.z ?? 0) - (b.child.computed?.z ?? 0));
     for (const { child, origin } of children) {
@@ -188,7 +199,7 @@ export function layoutOverlay(document) {
   function discover(element, parent) {
     if (!element || skip(element)) return;
     if (positioned(element.style) || relative(element.style) || flex(element.style)) {
-      roots.push(size(element, parent, view, !positioned(element.style) && element.style.display !== 'inline-flex'));
+      roots.push(size(element, parent, view, { width: !positioned(element.style) && element.style.display !== 'inline-flex' }));
       return;
     }
     const style = computed(element, parent, view, view);
