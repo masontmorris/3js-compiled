@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Document } from '../src/platform/dom.js';
+import { Document, getComputedStyle } from '../src/platform/dom.js';
+import { applyDocumentMarkup } from '../src/platform/dom-markup.js';
 import { InputRouter, addEventListener, dispatchEvent } from '../src/platform/events.js';
 
 function page() {
@@ -14,6 +15,188 @@ const bounds = element => {
   const { x, y, width, height } = element.getBoundingClientRect();
   return [x, y, width, height];
 };
+
+test('document markup replaces the default root and preserves wrapper attributes and raw text', () => {
+  const { document } = page();
+  const oldBody = document.body;
+  applyDocumentMarkup(document, `<!DOCTYPE html>
+    <html lang=en><head data-mode="game">
+      <title>Game &amp; HUD</title><style>.hud::before { content: "<test>"; }</style>
+    <body id="game"><p class=hud>Score &lt; 10</p>
+    <script type="module">const raw = "&amp;<div>";</script></body></html>`);
+  assert.equal(oldBody.isConnected, false);
+  assert.deepEqual(document.childNodes.map(node => node.localName), ['html']);
+  assert.equal(document.documentElement.getAttribute('lang'), 'en');
+  assert.equal(document.head.getAttribute('data-mode'), 'game');
+  assert.equal(document.body.id, 'game');
+  assert.equal(document.title, 'Game & HUD');
+  assert.equal(document.head.querySelector('style').textContent, '.hud::before { content: "<test>"; }');
+  assert.equal(document.body.querySelector('p').textContent, 'Score < 10');
+  assert.equal(document.body.querySelector('script').textContent, 'const raw = "&amp;<div>";');
+});
+
+test('document markup supplies missing head and body wrappers, even for an empty page', () => {
+  const { document } = page();
+  applyDocumentMarkup(document, '<!doctype html><!-- ignored --><title>HUD</title><link rel="stylesheet" href="hud.css"><main>Play</main>');
+  assert.equal(document.title, 'HUD');
+  assert.deepEqual(document.head.children.map(node => node.localName), ['title', 'link']);
+  assert.deepEqual(document.body.children.map(node => node.localName), ['main']);
+  applyDocumentMarkup(document, '');
+  assert.equal(document.title, '');
+  assert.deepEqual(document.head.childNodes, []);
+  assert.deepEqual(document.body.childNodes, []);
+});
+
+test('omitted end tags leave options, list items, paragraphs and table cells as siblings', () => {
+  const { document } = page();
+  applyDocumentMarkup(document, '<select><option>a<option>b<optgroup label=g><option>c</select>' +
+    '<ul><li>one<ul><li>nested</ul><li>two</ul><p>before<div>after</div>' +
+    '<dl><dt>term<dd>definition</dl><table><tr><td>a<th>b<tr><td>c</table>');
+  const select = document.querySelector('select');
+  assert.deepEqual([...select.options].map(option => option.text), ['a', 'b', 'c']);
+  assert.equal(select.options[2].parentElement.label, 'g');
+  assert.deepEqual(document.querySelectorAll('body > ul > li').map(item => item.textContent), ['onenested', 'two']);
+  assert.equal(document.querySelector('p').textContent, 'before');
+  assert.deepEqual(document.querySelectorAll('dl > *').map(item => item.localName), ['dt', 'dd']);
+  assert.deepEqual(document.querySelectorAll('tr').map(row => row.children.length), [2, 1]);
+});
+
+test('template markup stays in detached content until inserted elsewhere', () => {
+  const { document } = page();
+  applyDocumentMarkup(document, '<body><template><button id=x>inert</button><style>#x { display: none; }</style></template>' +
+    '<button id=x style="position: fixed; width: 30px; height: 20px">live</button>');
+  const template = document.querySelector('template');
+  const live = document.getElementById('x');
+  assert.equal(live.textContent, 'live');
+  assert.equal(bounds(live)[2], 30);
+  assert.deepEqual(document.querySelectorAll('#x'), [live]);
+  assert.equal(template.firstChild, null);
+  assert.equal(template.content.isConnected, false);
+  assert.equal(template.content.firstChild.textContent, 'inert');
+  assert.equal(template.querySelector('#x'), null);
+  assert.equal(template.content.querySelector('#x'), template.content.firstChild);
+  assert.match(template.innerHTML, /^<button id="x">inert<\/button>/);
+  assert.equal(template.cloneNode(true).innerHTML, template.innerHTML);
+  assert.equal(template.cloneNode().innerHTML, '');
+  template.innerHTML = '<span>&amp;</span>';
+  assert.equal(template.content.firstChild.textContent, '&');
+  assert.equal(template.innerHTML, '<span>&amp;</span>');
+  document.body.append(template.content);
+  assert.equal(document.querySelector('span').textContent, '&');
+  assert.equal(template.innerHTML, '');
+});
+
+test('a stylesheet HUD measures identically to the same HUD styled inline', () => {
+  const sheet = page().document;
+  const inline = page().document;
+  sheet.head.innerHTML = `<style>
+    /* The ID rule wins even though it is first. */
+    #hud { width: 240px; }
+    section { position: fixed; left: 12px; top: 8px; width: 200px; }
+    .hud { display: flex; align-items: flex-start; box-sizing: border-box; padding: 4px; gap: 6px; font: 20px/1.5 sans-serif; color: gold; }
+    .hud > article { width: 32px; }
+    .hud span { position: relative; left: 2px; }
+  </style>`;
+  sheet.body.innerHTML = '<section id="hud" class="hud"><article><span>Go</span></article><article>HUD</article></section>';
+  inline.body.innerHTML = `<section id="hud" class="hud" style="width:240px;position:fixed;left:12px;top:8px;display:flex;align-items:flex-start;box-sizing:border-box;padding:4px;gap:6px;font:20px/1.5 sans-serif;color:gold"><article style="width:32px"><span style="position:relative;left:2px">Go</span></article><article style="width:32px">HUD</article></section>`;
+  assert.deepEqual(sheet.body.querySelectorAll('*').map(bounds), inline.body.querySelectorAll('*').map(bounds));
+  assert.deepEqual(bounds(sheet.querySelector('#hud')), [12, 8, 240, 38]);
+  const text = sheet.querySelector('span');
+  assert.deepEqual(bounds(text), [18, 12, 32, 30]);
+  const computed = getComputedStyle(text);
+  assert.deepEqual([computed.font, computed.fontSize, computed['font-size'], computed.getPropertyValue('color')], ['20px/1.5 sans-serif', '20px', '20px', 'gold']);
+  assert.equal(computed.letterSpacing, '');
+  assert.equal(text.style.color, '');
+  assert.throws(() => { computed.color = 'red'; }, { name: 'NoModificationAllowedError' });
+  assert.throws(() => computed.removeProperty('color'), { name: 'NoModificationAllowedError' });
+  assert.throws(() => getComputedStyle(null), TypeError);
+});
+
+test('matching specificity, importance, shorthand order and sheet order decide the cascade', () => {
+  const { document } = page();
+  document.head.innerHTML = `<style>
+    #missing, button { width: 1px; }
+    .item { width: 2px; color: red; }
+    button[data-kind="a + b,c"]:first-child { width: 3px; }
+    :where(#item) { width: 4px; }
+    :is(#missing, .item) { width: 5px; }
+    #item { width: 6px; height: 20px !important; height: 1px; padding-left: 1px; }
+    @import 'ignored.css';
+    @media (min-width: 0px) { #item { color: purple !important; } }
+    #item:unsupported { color: orange !important; }
+  </style><style>#item { height: 24px !important; } .item { color: blue; }</style>`;
+  document.body.innerHTML = '<button id="item" class="item" data-kind="a + b,c"></button>';
+  const button = document.body.firstElementChild;
+  const values = () => {
+    const { width, height, paddingLeft, color } = getComputedStyle(button);
+    return [width, height, paddingLeft, color];
+  };
+  assert.deepEqual(values(), ['6px', '24px', '1px', 'purple']);
+  button.style.cssText = 'width: 10px; height: 30px; padding: 3px; color: green !important; color: red';
+  assert.deepEqual(values(), ['10px', '24px', '3px', 'green']);
+  button.style.setProperty('height', '32px', 'important');
+  assert.deepEqual(values(), ['10px', '32px', '3px', 'green']);
+  button.removeAttribute('style');
+  document.head.lastElementChild.remove();
+  button.id = 'other';
+  assert.deepEqual(values(), ['5px', '', '', 'red']);
+  button.className = '';
+  assert.deepEqual(values(), ['3px', '', '', '']);
+});
+
+test('only connected stylesheet sources apply, and edits show up in the next style and layout pass', () => {
+  const { document } = page();
+  document.head.innerHTML = '<link rel="stylesheet" href="hud.css"><style></style>';
+  document.body.innerHTML = '<main><canvas></canvas></main>';
+  const [link, style] = document.head.children;
+  const canvas = document.querySelector('canvas');
+  assert.deepEqual(bounds(canvas), [0, 0, 200, 120]);
+  document.setLinkedStylesheet(link, 'main { display: none; color: red }');
+  assert.deepEqual(bounds(canvas), [0, 0, 0, 0]);
+  assert.equal(getComputedStyle(canvas).color, 'red');
+  style.textContent = 'main { display: block; color: navy }';
+  assert.deepEqual(bounds(canvas), [0, 0, 200, 120]);
+  assert.equal(getComputedStyle(canvas).color, 'navy');
+  style.remove();
+  link.setAttribute('href', 'other.css');
+  assert.equal(getComputedStyle(canvas).color, '');
+  document.setLinkedStylesheet(link, 'main { color: blue }');
+  assert.equal(getComputedStyle(canvas).color, 'blue');
+  link.remove();
+  assert.equal(getComputedStyle(canvas).color, '');
+});
+
+test('stylesheet media follows viewport changes for computed style, layout and hit testing', () => {
+  const { window, document } = page();
+  const router = new InputRouter(window, document);
+  document.head.innerHTML = `<style media="print">#hud { display: none !important; }</style>
+    <link rel="stylesheet" href="hud.css" media="screen and (min-width: 100px)">
+    <style>@media (min-width: 180px) {
+      @media print { #hud { display: none; } }
+      @media (max-height: 150px) { #hud { width: 80px; } }
+    }</style>`;
+  document.body.innerHTML = '<button id=hud></button>';
+  const hud = document.getElementById('hud');
+  const link = document.querySelector('link');
+  document.setLinkedStylesheet(link, '#hud { position: fixed; width: 40px; height: 20px; }');
+  assert.deepEqual(bounds(hud), [0, 0, 80, 20]);
+  assert.equal(router.hit(5, 5), hud);
+  window.innerWidth = 150;
+  assert.deepEqual(bounds(hud), [0, 0, 40, 20]);
+  assert.equal(getComputedStyle(hud).position, 'fixed');
+  window.innerWidth = 90;
+  assert.equal(getComputedStyle(hud).position, '');
+  assert.equal(link.media, 'screen and (min-width: 100px)');
+  link.media = '';
+  assert.equal(link.getAttribute('media'), '');
+  assert.deepEqual(bounds(hud), [0, 0, 40, 20]);
+  const style = document.querySelector('style');
+  assert.equal(style.media, 'print');
+  style.media = 'all';
+  assert.equal(style.getAttribute('media'), 'all');
+  assert.deepEqual(bounds(hud), [0, 0, 0, 0]);
+  assert.notEqual(router.hit(5, 5), hud);
+});
 
 test('innerHTML creates editable text and element nodes with inert script content', () => {
   const { document } = page();

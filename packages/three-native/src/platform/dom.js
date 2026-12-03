@@ -4,9 +4,10 @@ import { DOM_METHODS, EVENT_HANDLERS, CSS_PROPERTIES } from './dom-methods.js';
 import { DOMRect } from './geometry.js';
 import { platformError } from './errors.js';
 import { queueAttribute, queueCharacterData, queueChildList } from './observers.js';
-import { CanvasRenderingContext2D, CONTEXT_2D, CONTEXT_GPU, FontFaceSet, RESIZE, webgpuContext } from './canvas2d.js';
+import { CanvasRenderingContext2D, CONTEXT_2D, CONTEXT_GPU, FontFaceSet, RESIZE, parseColor, parseFont, webgpuContext } from './canvas2d.js';
 import { parseMarkup, VOID } from './dom-markup.js';
 import { layoutOverlay, overlayHit, viewport } from './overlay-layout.js';
+import { evaluateMedia } from './media.js';
 
 const ATTRIBUTES = Symbol('attributes');
 const CHILDREN = Symbol('children');
@@ -18,6 +19,9 @@ const NAMESPACE = Symbol('namespace');
 const PREFIX = Symbol('prefix');
 const QUALIFIED = Symbol('qualifiedName');
 const WRITE_STYLE = Symbol('writeStyle');
+const ATTRIBUTE_CHANGED = Symbol('attributeChanged');
+const RESET_SELECTION = Symbol('resetSelection');
+const SELECTED = Symbol('selected');
 const HTML_NAMESPACE = 'http://www.w3.org/1999/xhtml';
 const SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
 const XLINK_NAMESPACE = 'http://www.w3.org/1999/xlink';
@@ -93,50 +97,92 @@ export class DOMTokenList {
 // hyphenated, reads '' while unset; other names are plain expandos. Nothing checks that a value is valid CSS.
 const DECLARATIONS = Symbol('declarations');
 const OWNER = Symbol('owner');
+const READ_ONLY = Symbol('readOnly');
+const CHECK_WRITABLE = Symbol('checkWritable');
 const cssName = key => key === 'cssFloat' ? 'float' : key.startsWith('-') ? key : kebab(key).replace(/^webkit-/, '-webkit-');
+const propertyName = name => name.startsWith('--') ? name : name.toLowerCase();
+const cssStringsOrComments = /"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\/\*[\s\S]*?(?:\*\/|$)/g;
+const withoutComments = text => text.replace(cssStringsOrComments, token => token.startsWith('/*') ? '' : token);
+
+function* cssDelimiters(text, delimiters) {
+  let quote = '', parentheses = 0, brackets = 0;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (char === '\\') i++;
+    else if (quote) { if (char === quote) quote = ''; }
+    else if (char === '"' || char === "'") quote = char;
+    else if (char === '(') parentheses++;
+    else if (char === ')' && parentheses) parentheses--;
+    else if (char === '[') brackets++;
+    else if (char === ']' && brackets) brackets--;
+    else if (!parentheses && !brackets && delimiters.test(char)) yield i;
+  }
+}
+
+function* declarationList(text) {
+  text = withoutComments(String(text));
+  let start = 0;
+  for (const end of [...cssDelimiters(text, /;/), text.length]) {
+    const declaration = text.slice(start, end);
+    start = end + 1;
+    const colon = declaration.indexOf(':');
+    const name = declaration.slice(0, colon).trim();
+    if (colon <= 0 || !/^(?:--[\w-]+|-?[a-z][\w-]*)$/i.test(name)) continue;
+    const raw = declaration.slice(colon + 1).trim();
+    const important = /\s*!\s*important$/i.exec(raw);
+    const value = important ? raw.slice(0, important.index) : raw;
+    if (value) yield [propertyName(name), { value, priority: important ? 'important' : '' }];
+  }
+}
+
 export class CSSStyleDeclaration {
-  constructor(element = null) {
-    this[DECLARATIONS] = new Map();
+  constructor(element = null, declarations = new Map(), readOnly = false) {
+    this[DECLARATIONS] = declarations;
     this[OWNER] = element;
+    this[READ_ONLY] = readOnly;
     return new Proxy(this, {
-      get: (target, key, receiver) => typeof key === 'string' && !(key in target) && CSS_PROPERTIES.has(key)
+      get: (target, key, receiver) => typeof key === 'string' && !(key in target) && (CSS_PROPERTIES.has(key) || target[DECLARATIONS].has(cssName(key)))
         ? target.getPropertyValue(cssName(key)) : Reflect.get(target, key, receiver),
       set: (target, key, value, receiver) => {
-        if (typeof key !== 'string' || key in target || !CSS_PROPERTIES.has(key)) return Reflect.set(target, key, value, receiver);
+        if (typeof key !== 'string' || key in target || !(CSS_PROPERTIES.has(key) || target[DECLARATIONS].has(cssName(key)))) return Reflect.set(target, key, value, receiver);
         target.setProperty(cssName(key), value);
         return true;
       },
       has: (target, key) => (typeof key === 'string' && CSS_PROPERTIES.has(key)) || key in target,
     });
   }
+  [CHECK_WRITABLE]() {
+    if (this[READ_ONLY]) throw platformError("The computed style is read-only.", 'NoModificationAllowedError');
+  }
   // Writes the declaration's text to the owner's style attribute.
   [REFLECT_STYLE]() { this[OWNER]?.[WRITE_STYLE](this.cssText); }
   // Replaces the declarations with those parsed from `text`, without touching the attribute.
   [STYLE](text) {
     this[DECLARATIONS].clear();
-    for (const declaration of String(text).split(';')) {
-      const colon = declaration.indexOf(':');
-      if (colon <= 0) continue;
-      const value = declaration.slice(colon + 1).trim();
-      const important = /\s*!\s*important$/i.exec(value);
-      const name = declaration.slice(0, colon).trim();
-      if (value) this[DECLARATIONS].set(name.startsWith('--') ? name : name.toLowerCase(), { value: important ? value.slice(0, important.index) : value, priority: important ? 'important' : '' });
+    for (const [name, declaration] of declarationList(text)) {
+      if (!declaration.priority && this[DECLARATIONS].get(name)?.priority) continue;
+      this[DECLARATIONS].delete(name);
+      this[DECLARATIONS].set(name, declaration);
     }
   }
   setProperty(name, value, priority = '') {
+    this[CHECK_WRITABLE]();
     name = String(name);
     if (value === null || value === '') return void this.removeProperty(name);
     const custom = name.startsWith('--');
     const text = String(value);
     const normalized = custom ? text : text.trim();
     if (!normalized) return;
-    this[DECLARATIONS].set(custom ? name : name.toLowerCase(), { value: normalized, priority: priority === 'important' ? 'important' : '' });
+    const key = propertyName(name);
+    this[DECLARATIONS].delete(key);
+    this[DECLARATIONS].set(key, { value: normalized, priority: priority === 'important' ? 'important' : '' });
     this[REFLECT_STYLE]();
   }
-  getPropertyValue(name) { return this[DECLARATIONS].get(String(name).startsWith('--') ? String(name) : String(name).toLowerCase())?.value ?? ''; }
-  getPropertyPriority(name) { return this[DECLARATIONS].get(String(name).startsWith('--') ? String(name) : String(name).toLowerCase())?.priority ?? ''; }
+  getPropertyValue(name) { return this[DECLARATIONS].get(propertyName(String(name)))?.value ?? ''; }
+  getPropertyPriority(name) { return this[DECLARATIONS].get(propertyName(String(name)))?.priority ?? ''; }
   removeProperty(name) {
-    const key = String(name).startsWith('--') ? String(name) : String(name).toLowerCase();
+    this[CHECK_WRITABLE]();
+    const key = propertyName(String(name));
     const value = this.getPropertyValue(key);
     if (this[DECLARATIONS].delete(key)) this[REFLECT_STYLE]();
     return value;
@@ -147,6 +193,7 @@ export class CSSStyleDeclaration {
     return [...this[DECLARATIONS]].map(([name, { value, priority }]) => `${name}: ${value}${priority ? ' !important' : ''};`).join(' ');
   }
   set cssText(text) {
+    this[CHECK_WRITABLE]();
     this[STYLE](text);
     this[REFLECT_STYLE]();
   }
@@ -155,11 +202,14 @@ export class CSSStyleDeclaration {
 // Selectors: compound selectors of type, universal, id, class, attribute and a few pseudo-classes, joined by the
 // descendant, child and sibling combinators, in comma-separated lists. Each list compiles once and is cached.
 const selectorCache = new Map();
+const compareSpecificity = (a, b) => (a[0] - b[0]) || (a[1] - b[1]) || (a[2] - b[2]) || (a[3] - b[3]);
+const addSpecificity = (a, b) => a.map((count, index) => count + b[index]);
 function invalidSelector(selector) {
   return platformError(`Failed to execute 'querySelector' on 'Document': '${selector}' is not a valid selector.`, 'SyntaxError');
 }
 function parseCompound(text, selector) {
   const tests = [];
+  let specificity = [0, 0, 0, 0];
   const pattern = /^(?:(\*|[a-zA-Z][\w-]*)|#([\w-]+)|\.([\w-]+)|\[\s*([\w:-]+)\s*(?:([~|^$*]?=)\s*(?:"([^"]*)"|'([^']*)'|([\w-]+))\s*(i)?\s*)?\]|:(not|is|where)\(([^()]*)\)|:([\w-]+))/;
   let rest = text;
   while (rest) {
@@ -167,10 +217,19 @@ function parseCompound(text, selector) {
     if (!match) throw invalidSelector(selector);
     rest = rest.slice(match[0].length);
     const [, tag, id, className, attribute, operator, double, single, bare, insensitive, functional, argument, pseudo] = match;
-    if (tag && tag !== '*') tests.push(element => element[NAMESPACE] === HTML_NAMESPACE ? element.localName.toLowerCase() === tag.toLowerCase() : element.localName === tag);
-    else if (id) tests.push(element => element.id === id);
-    else if (className) tests.push(element => element.classList.contains(className));
-    else if (attribute) {
+    if (tag) {
+      if (rest.length + match[0].length !== text.length) throw invalidSelector(selector);
+      if (tag === '*') continue;
+      specificity[3]++;
+      tests.push(element => element[NAMESPACE] === HTML_NAMESPACE ? element.localName.toLowerCase() === tag.toLowerCase() : element.localName === tag);
+    } else if (id) {
+      specificity[1]++;
+      tests.push(element => element.id === id);
+    } else if (className) {
+      specificity[2]++;
+      tests.push(element => element.classList.contains(className));
+    } else if (attribute) {
+      specificity[2]++;
       const expected = double ?? single ?? bare;
       const fold = value => insensitive ? value.toLowerCase() : value;
       const want = expected === undefined ? undefined : fold(expected);
@@ -190,33 +249,47 @@ function parseCompound(text, selector) {
       });
     } else if (functional) {
       const inner = compile(argument);
-      tests.push(functional === 'not' ? element => !inner(element) : inner);
+      if (functional !== 'where') specificity = addSpecificity(specificity, inner.specificity);
+      tests.push(functional === 'not' ? element => !inner.test(element) : inner.test);
     } else {
       const test = {
+        __proto__: null,
         'first-child': element => element.previousElementSibling === null,
         'last-child': element => element.nextElementSibling === null,
         'only-child': element => !element.previousElementSibling && !element.nextElementSibling,
         root: element => element.ownerDocument?.documentElement === element,
         empty: element => element.childNodes.length === 0,
         focus: element => element.ownerDocument?.activeElement === element,
-        checked: element => element.hasAttribute('checked'),
+        checked: element => element instanceof HTMLOptionElement ? element.selected : element.hasAttribute('checked'),
         disabled: element => element.hasAttribute('disabled'),
         enabled: element => !element.hasAttribute('disabled'),
       }[pseudo];
       if (!test) throw invalidSelector(selector);
+      specificity[2]++;
       tests.push(test);
     }
   }
-  return element => tests.every(test => test(element));
+  return { test: element => tests.every(test => test(element)), specificity };
 }
 function compileComplex(text, selector) {
-  const parts = text.trim().split(/\s*([>+~])\s*|\s+/).filter(part => part !== undefined && part !== '');
-  if (!parts.length || /[>+~]/.test(parts[0]) || /[>+~]/.test(parts.at(-1))) throw invalidSelector(selector);
+  const parts = [];
+  let start = 0;
+  for (const end of [...cssDelimiters(text, /[\s>+~]/), text.length]) {
+    if (end > start) parts.push(text.slice(start, end));
+    if (/^[>+~]$/.test(text[end])) parts.push(text[end]);
+    start = end + 1;
+  }
+  const isCombinator = part => /^[>+~]$/.test(part);
+  if (!parts.length || parts.some((part, i) => isCombinator(part)
+    && (i === 0 || i === parts.length - 1 || isCombinator(parts[i - 1])))) throw invalidSelector(selector);
   const steps = [];
+  let specificity = [0, 0, 0, 0];
   for (let i = parts.length - 1; i >= 0; i--) {
-    if (/^[>+~]$/.test(parts[i])) continue;
-    const combinator = i > 0 && /^[>+~]$/.test(parts[i - 1]) ? parts[i - 1] : ' ';
-    steps.push({ test: parseCompound(parts[i], selector), combinator });
+    if (isCombinator(parts[i])) continue;
+    const combinator = i > 0 && isCombinator(parts[i - 1]) ? parts[i - 1] : ' ';
+    const compound = parseCompound(parts[i], selector);
+    specificity = addSpecificity(specificity, compound.specificity);
+    steps.push({ test: compound.test, combinator });
   }
   const match = (element, index) => {
     if (!steps[index].test(element)) return false;
@@ -231,14 +304,24 @@ function compileComplex(text, selector) {
     for (let ancestor = element.parentElement; ancestor; ancestor = ancestor.parentElement) if (match(ancestor, index + 1)) return true;
     return false;
   };
-  return element => match(element, 0);
+  return { test: element => match(element, 0), specificity };
 }
 function compile(selector) {
   selector = String(selector);
   let compiled = selectorCache.get(selector);
   if (!compiled) {
-    const alternatives = selector.split(',').map(part => compileComplex(part, selector));
-    compiled = element => alternatives.some(test => test(element));
+    const alternatives = [];
+    let start = 0;
+    for (const end of [...cssDelimiters(selector, /,/), selector.length]) {
+      alternatives.push(compileComplex(selector.slice(start, end), selector));
+      start = end + 1;
+    }
+    alternatives.sort((a, b) => compareSpecificity(b.specificity, a.specificity));
+    compiled = {
+      test: element => alternatives.some(({ test }) => test(element)),
+      matchingSpecificity: element => alternatives.find(({ test }) => test(element))?.specificity,
+      specificity: alternatives[0].specificity,
+    };
     if (selectorCache.size > 1000) selectorCache.clear();
     selectorCache.set(selector, compiled);
   }
@@ -251,6 +334,163 @@ function* descendants(root) {
   }
 }
 
+const LINKED_SHEETS = Symbol('linkedSheets');
+const parsedSheets = new WeakMap();
+const INLINE_SPECIFICITY = [1, 0, 0, 0];
+const INHERITED = new Set(['color', 'font', 'line-height', 'visibility', 'pointer-events', 'text-align', 'white-space', 'letter-spacing', 'cursor']);
+const isInherited = name => INHERITED.has(name) || name.startsWith('font-') || name.startsWith('--');
+export const isStylesheetLink = node => node.localName === 'link'
+  && (node.getAttribute('rel') ?? '').toLowerCase().split(/\s+/).includes('stylesheet');
+
+function parseStylesheet(text, media = []) {
+  const rules = [];
+  let start = 0, body = 0, depth = 0;
+  for (const end of cssDelimiters(text, /[{};]/)) {
+    if (text[end] === '{') {
+      if (depth++ === 0) body = end + 1;
+    } else if (text[end] === '}') {
+      if (depth > 0 && --depth === 0) {
+        const selector = text.slice(start, body - 1).trim();
+        const contents = text.slice(body, end);
+        const query = /^@media\b\s*(.+)$/is.exec(selector)?.[1];
+        if (query) {
+          for (const rule of parseStylesheet(contents, [...media, query])) rules.push(rule);
+        } else if (selector && !selector.startsWith('@')) {
+          let matchingSpecificity;
+          try { ({ matchingSpecificity } = compile(selector)); }
+          catch (error) { if (error.name !== 'SyntaxError') throw error; }
+          if (matchingSpecificity) rules.push({ matchingSpecificity, media, declarations: [...expandedDeclarations(declarationList(contents))] });
+        }
+      }
+      if (depth === 0) start = end + 1;
+    } else if (depth === 0) start = end + 1;
+  }
+  return rules;
+}
+
+function* styleRules(document) {
+  const view = document.defaultView;
+  const env = { width: view?.innerWidth ?? 0, height: view?.innerHeight ?? 0, ratio: view?.devicePixelRatio ?? 1 };
+  const matches = query => evaluateMedia(query, env, logOnce);
+  for (const node of descendants(document)) {
+    let text;
+    if (node.localName === 'style') text = node.textContent;
+    else if (isStylesheetLink(node)) {
+      const sheet = document[LINKED_SHEETS].get(node);
+      if (sheet && sheet.href === node.getAttribute('href')) text = sheet.text;
+    }
+    if (!text) continue;
+    const media = node.getAttribute('media')?.trim();
+    if (media && !matches(media)) continue;
+    let sheet = parsedSheets.get(node);
+    if (sheet?.text !== text) {
+      sheet = { text, rules: parseStylesheet(withoutComments(text)) };
+      parsedSheets.set(node, sheet);
+    }
+    for (const rule of sheet.rules) if (rule.media.every(matches)) yield rule;
+  }
+}
+
+const EDGES = ['top', 'right', 'bottom', 'left'];
+const FONT_PROPERTIES = ['font-size', 'font-family', 'font-weight', 'font-style', 'font-variant', 'font-stretch', 'line-height'];
+const wideKeyword = value => /^(inherit|unset|initial)$/i.test(value);
+function edgeValues(tokens) {
+  const [top, right = top, bottom = top, left = right] = tokens;
+  return [top, right, bottom, left];
+}
+function shorthandFields(name, value) {
+  if (name === 'font') {
+    const font = parseFont(value);
+    if (!font) return wideKeyword(value) ? FONT_PROPERTIES.map(property => [property, value]) : [];
+    return Object.entries({
+      'font-size': value.match(/(?:^|\s)([\d.]+(?:%|em))(?=\s|\/)/i)?.[1] ?? `${font.size}px`,
+      'font-family': font.families.map(({ name, quoted }) => quoted ? JSON.stringify(name) : name).join(', '),
+      'font-weight': font.weight === 400 ? 'normal' : font.weight === 700 ? 'bold' : String(font.weight),
+      'font-style': font.style,
+      'font-variant': font.variant,
+      'font-stretch': font.stretch,
+      'line-height': value.match(/^[^"']*?\/\s*(\S+)/)?.[1] ?? 'normal',
+    });
+  }
+  if (name === 'padding' || name === 'inset' || name === 'border-width') {
+    return edgeValues(value.split(/\s+/)).map((part, i) => [
+      name === 'padding' ? `padding-${EDGES[i]}` : name === 'border-width' ? `border-${EDGES[i]}-width` : EDGES[i], part,
+    ]);
+  }
+  if (name === 'gap') {
+    const [row, column = row] = value.split(/\s+/);
+    return [['row-gap', row], ['column-gap', column]];
+  }
+  if (name === 'background') return [['background-color', value]];
+  if (name === 'border') {
+    const tokens = value.match(/(?:\([^)]*\)|[^\s(])+/g) ?? [];
+    const wide = wideKeyword(value);
+    const width = wide ? value : tokens.find(token => /^(-?[\d.]+(?:px|%|vw|vh)|0)$/.test(token)) ?? '0';
+    return [
+      ...EDGES.map(edge => [`border-${edge}-width`, width]),
+      ['border-style', wide ? value : tokens.find(token => /^(none|hidden|solid)$/i.test(token)) ?? 'none'],
+      ['border-color', wide ? value : tokens.find(token => parseColor(token)) ?? 'currentcolor'],
+    ];
+  }
+  return [];
+}
+
+function* expandedDeclarations(declarations) {
+  for (const [name, declaration] of declarations) {
+    yield [name, declaration];
+    for (const [property, value] of shorthandFields(name, declaration.value)) yield [property, { value, priority: declaration.priority }];
+  }
+}
+
+export function createStyleResolver(document) {
+  const rules = document ? [...styleRules(document)] : [];
+  const styles = new Map();
+  function resolve(element) {
+    if (styles.has(element)) return styles.get(element);
+    const winners = new Map();
+    function apply(declarations, specificity) {
+      for (const [name, { value, priority }] of declarations) {
+        const previous = winners.get(name);
+        if (previous && (priority < previous.priority || (priority === previous.priority
+          && compareSpecificity(specificity, previous.specificity) < 0))) continue;
+        winners.set(name, { value, priority, specificity });
+      }
+    }
+    if (element.isConnected) for (const rule of rules) {
+      const specificity = rule.matchingSpecificity(element);
+      if (specificity) apply(rule.declarations, specificity);
+    }
+    if (element[STYLE]) apply(expandedDeclarations(element[STYLE][DECLARATIONS]), INLINE_SPECIFICITY);
+    const parent = element.parentElement && resolve(element.parentElement)[DECLARATIONS];
+    const declarations = new Map();
+    for (const [name, declaration] of parent ?? []) if (isInherited(name)) declarations.set(name, declaration);
+    for (const [name, { value }] of winners) {
+      const keyword = value.toLowerCase();
+      if (keyword === 'inherit' || (keyword === 'unset' && isInherited(name)) || (keyword === 'currentcolor' && name === 'color')) {
+        if (parent?.has(name)) declarations.set(name, parent.get(name));
+      } else if (keyword === 'initial' || keyword === 'unset') declarations.delete(name);
+      else declarations.set(name, { value, priority: '' });
+    }
+    const fontSize = declarations.get('font-size')?.value ?? '';
+    const relativeSize = /^(\d*\.?\d+)(%|em)$/i.exec(fontSize);
+    if (relativeSize) {
+      const inheritedSize = Number.parseFloat(parent?.get('font-size')?.value);
+      const parentSize = Number.isFinite(inheritedSize) ? inheritedSize : 16;
+      const value = `${parentSize * Number(relativeSize[1]) / (relativeSize[2] === '%' ? 100 : 1)}px`;
+      declarations.set('font-size', { value, priority: '' });
+    }
+    const style = new CSSStyleDeclaration(null, declarations, true);
+    styles.set(element, style);
+    return style;
+  }
+  return resolve;
+}
+
+export function getComputedStyle(element) {
+  if (!(element instanceof Element)) throw new TypeError("Failed to execute 'getComputedStyle': parameter 1 is not an Element.");
+  return createStyleResolver(element.ownerDocument)(element);
+}
+
 // DOM's insert, remove and replace steps. A fragment moves its children in order, leaves itself empty, and queues one
 // record on itself and one on the parent; every other move queues a removal and an insertion. The records name the
 // added and removed nodes with the siblings they sat between, as Edge queues them.
@@ -260,6 +500,11 @@ function convertNodes(parent, items) {
   const fragment = parent.ownerDocument.createDocumentFragment();
   for (const item of items) fragment.appendChild(item instanceof Node ? item : parent.ownerDocument.createTextNode(String(item)));
   return fragment;
+}
+function resetOptionList(parent, nodes) {
+  if (!nodes.some(node => node.nodeType === 1)) return;
+  const context = optionContext(parent);
+  if (context && optionsUnder(nodes, context.group).next().value) context.select[RESET_SELECTION]();
 }
 function detach(node) {
   const parent = node.parentNode;
@@ -276,7 +521,10 @@ function detach(node) {
 }
 function removeNode(node) {
   const removed = detach(node);
-  if (removed) queueChildList(removed.parent, [], [node], removed.previous, removed.next);
+  if (removed) {
+    resetOptionList(removed.parent, [node]);
+    queueChildList(removed.parent, [], [node], removed.previous, removed.next);
+  }
 }
 function insertNode(parent, node, reference) {
   const nodes = node.nodeType === 11 ? [...node[CHILDREN]] : [node];
@@ -293,6 +541,7 @@ function insertNode(parent, node, reference) {
     parent[CHILDREN].splice(index, 0, child);
     child.parentNode = parent;
   }
+  resetOptionList(parent, nodes);
   queueChildList(parent, nodes, [], previous, reference ?? null);
 }
 function replaceNode(parent, old, node) {
@@ -311,6 +560,7 @@ function replaceNode(parent, old, node) {
     parent[CHILDREN].splice(index, 0, child);
     child.parentNode = parent;
   }
+  resetOptionList(parent, [old, ...nodes]);
   queueChildList(parent, nodes, [old], previous, reference ?? null);
 }
 function replaceAll(parent, node) {
@@ -328,6 +578,7 @@ function replaceAll(parent, node) {
     parent[CHILDREN].push(child);
     child.parentNode = parent;
   }
+  resetOptionList(parent, [...removed, ...added]);
 }
 
 export class Node extends EventTarget {
@@ -390,6 +641,7 @@ export class Node extends EventTarget {
     this[CHILDREN].splice(index, 1);
     node.parentNode = null;
     this.ownerDocument?.[INPUT]?.removed(node);
+    resetOptionList(this, [node]);
     queueChildList(this, [], [node], previous, next);
     return node;
   }
@@ -442,6 +694,7 @@ export class DocumentFragment extends Node {
 }
 
 const escapeText = text => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const serializeChildren = node => node[CHILDREN].map(child => child.nodeType === 3 ? escapeText(child.data) : child.outerHTML).join('');
 const FOCUSABLE = new Set(['a', 'button', 'input', 'select', 'textarea', 'iframe']);
 
 // Attributes as Edge keeps them: one per namespace and local name, with the prefix and qualified name it was given.
@@ -454,6 +707,7 @@ function setAttributeValue(element, namespace, prefix, localName, qualifiedName,
   attributes.set(key, { namespace: namespace ?? null, prefix: prefix ?? null, localName, qualifiedName, value: String(value) });
   if (namespace === null && localName === 'style' && parseStyle) element.style[STYLE](value);
   if (namespace === null && (localName === 'width' || localName === 'height')) element[CONTEXT_2D]?.[RESIZE]();
+  if (namespace === null) element[ATTRIBUTE_CHANGED]?.(localName, !!old, true);
   queueAttribute(element, localName, namespace ?? null, old ? old.value : null);
 }
 function removeAttributeValue(element, namespace, localName) {
@@ -464,6 +718,7 @@ function removeAttributeValue(element, namespace, localName) {
   attributes.delete(key);
   if (namespace === null && localName === 'style') element.style[STYLE]('');
   if (namespace === null && (localName === 'width' || localName === 'height')) element[CONTEXT_2D]?.[RESIZE]();
+  if (namespace === null) element[ATTRIBUTE_CHANGED]?.(localName, true, false);
   queueAttribute(element, localName, namespace ?? null, old.value);
 }
 // DOM's "validate and extract" for setAttributeNS, with Edge's NamespaceError for each invalid prefix.
@@ -579,19 +834,19 @@ export class Element extends Node {
         ? { value: this.getAttribute(`data-${kebab(key)}`), writable: true, enumerable: true, configurable: true } : undefined,
     });
   }
-  matches(selector) { return compile(selector)(this); }
+  matches(selector) { return compile(selector).test(this); }
   closest(selector) {
-    const test = compile(selector);
+    const { test } = compile(selector);
     for (let element = this; element; element = element.parentElement) if (test(element)) return element;
     return null;
   }
   querySelector(selector) {
-    const test = compile(selector);
+    const { test } = compile(selector);
     for (const element of descendants(this)) if (test(element)) return element;
     return null;
   }
   querySelectorAll(selector) {
-    const test = compile(selector);
+    const { test } = compile(selector);
     return [...descendants(this)].filter(test);
   }
   getElementsByClassName(names) {
@@ -603,7 +858,7 @@ export class Element extends Node {
     return [...descendants(this)].filter(element => name === '*' || element.localName === name);
   }
   get innerHTML() {
-    return this[CHILDREN].map(child => child.nodeType === 3 ? escapeText(child.data) : child.outerHTML).join('');
+    return serializeChildren(this);
   }
   set innerHTML(value) {
     replaceAll(this, parseMarkup(this.ownerDocument, String(value ?? '')));
@@ -617,11 +872,12 @@ export class Element extends Node {
   set innerText(value) { this.textContent = value; }
   getBoundingClientRect() {
     if (!this.isConnected) return new DOMRect();
-    const box = layoutOverlay(this.ownerDocument).boxes.get(this);
+    const styleFor = createStyleResolver(this.ownerDocument);
+    const box = layoutOverlay(this.ownerDocument, styleFor).boxes.get(this);
     if (box) return new DOMRect(box.x, box.y, box.width, box.height);
     if (!['canvas', 'body', 'html'].includes(this.localName)) return new DOMRect();
     for (let element = this; element; element = element.parentElement) {
-      if (element.hidden || element.style.display === 'none') return new DOMRect();
+      if (element.hidden || styleFor(element).display === 'none') return new DOMRect();
     }
     const { width, height } = viewport(this.ownerDocument);
     return new DOMRect(0, 0, width, height);
@@ -696,6 +952,244 @@ export class HTMLInputElement extends DisableableElement {
 }
 export class HTMLTextAreaElement extends HTMLInputElement {}
 
+export class HTMLTemplateElement extends HTMLElement {
+  #content = this.ownerDocument.createDocumentFragment();
+  get content() { return this.#content; }
+  get innerHTML() { return serializeChildren(this.#content); }
+  set innerHTML(value) { replaceAll(this.#content, parseMarkup(this.ownerDocument, String(value ?? ''))); }
+  cloneNode(deep = false) {
+    const copy = super.cloneNode(deep);
+    if (deep) for (const child of this.#content.childNodes) copy.content.append(child.cloneNode(true));
+    return copy;
+  }
+}
+
+export class HTMLOptGroupElement extends DisableableElement {
+  get label() { return this.getAttribute('label') ?? ''; }
+  set label(value) { this.setAttribute('label', value); }
+}
+
+const OPTION_BOUNDARIES = new Set(['datalist', 'hr', 'option', 'selectedcontent']);
+const stopsOptions = element => element.namespaceURI === HTML_NAMESPACE && OPTION_BOUNDARIES.has(element.localName);
+function optionContext(parent) {
+  let group = null;
+  for (let node = parent; node; node = node.parentElement) {
+    if (node instanceof HTMLSelectElement) return { select: node, group };
+    if (stopsOptions(node)) break;
+    if (node instanceof HTMLOptGroupElement) {
+      if (group) break;
+      group = node;
+    }
+  }
+  return null;
+}
+function* optionsUnder(nodes, group) {
+  for (const node of nodes) {
+    if (node instanceof HTMLOptionElement) yield node;
+    if (node.nodeType !== 1 || node instanceof HTMLSelectElement || stopsOptions(node)) continue;
+    if (node instanceof HTMLOptGroupElement && group) continue;
+    yield* optionsUnder(node.children, group || (node instanceof HTMLOptGroupElement && node));
+  }
+}
+const listOptions = select => [...optionsUnder(select.children, null)];
+const optionDisabled = option => option.disabled || !!optionContext(option.parentElement)?.group?.disabled;
+const namedOption = (options, name) => name === '' ? null
+  : options.find(option => option.id === name || option.getAttribute('name') === name) ?? null;
+
+export class HTMLOptionElement extends DisableableElement {
+  [SELECTED] = false;
+  #dirty = false;
+  get text() { return this.textContent.replace(/[\t\n\f\r ]+/g, ' ').replace(/^ | $/g, ''); }
+  set text(value) { this.textContent = String(value); }
+  get value() { return this.getAttribute('value') ?? this.text; }
+  set value(value) { this.setAttribute('value', value); }
+  get label() { return this.getAttribute('label') ?? this.text; }
+  set label(value) { this.setAttribute('label', value); }
+  get selected() { return this[SELECTED]; }
+  set selected(value) {
+    this.#dirty = true;
+    this.#updateSelected(!!value);
+  }
+  get defaultSelected() { return this.hasAttribute('selected'); }
+  set defaultSelected(value) { this.toggleAttribute('selected', !!value); }
+  get index() {
+    const select = optionContext(this.parentElement)?.select;
+    return select ? listOptions(select).indexOf(this) : 0;
+  }
+  get form() { return null; }
+  [ATTRIBUTE_CHANGED](name, had, has) {
+    if (had === has) return;
+    if (name === 'selected' && !this.#dirty) this.#updateSelected(has);
+    else if (name === 'selected' || name === 'disabled') optionContext(this.parentElement)?.select[RESET_SELECTION]();
+  }
+  #updateSelected(value) {
+    this[SELECTED] = value;
+    const select = optionContext(this.parentElement)?.select;
+    if (select && value && !select.multiple) {
+      for (const option of listOptions(select)) if (option !== this) option[SELECTED] = false;
+    }
+    select?.[RESET_SELECTION]();
+  }
+  cloneNode(deep = false) {
+    const copy = super.cloneNode(deep);
+    copy[SELECTED] = this[SELECTED];
+    copy.#dirty = this.#dirty;
+    return copy;
+  }
+}
+
+export function createOptionConstructor(document) {
+  function Option(text = '', value, defaultSelected = false, selected = false) {
+    if (!new.target) throw new TypeError("Failed to construct 'Option': Please use the 'new' operator.");
+    const option = document.createElement('option');
+    option.text = text;
+    if (value !== undefined) option.value = value;
+    option.defaultSelected = defaultSelected;
+    option[SELECTED] = !!selected;
+    return option;
+  }
+  Object.defineProperty(Option, 'prototype', { value: HTMLOptionElement.prototype, writable: false });
+  return Option;
+}
+
+const COLLECTION = Symbol('collection');
+const SELECT = Symbol('select');
+const SET_OPTION = Symbol('setOption');
+const MAX_OPTIONS = 100000;
+const isOptionIndex = key => /^(0|[1-9]\d*)$/.test(key) && Number(key) < 0xFFFFFFFF;
+export class HTMLCollection {
+  constructor(list) {
+    this[COLLECTION] = list;
+    return new Proxy(this, {
+      get: (target, key, receiver) => {
+        if (Reflect.has(target, key) || typeof key !== 'string') return Reflect.get(target, key, receiver);
+        return (isOptionIndex(key) ? target.item(key) : target.namedItem(key)) ?? undefined;
+      },
+      has: (target, key) => Reflect.has(target, key) || (typeof key === 'string' &&
+        (isOptionIndex(key) ? target.item(key) : target.namedItem(key)) !== null),
+      set: (target, key, value, receiver) => {
+        if (typeof key !== 'string' || !isOptionIndex(key) || !target[SET_OPTION]) {
+          return Reflect.set(target, key, value, receiver);
+        }
+        target[SET_OPTION](Number(key), value);
+        return true;
+      },
+    });
+  }
+  get length() { return this[COLLECTION]().length; }
+  item(index) { return this[COLLECTION]()[index >>> 0] ?? null; }
+  namedItem(name) { return namedOption(this[COLLECTION](), String(name)); }
+  [Symbol.iterator]() { return this[COLLECTION]()[Symbol.iterator](); }
+}
+
+export class HTMLOptionsCollection extends HTMLCollection {
+  constructor(select) {
+    super(() => listOptions(select));
+    this[SELECT] = select;
+  }
+  get length() { return super.length; }
+  set length(value) { this[SELECT].length = value; }
+  get selectedIndex() { return this[SELECT].selectedIndex; }
+  set selectedIndex(value) { this[SELECT].selectedIndex = value; }
+  [SET_OPTION](index, value) {
+    const select = this[SELECT];
+    if (value == null) { select.remove(index); return; }
+    if (!(value instanceof HTMLOptionElement)) throw new TypeError('The assigned value is not an HTMLOptionElement.');
+    const option = this.item(index);
+    if (option) {
+      if (option !== value) option.parentNode.replaceChild(value, option);
+    } else if (index < MAX_OPTIONS) {
+      if (index > this.length) this.length = index;
+      select.append(value);
+    }
+  }
+  add(element, before) { this[SELECT].add(element, before); }
+  remove(index) {
+    if (!arguments.length) throw new TypeError("Failed to execute 'remove' on 'HTMLOptionsCollection': 1 argument required.");
+    this[SELECT].remove(index);
+  }
+}
+
+export class HTMLSelectElement extends DisableableElement {
+  #options;
+  #selectedOptions;
+  get options() { return this.#options ??= new HTMLOptionsCollection(this); }
+  get selectedOptions() { return this.#selectedOptions ??= new HTMLCollection(() => listOptions(this).filter(option => option.selected)); }
+  get length() { return this.options.length; }
+  set length(value) {
+    const length = value >>> 0;
+    const options = listOptions(this);
+    if (length < options.length) {
+      for (let i = options.length - 1; i >= length; i--) options[i].remove();
+    } else if (length > options.length && length <= MAX_OPTIONS) {
+      const fragment = this.ownerDocument.createDocumentFragment();
+      for (let i = options.length; i < length; i++) fragment.append(this.ownerDocument.createElement('option'));
+      this.append(fragment);
+    }
+  }
+  get selectedIndex() { return listOptions(this).findIndex(option => option.selected); }
+  set selectedIndex(value) {
+    const index = value | 0;
+    this.#choose(options => options[index]);
+  }
+  get value() { return listOptions(this).find(option => option.selected)?.value ?? ''; }
+  set value(value) {
+    value = String(value);
+    this.#choose(options => options.find(option => option.value === value));
+  }
+  #choose(find) {
+    const options = listOptions(this);
+    const selected = find(options);
+    for (const option of options) option[SELECTED] = false;
+    if (selected) selected.selected = true;
+  }
+  get type() { return this.multiple ? 'select-multiple' : 'select-one'; }
+  get multiple() { return this.hasAttribute('multiple'); }
+  set multiple(value) { this.toggleAttribute('multiple', !!value); }
+  get size() {
+    const value = Number.parseInt(this.getAttribute('size'), 10);
+    return value > 0 && value <= 0xFFFFFFFF ? value : 0;
+  }
+  set size(value) { this.setAttribute('size', value >>> 0); }
+  focus() { if (!this.disabled) super.focus(); }
+  add(element, before = null) {
+    if (!(element instanceof HTMLOptionElement || element instanceof HTMLOptGroupElement)) {
+      throw new TypeError("Failed to execute 'add' on 'HTMLSelectElement': parameter 1 is not an option or optgroup.");
+    }
+    if (before instanceof Element) {
+      if (before === this || !this.contains(before)) throw platformError("Failed to execute 'add' on 'HTMLSelectElement': The reference element is not a descendant.", 'NotFoundError');
+    } else if (before !== null) {
+      before = this.item(before | 0);
+    }
+    if (element !== before) (before?.parentNode ?? this).insertBefore(element, before);
+  }
+  remove(index) {
+    if (!arguments.length) super.remove();
+    else this.item(index | 0)?.remove();
+  }
+  item(index) { return this.options.item(index); }
+  namedItem(name) { return this.options.namedItem(name); }
+  [ATTRIBUTE_CHANGED](name, had, has) {
+    if (name === 'multiple' && had && !has) {
+      const options = listOptions(this);
+      const first = options.findIndex(option => option.selected);
+      if (first >= 0) for (const option of options.slice(first + 1)) option[SELECTED] = false;
+    }
+    if ((name === 'multiple' && had !== has) || name === 'size') this[RESET_SELECTION]();
+  }
+  [RESET_SELECTION]() {
+    if (this.multiple) return;
+    const options = listOptions(this);
+    const last = options.findLastIndex(option => option.selected);
+    if (last < 0 && this.size <= 1) {
+      const first = options.find(option => !optionDisabled(option));
+      if (first) first[SELECTED] = true;
+    } else if (last >= 0) {
+      for (let i = 0; i < last; i++) options[i][SELECTED] = false;
+    }
+  }
+}
+
 const reflectSize = (name, fallback) => ({
   get() { const value = Number.parseInt(this.getAttribute(name), 10); return Number.isInteger(value) && value >= 0 ? value : fallback; },
   set(value) { this.setAttribute(name, String(value >>> 0)); },
@@ -719,15 +1213,39 @@ export class HTMLCanvasElement extends HTMLElement {
 }
 Object.defineProperties(HTMLCanvasElement.prototype, { width: reflectSize('width', 300), height: reflectSize('height', 150) });
 
+class StylesheetElement extends HTMLElement {
+  get media() { return this.getAttribute('media') ?? ''; }
+  set media(value) { this.setAttribute('media', value); }
+}
+export class HTMLStyleElement extends StylesheetElement {}
+
 // Element classes by tag name. images.js adds the image element.
+export class HTMLLinkElement extends StylesheetElement {
+  get href() {
+    const href = this.getAttribute('href');
+    if (href === null) return '';
+    return globalThis.URL.parse(href, this.ownerDocument.URL)?.href ?? href;
+  }
+  set href(value) { this.setAttribute('href', value); }
+  get rel() { return this.getAttribute('rel') ?? ''; }
+  set rel(value) { this.setAttribute('rel', value); }
+}
+
 export const ELEMENT_CLASSES = new Map([
   ['button', DisableableElement],
   ['canvas', HTMLCanvasElement],
   ['input', HTMLInputElement],
+  ['link', HTMLLinkElement],
+  ['optgroup', HTMLOptGroupElement],
+  ['option', HTMLOptionElement],
+  ['select', HTMLSelectElement],
+  ['style', HTMLStyleElement],
+  ['template', HTMLTemplateElement],
   ['textarea', HTMLTextAreaElement],
 ]);
 
 export class Document extends Node {
+  [LINKED_SHEETS] = new WeakMap();
   constructor(window) {
     super(null);
     this.ownerDocument = null;
@@ -750,7 +1268,12 @@ export class Document extends Node {
     this.activeNode = null;
   }
   get nodeType() { return 9; }
-  [OVERLAY_HIT](x, y) { return overlayHit(this, x, y); }
+  [OVERLAY_HIT](x, y) { return overlayHit(this, x, y, createStyleResolver(this)); }
+  setLinkedStylesheet(link, text) {
+    if (link.ownerDocument !== this || link.localName !== 'link') throw new TypeError('Expected a link element owned by this document.');
+    if (text === null) this[LINKED_SHEETS].delete(link);
+    else this[LINKED_SHEETS].set(link, { href: link.getAttribute('href'), text: String(text) });
+  }
   get nodeName() { return '#document'; }
   get documentElement() { return this.firstElementChild; }
   get head() { return this.documentElement?.children.find(child => child.localName === 'head') ?? null; }

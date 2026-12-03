@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CookieJar, Crypto, evaluateMedia, openWindow } from '../src/platform/window.js';
+import { CookieJar, Crypto, openWindow } from '../src/platform/window.js';
+import { evaluateMedia } from '../src/platform/media.js';
 
 test('cookies keep Edge 157 order, attributes and serialization', () => {
   let now = 1_000_000;
@@ -52,6 +53,23 @@ test('matchMedia answers boolean and range forms as Edge 157 does at 1280x720', 
   for (const [query, matches] of Object.entries(expected)) assert.equal(evaluateMedia(query, env), matches, query);
 });
 
+test('media conditions can be joined with or, including in a parenthesized group', () => {
+  const env = { width: 1280, height: 720, ratio: 1 };
+  assert.equal(evaluateMedia('(min-width: 2000px) or (min-height: 700px)', env), true);
+  assert.equal(evaluateMedia('screen and ((min-width: 1000px) or (min-height: 1000px))', env), true);
+  assert.equal(evaluateMedia('(min-width: 2000px) or (min-height: 1000px)', env), false);
+  assert.equal(evaluateMedia('(width) or (height) and (color)', env), false);
+  assert.equal(evaluateMedia('(width) or', env), false);
+  assert.equal(evaluateMedia('print or (width)', env), false);
+});
+
+test('media orientation treats square and taller viewports as portrait', () => {
+  for (const [width, height, portrait] of [[100, 100, true], [100, 101, true], [101, 100, false]]) {
+    assert.equal(evaluateMedia('(orientation: portrait)', { width, height }), portrait);
+    assert.equal(evaluateMedia('(orientation: landscape)', { width, height }), !portrait);
+  }
+});
+
 test('window.open sends http and https URLs to the default browser and returns null', () => {
   const opened = [];
   const logged = [];
@@ -63,7 +81,7 @@ test('window.open sends http and https URLs to the default browser and returns n
 });
 
 test('MediaQueryList.media serializes as Edge 157 does', async () => {
-  const { serializeMedia } = await import('../src/platform/window.js');
+  const { serializeMedia } = await import('../src/platform/media.js');
   const expected = {
     '(MIN-WIDTH:100PX)': '(min-width: 100px)', '(min-width:100px) and (max-width : 200px)': '(min-width: 100px) and (max-width: 200px)',
     'screen  and (orientation:landscape)': 'screen and (orientation: landscape)', '(min-aspect-ratio: 3/2)': '(min-aspect-ratio: 3 / 2)',

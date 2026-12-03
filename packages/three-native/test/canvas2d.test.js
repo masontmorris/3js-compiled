@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { CanvasGradient, FontFace, FontFaceSet, FontFaceSetLoadEvent, ImageData, OffscreenCanvas, Path2D, parseColor, parseFont, serializeColor, serializeFont, setCanvasHost } from '../src/platform/canvas2d.js';
 import { Document } from '../src/platform/dom.js';
 import { DOMMatrix } from '../src/platform/geometry.js';
+import { createOverlayPainter } from '../src/platform/overlay-paint.js';
 
 const edge = JSON.parse(readFileSync(new URL('./fixtures/canvas2d-edge.json', import.meta.url), 'utf8'));
 const cases = kind => edge.lines.filter(line => line.kind === kind);
@@ -38,6 +39,29 @@ const canvasHost = {
 setCanvasHost(canvasHost);
 const context = () => new Document({}).createElement('canvas').getContext('2d');
 const lastDraw = () => calls.at(-1)[1];
+
+test('the overlay painter submits identical pixels for stylesheet and inline boxes', () => {
+  function render(sheet, markup) {
+    const document = new Document({ innerWidth: 32, innerHeight: 24 });
+    document.head.innerHTML = sheet;
+    document.body.innerHTML = markup;
+    let frame;
+    createOverlayPainter(document, (width, height, pixels) => { frame = { width, height, pixels }; })();
+    return frame;
+  }
+  const sheet = render(`<style>
+    #hud { position: fixed; inset: 3px auto auto 5px; width: 12px; height: 8px; background: #246; border: 1px solid red; }
+    #hud > .badge { width: 4px; height: 3px; background: lime; }
+  </style>`, '<section id="hud"><div class="badge"></div></section>');
+  const inline = render('', '<section style="position:fixed;inset:3px auto auto 5px;width:12px;height:8px;background:#246;border:1px solid red"><div style="width:4px;height:3px;background:lime"></div></section>');
+  assert.deepEqual(sheet, inline);
+  assert.deepEqual([sheet.width, sheet.height], [32, 24]);
+  const pixel = (x, y) => [...sheet.pixels.subarray((y * sheet.width + x) * 4, (y * sheet.width + x + 1) * 4)];
+  assert.deepEqual(pixel(4, 3), [0, 0, 0, 0]);
+  assert.deepEqual(pixel(5, 3), [255, 0, 0, 255]);
+  assert.deepEqual(pixel(6, 4), [0, 255, 0, 255]);
+  assert.deepEqual(pixel(10, 4), [34, 68, 102, 255]);
+});
 
 test('the current path records each segment in device space, independently of save and restore', () => {
   const ctx = context();

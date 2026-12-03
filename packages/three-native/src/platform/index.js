@@ -1,14 +1,16 @@
 // Installs the platform shims on the host's global object before the entry module runs, and turns the host's
 // input facts into DOM events. The host serves this module and its siblings as threejsc:/platform/.
 import * as events from './events.js';
-import { Document, DocumentFragment, Element, HTMLElement, HTMLCanvasElement, HTMLInputElement, HTMLTextAreaElement, Node, Text, DOMTokenList, CSSStyleDeclaration, setLog, logOnce } from './dom.js';
+import { Document, DocumentFragment, Element, HTMLElement, HTMLCanvasElement, HTMLInputElement, HTMLLinkElement, HTMLTextAreaElement, Node, Text, DOMTokenList, CSSStyleDeclaration, getComputedStyle, setLog, logOnce } from './dom.js';
+import { HTMLCollection, HTMLOptGroupElement, HTMLOptionElement, HTMLOptionsCollection, HTMLSelectElement, HTMLStyleElement, HTMLTemplateElement, createOptionConstructor } from './dom.js';
 import { Gamepad, GamepadButton, GamepadEvent, GamepadHapticActuator, Gamepads } from './gamepad.js';
 import { Storage, storageEntries } from './storage.js';
 import { URL, URLSearchParams, Blob, File, Headers, Request, Response, fetch, HTMLImageElement, ImageBitmap, createImageBitmap, imageConstructor, setHost } from './images.js';
 import { AbortController, AbortSignal } from './abort.js';
 import { EVENT_HANDLERS } from './dom-methods.js';
 import { CanvasGradient, CanvasRenderingContext2D, FontFace, FontFaceSet, FontFaceSetLoadEvent, ImageData, OffscreenCanvas, Path2D, TextMetrics, setCanvasHost, setCanvasWebGPU } from './canvas2d.js';
-import { CookieJar, Crypto, QuotaExceededError, atob, btoa, evaluateMedia as evaluate, openWindow, serializeMedia } from './window.js';
+import { CookieJar, Crypto, QuotaExceededError, atob, btoa, openWindow } from './window.js';
+import { evaluateMedia as evaluate, serializeMedia } from './media.js';
 import { DOMMatrix, DOMMatrixReadOnly, DOMPoint, DOMPointReadOnly, DOMRect, DOMRectReadOnly } from './geometry.js';
 import { MutationObserver, MutationRecord, NodeList, IntersectionObserver, IntersectionObserverEntry, updateIntersections } from './observers.js';
 import * as audio from './audio.js';
@@ -16,6 +18,7 @@ import { XMLHttpRequest, ProgressEvent } from './xhr.js';
 import { createNavigation, HashChangeEvent, PopStateEvent } from './navigation.js';
 import { installWorkers } from './workers.js';
 import { createOverlayPainter } from './overlay-paint.js';
+import { createHtmlLoader } from './html-entry.js';
 import { createGPU, RecordingCanvasContext } from './webgpu.js';
 
 const ops = Deno.core.ops;
@@ -37,6 +40,7 @@ window.dispatchEvent = event => events.dispatchEvent.call(window, event);
 events.defineHandlers(window, EVENT_HANDLERS.window.filter(type => type !== 'error'));
 
 const document = new Document(window);
+export const loadHtml = createHtmlLoader(document, ops.op_register_html_modules, message => ops.op_log(message));
 const savedPage = ops.op_navigation_data();
 const restored = savedPage && Deno.core.deserialize(savedPage.storage);
 const cookies = new CookieJar(restored?.cookies ?? config.cookies, new URL(config.href).pathname, () => Date.now(), saved => ops.op_cookies_save(JSON.stringify(saved)));
@@ -180,7 +184,7 @@ audio.setAudioHost({
   analyser: flushed((id, kind, array) => ops.op_audio_analyser(id, kind, view(array))),
 });
 // Media queries over the window's size and pixel ratio, with Edge's answers for a desktop with a mouse.
-const evaluateMedia = query => evaluate(query, { width: window.innerWidth, height: window.innerHeight, ratio: window.devicePixelRatio });
+const evaluateMedia = query => evaluate(query, { width: window.innerWidth, height: window.innerHeight, ratio: window.devicePixelRatio }, logOnce);
 // A list's `matches` reads the window as it is. A list with a change listener is watched, which keeps it alive as a
 // listener does in Edge, and gets a change event when its result flips on a resize.
 const watched = new Map();
@@ -245,7 +249,8 @@ const screen = {
 };
 Object.assign(window, {
   ...Object.fromEntries(['Event', 'CustomEvent', 'ErrorEvent', 'PromiseRejectionEvent', 'UIEvent', 'FocusEvent', 'KeyboardEvent', 'MouseEvent', 'PointerEvent', 'WheelEvent', 'EventTarget'].map(name => [name, events[name]])),
-  Node, Element, HTMLElement, HTMLCanvasElement, HTMLInputElement, HTMLTextAreaElement, HTMLImageElement, Text, Document,
+  Node, Element, HTMLElement, HTMLCanvasElement, HTMLInputElement, HTMLLinkElement, HTMLTextAreaElement, HTMLImageElement, Text, Document,
+  HTMLCollection, HTMLOptGroupElement, HTMLOptionElement, HTMLOptionsCollection, HTMLSelectElement, HTMLStyleElement, HTMLTemplateElement, Option: createOptionConstructor(document),
   DocumentFragment, DOMTokenList, CSSStyleDeclaration, Gamepad, GamepadButton, GamepadEvent, GamepadHapticActuator,
   MutationObserver, MutationRecord, NodeList, IntersectionObserver, IntersectionObserverEntry,
   Storage, URL, URLSearchParams, Blob, File, Headers, Request, Response, ImageBitmap, MediaQueryList, MediaQueryListEvent,
@@ -265,7 +270,7 @@ Object.assign(window, {
   Image: imageConstructor(document),
   Audio: audio.audioConstructor(document),
   matchMedia: query => new MediaQueryList(query),
-  getComputedStyle: element => element.style,
+  getComputedStyle,
   devicePixelRatio: config.ratio,
   outerWidth: window.innerWidth,
   outerHeight: window.innerHeight,
