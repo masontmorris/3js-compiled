@@ -424,10 +424,17 @@ export class CanvasGradient {
 
 // A canvas outside the document. The host does not present its 2D pixels.
 export class OffscreenCanvas {
+  #width;
+  #height;
+
   constructor(width, height) {
-    this.width = width >>> 0;
-    this.height = height >>> 0;
+    this.#width = width >>> 0;
+    this.#height = height >>> 0;
   }
+  get width() { return this.#width; }
+  set width(value) { this.#width = value >>> 0; this[CONTEXT_2D]?.[RESIZE](); }
+  get height() { return this.#height; }
+  set height(value) { this.#height = value >>> 0; this[CONTEXT_2D]?.[RESIZE](); }
   getContext(type) {
     if (type === '2d') return this[CONTEXT_GPU] ? null : (this[CONTEXT_2D] ??= new CanvasRenderingContext2D(this));
     if (type === 'webgpu') return webgpuContext(this);
