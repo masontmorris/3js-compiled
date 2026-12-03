@@ -239,17 +239,17 @@ mod tests {
 
     #[test]
     fn each_game_gets_its_own_file_that_survives_a_rebuild() {
-        let home = Path::new("C:/Users/player/AppData/Local");
-        let a = default_path(Path::new("C:/games/gameA/dist/index.js"), home);
-        let b = default_path(Path::new("C:/games/gameB/dist/index.js"), home);
+        let root = Path::new(if cfg!(windows) { "C:/" } else { "/" });
+        let home = root.join("app-data");
+        let entry = root.join("games/gameA/dist/index.js");
+        let a = default_path(&entry, &home);
+        let b = default_path(&root.join("games/gameB/dist/index.js"), &home);
         assert_ne!(a, b, "two games built to dist share no file");
+        assert_eq!(a, default_path(&entry, &home));
+        #[cfg(windows)]
         assert_eq!(
             a,
-            default_path(Path::new("C:/games/gameA/dist/index.js"), home)
-        );
-        assert_eq!(
-            a,
-            default_path(Path::new("c:\\games\\gameA\\dist\\index.js"), home),
+            default_path(Path::new("c:\\games\\gameA\\dist\\index.js"), &home),
             "the same entry spelled another way"
         );
         let name = a
