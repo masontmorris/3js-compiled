@@ -9,6 +9,7 @@ use std::{
 /// One frame the game thread recorded, handed to the render thread.
 pub struct Frame {
     pub index: u64,
+    pub generation: u64,
     pub started: Instant,
     /// A zero dimension means the window cannot present; still replay the frame's commands.
     pub size: (u32, u32),
@@ -19,6 +20,7 @@ pub struct Frame {
 }
 pub struct Rendered {
     pub index: u64,
+    pub generation: u64,
     pub replay: Option<Result<Vec<threejsc_gpu::Response>, threejsc_gpu::DecodeError>>,
     /// Render-thread time for the frame, excluding the wait to acquire a surface texture.
     pub cpu: Duration,
@@ -56,8 +58,10 @@ pub struct Target {
 /// Lives on the render thread, because wgpu error scopes belong to the thread that pushes them.
 pub struct Renderer {
     window: Presenter,
+    adapter: wgpu::Adapter,
     queue: wgpu::Queue,
     executor: threejsc_gpu::Executor,
+    generation: u64,
     /// The canvas the game draws into, at the size of its drawing buffer. A frame that acquires it
     /// starts from transparent black, and other frames keep the last image, as a browser canvas does.
     game: wgpu::Texture,
@@ -324,10 +328,12 @@ impl Renderer {
         let (game, stretch) = resources.context("create the window rendering resources")?;
         Ok(Self {
             executor: threejsc_gpu::Executor::with_adapter(
-                target.adapter,
+                target.adapter.clone(),
                 target.device.clone(),
                 target.queue.clone(),
             ),
+            adapter: target.adapter,
+            generation: 0,
             game,
             drawn: false,
             window: Presenter {
@@ -352,6 +358,15 @@ impl Renderer {
     pub fn frame(&mut self, frame: Frame) -> Result<Rendered> {
         let started = Instant::now();
         self.window.health.check()?;
+        if frame.generation != self.generation {
+            self.executor = threejsc_gpu::Executor::with_adapter(
+                self.adapter.clone(),
+                self.window.device.clone(),
+                self.queue.clone(),
+            );
+            self.generation = frame.generation;
+            self.drawn = false;
+        }
         let drawable = frame.size.0 != 0 && frame.size.1 != 0;
         if drawable {
             self.window.resize(frame.size)?;
@@ -434,6 +449,7 @@ impl Renderer {
         };
         Ok(Rendered {
             index: frame.index,
+            generation: frame.generation,
             replay,
             cpu: started.elapsed() - acquire_wait,
             latency: frame.started.elapsed(),

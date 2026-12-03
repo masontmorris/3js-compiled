@@ -1,17 +1,19 @@
-// Canvas 2D, FontFace and document.fonts, as Edge draws them for what a three.js game reaches: rectangles, linear
-// and radial gradients, images and text, with the drawing state, transforms and pixel access. A canvas keeps its
-// pixels here as premultiplied RGBA8; the host shapes, rasterizes and composites into them in place. Paths,
-// clipping, patterns, shadows, filters and compositing modes other than source-over log once and draw nothing.
+// Canvas 2D, FontFace and document.fonts: paths, rectangles, gradients, images and text, with clipping, drawing
+// state, transforms and pixel access. A canvas keeps its pixels as premultiplied RGBA8; the host shapes,
+// rasterizes and composites into them in place. Patterns, shadows, filters and non-source-over compositing
+// are not implemented.
 import { Event, EventTarget, defineHandlers } from './events.js';
 import { logOnce } from './dom.js';
 import { DOMMatrix } from './geometry.js';
+import { CanvasPath, IDENTITY, hasSegments, isInvertibleTransform, pathCommands, transformPath } from './canvas-path.js';
+
+export { Path2D } from './canvas-path.js';
 
 const PIXELS = Symbol.for('threejsc.pixels');
 export const CONTEXT_2D = Symbol('threejsc.context2d');
 export const RESIZE = Symbol('threejsc.resize');
 
 let host = null;
-// The host's ops: fontLoad(bytes) -> face id, fillRect, clearRect, drawImage, text, measure and unpremultiply.
 export function setCanvasHost(value) { host = value; }
 
 const NAMED = Object.fromEntries('aliceblue f0f8ff antiquewhite faebd7 aqua 00ffff aquamarine 7fffd4 azure f0ffff beige f5f5dc bisque ffe4c4 black 000000 blanchedalmond ffebcd blue 0000ff blueviolet 8a2be2 brown a52a2a burlywood deb887 cadetblue 5f9ea0 chartreuse 7fff00 chocolate d2691e coral ff7f50 cornflowerblue 6495ed cornsilk fff8dc crimson dc143c cyan 00ffff darkblue 00008b darkcyan 008b8b darkgoldenrod b8860b darkgray a9a9a9 darkgreen 006400 darkgrey a9a9a9 darkkhaki bdb76b darkmagenta 8b008b darkolivegreen 556b2f darkorange ff8c00 darkorchid 9932cc darkred 8b0000 darksalmon e9967a darkseagreen 8fbc8f darkslateblue 483d8b darkslategray 2f4f4f darkslategrey 2f4f4f darkturquoise 00ced1 darkviolet 9400d3 deeppink ff1493 deepskyblue 00bfff dimgray 696969 dimgrey 696969 dodgerblue 1e90ff firebrick b22222 floralwhite fffaf0 forestgreen 228b22 fuchsia ff00ff gainsboro dcdcdc ghostwhite f8f8ff gold ffd700 goldenrod daa520 gray 808080 green 008000 greenyellow adff2f grey 808080 honeydew f0fff0 hotpink ff69b4 indianred cd5c5c indigo 4b0082 ivory fffff0 khaki f0e68c lavender e6e6fa lavenderblush fff0f5 lawngreen 7cfc00 lemonchiffon fffacd lightblue add8e6 lightcoral f08080 lightcyan e0ffff lightgoldenrodyellow fafad2 lightgray d3d3d3 lightgreen 90ee90 lightgrey d3d3d3 lightpink ffb6c1 lightsalmon ffa07a lightseagreen 20b2aa lightskyblue 87cefa lightslategray 778899 lightslategrey 778899 lightsteelblue b0c4de lightyellow ffffe0 lime 00ff00 limegreen 32cd32 linen faf0e6 magenta ff00ff maroon 800000 mediumaquamarine 66cdaa mediumblue 0000cd mediumorchid ba55d3 mediumpurple 9370db mediumseagreen 3cb371 mediumslateblue 7b68ee mediumspringgreen 00fa9a mediumturquoise 48d1cc mediumvioletred c71585 midnightblue 191970 mintcream f5fffa mistyrose ffe4e1 moccasin ffe4b5 navajowhite ffdead navy 000080 oldlace fdf5e6 olive 808000 olivedrab 6b8e23 orange ffa500 orangered ff4500 orchid da70d6 palegoldenrod eee8aa palegreen 98fb98 paleturquoise afeeee palevioletred db7093 papayawhip ffefd5 peachpuff ffdab9 peru cd853f pink ffc0cb plum dda0dd powderblue b0e0e6 purple 800080 rebeccapurple 663399 red ff0000 rosybrown bc8f8f royalblue 4169e1 saddlebrown 8b4513 salmon fa8072 sandybrown f4a460 seagreen 2e8b57 seashell fff5ee sienna a0522d silver c0c0c0 skyblue 87ceeb slateblue 6a5acd slategray 708090 slategrey 708090 snow fffafa springgreen 00ff7f steelblue 4682b4 tan d2b48c teal 008080 thistle d8bfd8 tomato ff6347 turquoise 40e0d0 violet ee82ee wheat f5deb3 white ffffff whitesmoke f5f5f5 yellow ffff00 yellowgreen 9acd32'
@@ -404,22 +406,6 @@ export class CanvasGradient {
   }
 }
 
-// A path a page builds for calls the canvas does not draw: its methods do nothing.
-export class Path2D {
-  constructor() { logOnce('Path2D is not implemented; its paths draw nothing'); }
-  addPath() {}
-  arc() {}
-  arcTo() {}
-  bezierCurveTo() {}
-  closePath() {}
-  ellipse() {}
-  lineTo() {}
-  moveTo() {}
-  quadraticCurveTo() {}
-  rect() {}
-  roundRect() {}
-}
-
 // A canvas outside the document. Its 2D context draws into its own pixels, but nothing presents them.
 export class OffscreenCanvas {
   constructor(width, height) {
@@ -461,13 +447,17 @@ const TEXT_ALIGNS = new Set(['start', 'end', 'left', 'right', 'center']);
 const TEXT_BASELINES = new Set(['top', 'hanging', 'middle', 'alphabetic', 'ideographic', 'bottom']);
 const LINE_JOINS = new Set(['miter', 'round', 'bevel']);
 const LINE_CAPS = new Set(['butt', 'round', 'square']);
-const IDENTITY = [1, 0, 0, 1, 0, 0];
 const finite = (...values) => values.every(Number.isFinite);
+function fillRule(value = 'nonzero') {
+  const rule = String(value);
+  if (rule !== 'nonzero' && rule !== 'evenodd') throw new TypeError('Invalid canvas fill rule.');
+  return rule;
+}
 
 function defaultState() {
   return {
     fillStyle: [0, 0, 0, 255], strokeStyle: [0, 0, 0, 255], globalAlpha: 1, lineWidth: 1, lineJoin: 'miter', lineCap: 'butt', miterLimit: 10,
-    font: DEFAULT_FONT, textAlign: 'start', textBaseline: 'alphabetic', direction: 'inherit', transform: IDENTITY,
+    font: DEFAULT_FONT, textAlign: 'start', textBaseline: 'alphabetic', direction: 'inherit', transform: IDENTITY, clips: [],
     imageSmoothingEnabled: true, imageSmoothingQuality: 'low', globalCompositeOperation: 'source-over',
     shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)', shadowOffsetX: 0, shadowOffsetY: 0, filter: 'none',
     letterSpacing: '0px', wordSpacing: '0px', fontKerning: 'auto', fontStretch: 'normal', fontVariantCaps: 'normal', textRendering: 'auto', lineDashOffset: 0,
@@ -480,8 +470,7 @@ const UNSUPPORTED_DEFAULTS = { shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)', s
 const COMPOSITE = new Set(['source-over', 'source-in', 'source-out', 'source-atop', 'destination-over', 'destination-in', 'destination-out', 'destination-atop', 'lighter', 'copy', 'xor', 'multiply', 'screen', 'overlay', 'darken', 'lighten', 'color-dodge', 'color-burn', 'hard-light', 'soft-light', 'difference', 'exclusion', 'hue', 'saturation', 'color', 'luminosity']);
 
 // Calls a game might make that this canvas does not draw: each logs its name once and returns undefined.
-const NOT_IMPLEMENTED = ['beginPath', 'closePath', 'moveTo', 'lineTo', 'quadraticCurveTo', 'bezierCurveTo', 'arc', 'arcTo', 'ellipse', 'rect', 'roundRect', 'fill', 'stroke',
-  'clip', 'isPointInPath', 'isPointInStroke', 'setLineDash', 'getLineDash', 'createPattern', 'strokeRect', 'drawFocusIfNeeded'];
+const NOT_IMPLEMENTED = ['isPointInPath', 'isPointInStroke', 'setLineDash', 'getLineDash', 'createPattern', 'drawFocusIfNeeded'];
 
 export class CanvasRenderingContext2D {
   #canvas;
@@ -493,6 +482,7 @@ export class CanvasRenderingContext2D {
   #version = 0;
   #snapshot = null;
   #fonts;
+  #path;
 
   constructor(canvas, fonts) {
     this.#canvas = canvas;
@@ -510,6 +500,7 @@ export class CanvasRenderingContext2D {
     this.#pixels = new Uint8Array(this.#width * this.#height * 4);
     this.#state = defaultState();
     this.#stack = [];
+    this.beginPath();
     this.#changed();
   }
 
@@ -533,7 +524,7 @@ export class CanvasRenderingContext2D {
 
   save() { this.#stack.push({ ...this.#state }); }
   restore() { if (this.#stack.length) this.#state = this.#stack.pop(); }
-  reset() { this.#pixels.fill(0); this.#state = defaultState(); this.#stack = []; this.#changed(); }
+  reset() { this.#pixels.fill(0); this.#state = defaultState(); this.#stack = []; this.beginPath(); this.#changed(); }
 
   get fillStyle() { return this.#styleValue(this.#state.fillStyle); }
   set fillStyle(value) { this.#setStyle('fillStyle', value); }
@@ -646,9 +637,72 @@ export class CanvasRenderingContext2D {
   #style(key) {
     const value = this.#state[key];
     const paint = value instanceof CanvasGradient ? value.paint() : { kind: 'color', rgba: value.map(v => v / 255) };
-    return { paint, alpha: this.#state.globalAlpha, transform: this.#state.transform };
+    return { paint, alpha: this.#state.globalAlpha, transform: this.#state.transform, clips: this.#state.clips };
   }
   #drawable() { return this.#width > 0 && this.#height > 0; }
+
+  beginPath() { this.#path = new CanvasPath(); }
+  closePath() { this.#path.closePath(); }
+  #pathAtTransform() {
+    this.#path.transform = this.#state.transform;
+    return this.#path;
+  }
+  moveTo(...args) { this.#pathAtTransform().moveTo(...args); }
+  lineTo(...args) { this.#pathAtTransform().lineTo(...args); }
+  bezierCurveTo(...args) { this.#pathAtTransform().bezierCurveTo(...args); }
+  quadraticCurveTo(...args) { this.#pathAtTransform().quadraticCurveTo(...args); }
+  arc(...args) { this.#pathAtTransform().arc(...args); }
+  arcTo(...args) { this.#pathAtTransform().arcTo(...args); }
+  ellipse(...args) { this.#pathAtTransform().ellipse(...args); }
+  rect(...args) { this.#pathAtTransform().rect(...args); }
+  roundRect(...args) { this.#pathAtTransform().roundRect(...args); }
+
+  fill(pathOrRule, rule) {
+    const path = pathCommands(pathOrRule);
+    if (arguments.length > 1 && !path) throw new TypeError('Expected a Path2D.');
+    this.#drawPath(path ?? this.#path.commands, path ? this.#state.transform : IDENTITY, fillRule(path ? rule : pathOrRule), false);
+  }
+  stroke(path) {
+    const commands = pathCommands(path);
+    if (path !== undefined && !commands) throw new TypeError('Expected a Path2D.');
+    this.#drawPath(commands ?? this.#path.commands, commands ? this.#state.transform : IDENTITY, 'nonzero', true);
+  }
+  clip(pathOrRule, rule) {
+    const commands = pathCommands(pathOrRule);
+    if (arguments.length > 1 && !commands) throw new TypeError('Expected a Path2D.');
+    const winding = fillRule(commands ? rule : pathOrRule);
+    if (!isInvertibleTransform(this.#state.transform)) return;
+    const path = commands ? transformPath(commands, this.#state.transform) : this.#path.commands.slice();
+    if (path.some(command => !finite(...command))) return;
+    this.#state.clips = [...this.#state.clips, { path, fillRule: winding }];
+  }
+  strokeRect(x, y, w, h) {
+    [x, y, w, h] = [x, y, w, h].map(Number);
+    if (!finite(x, y, w, h, x + w, y + h) || (!w && !h)) return;
+    const path = new CanvasPath();
+    if (!w || !h) {
+      path.moveTo(x, y);
+      path.lineTo(x + w, y + h);
+    } else {
+      path.rect(x, y, w, h);
+    }
+    this.#drawPath(path.commands, this.#state.transform, 'nonzero', true);
+  }
+  #strokeStyle() {
+    const state = this.#state;
+    return { width: state.lineWidth, miterLimit: state.miterLimit, join: state.lineJoin, cap: state.lineCap };
+  }
+  #drawPath(path, pathTransform, rule, stroke) {
+    if (!this.#drawable() || !isInvertibleTransform(this.#state.transform) || !hasSegments(path)) return;
+    const draw = { path, pathTransform, fillRule: rule, style: this.#style(stroke ? 'strokeStyle' : 'fillStyle') };
+    if (stroke) {
+      draw.stroke = this.#strokeStyle();
+      host.strokePath(this.#pixels, this.#width, this.#height, draw);
+    } else {
+      host.fillPath(this.#pixels, this.#width, this.#height, draw);
+    }
+    this.#changed();
+  }
 
   fillRect(x, y, w, h) {
     if (!finite(x, y, w, h) || !w || !h || !this.#drawable()) return;
@@ -692,7 +746,7 @@ export class CanvasRenderingContext2D {
     host.text(this.#pixels, this.#width, this.#height, {
       text: String(text).replace(/[\t\n\f\r]/g, ' '), font: this.#fontSpec(String(text)), x, y, align: state.textAlign, baseline: state.textBaseline,
       maxWidth: maxWidth ?? null, style: this.#style(stroke ? 'strokeStyle' : 'fillStyle'),
-      stroke: stroke ? { width: state.lineWidth, miterLimit: state.miterLimit, join: state.lineJoin } : null,
+      stroke: stroke ? this.#strokeStyle() : null,
     });
     this.#changed();
   }
@@ -733,7 +787,7 @@ export class CanvasRenderingContext2D {
     const dest = [dx + (x0 - sx) * scaleX, dy + (y0 - sy) * scaleY, (x1 - x0) * scaleX, (y1 - y0) * scaleY];
     host.drawImage(this.#pixels, this.#width, this.#height, pixels.data, {
       width: pixels.width, height: pixels.height, premultiplied: !!pixels.premultiplied, source, dest,
-      smoothing: this.#state.imageSmoothingEnabled, style: { paint: { kind: 'color', rgba: [0, 0, 0, 1] }, alpha: this.#state.globalAlpha, transform: this.#state.transform },
+      smoothing: this.#state.imageSmoothingEnabled, style: { paint: { kind: 'color', rgba: [0, 0, 0, 1] }, alpha: this.#state.globalAlpha, transform: this.#state.transform, clips: this.#state.clips },
     });
     this.#changed();
   }
@@ -796,4 +850,3 @@ for (const name of NOT_IMPLEMENTED) {
     return name === 'getLineDash' ? [] : name === 'createPattern' ? null : name.startsWith('isPointIn') ? false : undefined;
   };
 }
-

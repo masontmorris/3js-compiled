@@ -14,6 +14,7 @@ use deno_core::{
 };
 use deno_error::JsErrorBox;
 use serde::Serialize;
+use std::rc::Rc;
 
 /// The module that installs the shims, which the host evaluates before the entry module.
 pub const ENTRY: &str = "threejsc:/platform/index.js";
@@ -33,12 +34,14 @@ const MODULES: &[(&str, &str)] = modules!(
     "images.js",
     "abort.js",
     "window.js",
+    "navigation.js",
     "geometry.js",
     "observers.js",
     "errors.js",
     "audio.js",
     "xhr.js",
     "canvas2d.js",
+    "canvas-path.js",
     "workers.js",
     "worker_scope.js"
 );
@@ -136,7 +139,7 @@ async fn op_read_file(#[string] path: String) -> Result<Option<ToJsBuffer>, JsEr
 }
 
 /// The store that holds a game's cookies, as one JSON array under the key `cookies`.
-pub struct Cookies(pub storage::Store);
+pub struct Cookies(pub Rc<storage::Store>);
 
 #[op2(fast)]
 fn op_cookies_save(state: &mut OpState, #[string] cookies: String) {
@@ -163,7 +166,7 @@ fn op_open_url(#[string] url: &str) -> Result<(), JsErrorBox> {
 }
 
 fn change(state: &OpState, change: storage::Change) {
-    if let Some(store) = state.try_borrow::<storage::Store>() {
+    if let Some(store) = state.try_borrow::<Rc<storage::Store>>() {
         store.change(change);
     }
 }

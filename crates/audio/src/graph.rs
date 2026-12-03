@@ -726,6 +726,17 @@ impl Graph {
         self.destinations.remove(&context);
         self.listeners.remove(&context);
     }
+
+    /// A departing document must stop its streams; dropping a running Web Audio context alone
+    /// lets its playback continue.
+    pub fn close_online_contexts(&self) {
+        for context in self.contexts.values() {
+            if let Context::Online(context) = context {
+                context.close_sync();
+                context.set_render_observer(None);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -38,6 +38,7 @@ struct Stream {
     sample_rate: f32,
     samples: Consumer<f32>,
     rows: Consumer<Row>,
+    wav: Option<hound::WavWriter<BufWriter<File>>>,
     // The length of the stream's last callback, which the next one is late against.
     previous_budget_ns: u64,
 }
@@ -102,6 +103,7 @@ impl Recorder {
             sample_rate,
             samples,
             rows,
+            wav: None,
             previous_budget_ns: 0,
         });
         Box::new(Observer {
@@ -211,11 +213,18 @@ fn write_loop(
     mut csv: BufWriter<File>,
 ) -> std::io::Result<Summary> {
     let mut summary = Summary::default();
-    let mut wavs: Vec<(u32, hound::WavWriter<BufWriter<File>>)> = Vec::new();
     loop {
         let stopping = shared.stop.load(Ordering::Acquire);
         let mut streams = shared.streams.lock().unwrap();
-        for stream in streams.iter_mut() {
+        let mut index = 0;
+        while index < streams.len() {
+            let stream = &mut streams[index];
+            // The rows producer drops after the samples producer. Synchronize with its drop
+            // before draining both rings for the last time.
+            let finished = stopping || stream.rows.is_abandoned();
+            if finished {
+                fence(Ordering::Acquire);
+            }
             while let Ok(row) = stream.rows.pop() {
                 let bad = underrun(&row);
                 let behind = late(&row, stream.previous_budget_ns);
@@ -242,35 +251,38 @@ fn write_loop(
                 )?;
             }
             let available = stream.samples.slots();
-            if available == 0 {
-                continue;
-            }
-            let Ok(chunk) = stream.samples.read_chunk(available) else {
-                continue;
-            };
-            if let Some(base) = &wav_path {
-                if !wavs.iter().any(|(context, _)| *context == stream.context) {
-                    let spec = hound::WavSpec {
-                        channels: stream.channels as u16,
-                        sample_rate: stream.sample_rate as u32,
-                        bits_per_sample: 32,
-                        sample_format: hound::SampleFormat::Float,
-                    };
-                    let writer = hound::WavWriter::create(context_path(base, stream.context), spec)
-                        .map_err(std::io::Error::other)?;
-                    wavs.push((stream.context, writer));
+            if available > 0
+                && let Ok(chunk) = stream.samples.read_chunk(available)
+            {
+                if let Some(base) = &wav_path {
+                    if stream.wav.is_none() {
+                        let spec = hound::WavSpec {
+                            channels: stream.channels as u16,
+                            sample_rate: stream.sample_rate as u32,
+                            bits_per_sample: 32,
+                            sample_format: hound::SampleFormat::Float,
+                        };
+                        stream.wav = Some(
+                            hound::WavWriter::create(context_path(base, stream.context), spec)
+                                .map_err(std::io::Error::other)?,
+                        );
+                    }
+                    let writer = stream.wav.as_mut().unwrap();
+                    let (first, second) = chunk.as_slices();
+                    for &sample in first.iter().chain(second) {
+                        writer.write_sample(sample).map_err(std::io::Error::other)?;
+                    }
                 }
-                let (_, writer) = wavs
-                    .iter_mut()
-                    .find(|(context, _)| *context == stream.context)
-                    .unwrap();
-                let (first, second) = chunk.as_slices();
-                for &sample in first.iter().chain(second) {
-                    writer.write_sample(sample).map_err(std::io::Error::other)?;
-                }
+                summary.frames += (available / stream.channels.max(1)) as u64;
+                chunk.commit_all();
             }
-            summary.frames += (available / stream.channels.max(1)) as u64;
-            chunk.commit_all();
+            if finished {
+                if let Some(writer) = streams.remove(index).wav {
+                    writer.finalize().map_err(std::io::Error::other)?;
+                }
+            } else {
+                index += 1;
+            }
         }
         drop(streams);
         if stopping {
@@ -279,9 +291,6 @@ fn write_loop(
         std::thread::sleep(Duration::from_millis(10));
     }
     csv.flush()?;
-    for (_, writer) in wavs {
-        writer.finalize().map_err(std::io::Error::other)?;
-    }
     summary.dropped = shared.dropped.load(Ordering::Relaxed);
     Ok(summary)
 }

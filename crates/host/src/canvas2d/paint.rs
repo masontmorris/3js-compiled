@@ -1,5 +1,5 @@
 //! Drawing onto a canvas's pixels: premultiplied RGBA8, top row first, which the page's script owns. vello_cpu
-//! rasterizes rectangles, gradients, images and glyphs. Fills and images composite onto the pixels with vello's
+//! rasterizes paths, rectangles, gradients, images and glyphs. Fills and images composite onto the pixels with vello's
 //! source-over. Text renders its coverage into a scratch layer first, so the compositor here can correct it with
 //! Skia's glyph mask gamma before it blends, as Edge's glyphs are.
 
@@ -14,8 +14,8 @@ use std::sync::Arc;
 use vello_cpu::{
     Pixmap, PixmapMut, RenderContext, RenderMode, Resources,
     color::{AlphaColor, Srgb},
-    kurbo::{Affine, Join, Rect, Stroke},
-    peniko::{self, Extend, Gradient, ImageQuality, ImageSampler},
+    kurbo::{Affine, BezPath, Cap, Join, PathEl, Rect, Stroke},
+    peniko::{self, Extend, Fill, Gradient, ImageQuality, ImageSampler},
 };
 
 #[derive(Deserialize, Clone, Debug)]
@@ -50,6 +50,60 @@ pub struct Style {
     pub alpha: f32,
     /// The canvas transform as `[a, b, c, d, e, f]`.
     pub transform: [f64; 6],
+    #[serde(default)]
+    pub clips: Vec<Clip>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Clip {
+    path: Path,
+    fill_rule: FillRule,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(try_from = "Vec<Vec<f64>>")]
+pub struct Path(pub BezPath);
+
+impl TryFrom<Vec<Vec<f64>>> for Path {
+    type Error = &'static str;
+
+    fn try_from(commands: Vec<Vec<f64>>) -> Result<Self, Self::Error> {
+        let mut path = BezPath::new();
+        for command in commands {
+            if !command.iter().all(|v| v.is_finite()) {
+                return Err("non-finite canvas path coordinate");
+            }
+            let open = matches!(path.elements().last(), Some(el) if *el != PathEl::ClosePath);
+            match command.as_slice() {
+                [0.0, x, y] => path.move_to((*x, *y)),
+                [1.0, x, y] if open => path.line_to((*x, *y)),
+                [2.0, cx, cy, x, y] if open => path.quad_to((*cx, *cy), (*x, *y)),
+                [3.0, ax, ay, bx, by, x, y] if open => {
+                    path.curve_to((*ax, *ay), (*bx, *by), (*x, *y));
+                }
+                [4.0] if open => path.close_path(),
+                _ => return Err("invalid canvas path command"),
+            }
+        }
+        Ok(Self(path))
+    }
+}
+
+#[derive(Deserialize, Clone, Copy, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum FillRule {
+    NonZero,
+    EvenOdd,
+}
+
+impl From<FillRule> for Fill {
+    fn from(value: FillRule) -> Self {
+        match value {
+            FillRule::NonZero => Self::NonZero,
+            FillRule::EvenOdd => Self::EvenOdd,
+        }
+    }
 }
 
 #[derive(Deserialize, Clone, Copy, Debug)]
@@ -58,6 +112,8 @@ pub struct StrokeStyle {
     pub width: f64,
     pub miter_limit: f64,
     pub join: LineJoin,
+    #[serde(default)]
+    pub cap: LineCap,
 }
 
 #[derive(Deserialize, Clone, Copy, Debug)]
@@ -66,6 +122,32 @@ pub enum LineJoin {
     Miter,
     Round,
     Bevel,
+}
+
+#[derive(Default, Deserialize, Clone, Copy, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum LineCap {
+    #[default]
+    Butt,
+    Round,
+    Square,
+}
+
+impl From<StrokeStyle> for Stroke {
+    fn from(style: StrokeStyle) -> Self {
+        Stroke::new(style.width)
+            .with_join(match style.join {
+                LineJoin::Miter => Join::Miter,
+                LineJoin::Round => Join::Round,
+                LineJoin::Bevel => Join::Bevel,
+            })
+            .with_caps(match style.cap {
+                LineCap::Butt => Cap::Butt,
+                LineCap::Round => Cap::Round,
+                LineCap::Square => Cap::Square,
+            })
+            .with_miter_limit(style.miter_limit)
+    }
 }
 
 pub struct Surface<'a> {
@@ -222,6 +304,12 @@ fn div255(v: u32) -> u32 {
     (v + 128 + ((v + 128) >> 8)) >> 8
 }
 
+fn mask_alpha(mask: &Option<Pixmap>, index: usize) -> u32 {
+    mask.as_ref().map_or(255, |mask| {
+        u32::from(mask.data_as_u8_slice()[index * 4 + 3])
+    })
+}
+
 impl Painter {
     #[cfg(all(test, windows))]
     pub fn refuse_directwrite_faces(&mut self) {
@@ -273,10 +361,87 @@ impl Painter {
         layer
     }
 
+    fn push_clips(&mut self, clips: &[Clip], transform: Affine) {
+        self.context.set_transform(transform);
+        for clip in clips {
+            self.context.set_fill_rule(clip.fill_rule.into());
+            self.context.push_clip_layer(&clip.path.0);
+        }
+        self.context.set_fill_rule(Fill::NonZero);
+    }
+
+    fn pop_layers(&mut self, count: usize) {
+        for _ in 0..count {
+            self.context.pop_layer();
+        }
+    }
+
+    fn begin_draw(&mut self, surface: &Surface, style: &Style) {
+        self.begin(surface.width, surface.height);
+        self.push_clips(&style.clips, Affine::IDENTITY);
+        self.context.set_transform(affine(style.transform));
+        if style.alpha < 1.0 {
+            self.context.push_opacity_layer(style.alpha);
+        }
+    }
+
+    fn finish_draw(&mut self, surface: &mut Surface, style: &Style) {
+        self.pop_layers(style.clips.len() + usize::from(style.alpha < 1.0));
+        self.finish(surface);
+    }
+
+    pub fn fill_path(
+        &mut self,
+        surface: &mut Surface,
+        style: &Style,
+        path: &BezPath,
+        transform: [f64; 6],
+        rule: FillRule,
+    ) {
+        let device_path = affine(transform) * path;
+        if !device_path.is_finite() || !affine(style.transform).is_finite() {
+            return;
+        }
+        self.begin_draw(surface, style);
+        self.context.set_transform(Affine::IDENTITY);
+        self.context.set_paint_transform(affine(style.transform));
+        self.set_paint(&style.paint);
+        self.context.set_fill_rule(rule.into());
+        self.context.fill_path(&device_path);
+        self.finish_draw(surface, style);
+    }
+
+    pub fn stroke_path(
+        &mut self,
+        surface: &mut Surface,
+        style: &Style,
+        path: &BezPath,
+        transform: [f64; 6],
+        stroke: StrokeStyle,
+    ) {
+        let ctm = affine(style.transform);
+        let inverse = ctm.inverse();
+        let stroke = Stroke::from(stroke);
+        if !ctm.is_finite() || !inverse.is_finite() || !stroke.is_finite() || stroke.width <= 0.0 {
+            return;
+        }
+        // The outline uses the current user-space pen, even for path points recorded under older transforms.
+        let user_path = (inverse * affine(transform)) * path;
+        if !user_path.is_finite() {
+            return;
+        }
+        self.begin_draw(surface, style);
+        self.set_paint(&style.paint);
+        self.context.set_stroke(stroke);
+        self.context.stroke_path(&user_path);
+        self.finish_draw(surface, style);
+    }
+
     pub fn fill_rect(&mut self, surface: &mut Surface, style: &Style, rect: Rect) {
         let rect = Rect::from_points((rect.x0, rect.y0), (rect.x1, rect.y1));
-        if let (Paint::Color { rgba }, Some((tx, ty))) =
-            (&style.paint, translation(style.transform))
+        if style.clips.is_empty()
+            && let (Paint::Color { rgba }, Some((tx, ty))) =
+                (&style.paint, translation(style.transform))
         {
             let moved = rect + vello_cpu::kurbo::Vec2::new(tx, ty);
             if [moved.x0, moved.y0, moved.x1, moved.y1]
@@ -298,25 +463,20 @@ impl Painter {
                 return;
             }
         }
-        self.begin(surface.width, surface.height);
-        self.context.set_transform(affine(style.transform));
+        self.begin_draw(surface, style);
         self.set_paint(&style.paint);
-        if style.alpha < 1.0 {
-            self.context.push_opacity_layer(style.alpha);
-        }
         self.context.fill_rect(&rect);
-        if style.alpha < 1.0 {
-            self.context.pop_layer();
-        }
-        self.finish(surface);
+        self.finish_draw(surface, style);
     }
 
-    pub fn clear_rect(&mut self, surface: &mut Surface, transform: [f64; 6], rect: Rect) {
+    pub fn clear_rect(&mut self, surface: &mut Surface, style: &Style, rect: Rect) {
+        let transform = style.transform;
         let rect = Rect::from_points((rect.x0, rect.y0), (rect.x1, rect.y1));
         let Some((x, y, w, h)) = device_box(transform, rect, surface.width, surface.height) else {
             return;
         };
-        if let Some((tx, ty)) = translation(transform)
+        if style.clips.is_empty()
+            && let Some((tx, ty)) = translation(transform)
             && [rect.x0 + tx, rect.y0 + ty, rect.x1 + tx, rect.y1 + ty]
                 .iter()
                 .all(|v| v.fract() == 0.0)
@@ -325,10 +485,12 @@ impl Painter {
             return;
         }
         self.begin(w, h);
-        self.context
-            .set_transform(Affine::translate((-(x as f64), -(y as f64))) * affine(transform));
+        let offset = Affine::translate((-(x as f64), -(y as f64)));
+        self.push_clips(&style.clips, offset);
+        self.context.set_transform(offset * affine(transform));
         self.context.set_paint(color([1.0; 4]));
         self.context.fill_rect(&rect);
+        self.pop_layers(style.clips.len());
         let coverage = self.layer(w, h);
         let coverage = coverage.data_as_u8_slice();
         for row in 0..h as usize {
@@ -393,8 +555,7 @@ impl Painter {
                 alpha: 1.0,
             },
         };
-        self.begin(surface.width, surface.height);
-        self.context.set_transform(affine(style.transform));
+        self.begin_draw(surface, style);
         self.context.set_paint(image);
         self.context.set_paint_transform(
             Affine::translate((dest.x0, dest.y0))
@@ -404,15 +565,8 @@ impl Painter {
                 )
                 * Affine::translate((sx as f64 - source.x0, sy as f64 - source.y0)),
         );
-        // vello_cpu 0.2 does not apply a sampler's alpha to images, so global alpha goes through a layer.
-        if style.alpha < 1.0 {
-            self.context.push_opacity_layer(style.alpha);
-        }
         self.context.fill_rect(&dest);
-        if style.alpha < 1.0 {
-            self.context.pop_layer();
-        }
-        self.finish(surface);
+        self.finish_draw(surface, style);
     }
 
     /// Draws laid-out text with its pen start at (x, y) on the alphabetic baseline, filled or stroked, and
@@ -570,16 +724,7 @@ impl Painter {
         let glyph_transform = (glyph_x_scale != 1.0 || glyph_y_scale != 1.0)
             .then(|| Affine::scale_non_uniform(glyph_x_scale, glyph_y_scale));
         if let Some(s) = stroke {
-            let join = match s.join {
-                LineJoin::Miter => Join::Miter,
-                LineJoin::Round => Join::Round,
-                LineJoin::Bevel => Join::Bevel,
-            };
-            self.context.set_stroke(
-                Stroke::new(s.width)
-                    .with_join(join)
-                    .with_miter_limit(s.miter_limit),
-            );
+            self.context.set_stroke(s.into());
         }
         let mut builder = self
             .context
@@ -600,10 +745,14 @@ impl Painter {
         let area = (bx, by, bw, bh);
 
         if face.color {
+            let clip = self.clip_mask(area, &style.clips);
             blend(
                 surface,
                 area,
-                |i| glyph_pixels[i * 4..][..4].try_into().expect("4 bytes"),
+                |i| {
+                    let mask = mask_alpha(&clip, i);
+                    [0, 1, 2, 3].map(|c| div255(glyph_pixels[i * 4 + c] as u32 * mask) as u8)
+                },
                 style.alpha,
             );
             return;
@@ -617,6 +766,23 @@ impl Painter {
         self.blend_coverage(surface, area, &coverage, style, level);
     }
 
+    fn clip_mask(&mut self, (x, y, w, h): (u16, u16, u16, u16), clips: &[Clip]) -> Option<Pixmap> {
+        if clips.is_empty() {
+            return None;
+        }
+        self.begin(w, h);
+        self.push_clips(clips, Affine::translate((-(x as f64), -(y as f64))));
+        self.context.set_paint(color([1.0; 4]));
+        self.context.fill_rect(&Rect::new(
+            x as f64,
+            y as f64,
+            (x + w) as f64,
+            (y + h) as f64,
+        ));
+        self.pop_layers(clips.len());
+        Some(self.layer(w, h))
+    }
+
     /// Blends the paint over the surface's box through glyph `coverage`, corrected by Skia's mask gamma.
     fn blend_coverage(
         &mut self,
@@ -628,6 +794,8 @@ impl Painter {
     ) {
         let (bx, by, bw, bh) = area;
         let table = self.tables[level];
+        let clip = self.clip_mask(area, &style.clips);
+        let covered = |i: usize| div255(table[coverage[i] as usize] as u32 * mask_alpha(&clip, i));
         match &style.paint {
             Paint::Color { rgba } => {
                 let a = rgba[3].clamp(0.0, 1.0);
@@ -636,7 +804,7 @@ impl Painter {
                     surface,
                     area,
                     |i| {
-                        let coverage = table[coverage[i] as usize] as f32 / 255.0;
+                        let coverage = covered(i) as f32 / 255.0;
                         paint.map(|c| (c * coverage).round() as u8)
                     },
                     style.alpha,
@@ -660,7 +828,7 @@ impl Painter {
                     surface,
                     area,
                     |i| {
-                        let coverage = table[coverage[i] as usize] as u32;
+                        let coverage = covered(i);
                         let p = &paint_pixels[i * 4..][..4];
                         [0, 1, 2, 3].map(|c| div255(p[c] as u32 * coverage) as u8)
                     },
@@ -815,6 +983,7 @@ mod tests {
             },
             alpha: 1.0,
             transform: IDENTITY,
+            clips: vec![],
         };
         painter.fill_rect(
             &mut surface(&mut pixels, 4, 4),
@@ -827,6 +996,7 @@ mod tests {
             },
             alpha: 0.5,
             transform: IDENTITY,
+            clips: vec![],
         };
         painter.fill_rect(
             &mut surface(&mut pixels, 4, 4),
@@ -846,6 +1016,7 @@ mod tests {
             paint: Paint::Color { rgba: [1.0; 4] },
             alpha: 1.0,
             transform: IDENTITY,
+            clips: vec![],
         };
         painter.fill_rect(
             &mut surface(&mut pixels, 4, 1),
@@ -867,7 +1038,12 @@ mod tests {
         let mut pixels = vec![255u8; 8 * 8 * 4];
         painter.clear_rect(
             &mut surface(&mut pixels, 8, 8),
-            [2.0, 0.0, 0.0, 2.0, 2.0, 2.0],
+            &Style {
+                paint: Paint::Color { rgba: [1.0; 4] },
+                alpha: 1.0,
+                transform: [2.0, 0.0, 0.0, 2.0, 2.0, 2.0],
+                clips: vec![],
+            },
             Rect::new(0.0, 0.0, 2.0, 2.0),
         );
         assert_eq!(&pixels[(2 * 8 + 2) * 4..][..4], &[0, 0, 0, 0]);
@@ -886,6 +1062,7 @@ mod tests {
             },
             alpha: 0.5,
             transform: IDENTITY,
+            clips: vec![],
         };
         painter.draw_image(
             &mut surface(&mut pixels, 4, 4),
@@ -926,6 +1103,7 @@ mod tests {
             },
             alpha: 1.0,
             transform: IDENTITY,
+            clips: vec![],
         };
         painter.fill_rect(
             &mut surface(&mut pixels, 1, 16),
