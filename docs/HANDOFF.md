@@ -18,7 +18,7 @@ Game JavaScript runs in V8 via `deno_core` inside the Rust host. The three.js `N
 
 ## What is on main (as of 2026-12-03)
 
-Verified at `08adaa6`:
+Verified at `c621225`:
 
 - [#34](https://github.com/masontmorris/3js-compiled/pull/34) adds History/Location for local navigation; [#35](https://github.com/masontmorris/3js-compiled/pull/35) adds dedicated classic and module Workers.
 - Canvas 2D gained paths in [#36](https://github.com/masontmorris/3js-compiled/pull/36) and dash/hit-test work in [#41](https://github.com/masontmorris/3js-compiled/pull/41). [#43](https://github.com/masontmorris/3js-compiled/pull/43) lays out and composites DOM/CSS overlays and routes pointer input. This is not a full browser layout engine.
@@ -27,6 +27,9 @@ Verified at `08adaa6`:
 - [#46](https://github.com/masontmorris/3js-compiled/pull/46) adds HTML entry loading, the CSS cascade, `Option`, and `HTMLSelectElement`.
 - [#48](https://github.com/masontmorris/3js-compiled/pull/48) skips painting overlay subtrees with `opacity: 0` and implements `Element.prototype.getClientRects()`. It returns a list with one `DOMRect` for an element with a layout box, or an empty list when there is no box.
 - [#50](https://github.com/masontmorris/3js-compiled/pull/50) adds Linux system-font lookup via Fontconfig, CSS `var()` resolution, and responsive overlay layout with `fr` grid tracks and `aspect-ratio`.
+- [#52](https://github.com/masontmorris/3js-compiled/pull/52) resolves root-relative runtime URLs against the content root for `fetch()`, images, and navigation.
+- [#53](https://github.com/masontmorris/3js-compiled/pull/53) paints DOM overlay `<img>` elements and CSS `background-image`.
+- [#54](https://github.com/masontmorris/3js-compiled/pull/54) reuses unchanged overlay frames, indexes CSS rules, and implements `Element.prototype.scrollIntoView()`.
 
 ## Build, run, and test
 
@@ -73,7 +76,7 @@ With #48, [`bborbe/driftline`](https://github.com/bborbe/driftline) renders a no
 
 The DOM overlay paints PNG, JPEG, and WebP images from the content root, data URLs, and blob URLs. It also paints a single CSS `url(...)` background per element, with `object-fit` for image elements and `background-size` for backgrounds. Relative URLs in linked stylesheets resolve against the stylesheet. Canvas 2D can export PNG pixels to a data URL or blob for use as an image source. The overlay does not implement CSS gradients or multiple background layers.
 
-Overlay reuse and selector indexing reduced median host-thread CPU time per frame from 40.5 to 6.1 ms in the menu and from 37.9 to 29.7 ms in the race on Linux lavapipe; laptop DX12 performance is unverified. `Element.prototype.scrollIntoView()` is implemented. The next performance target is cross-document navigation: `location.assign` took about 3.4 s to the first rendered race frame, with 46 render pipelines recreated. Remaining race hotspots include selector matching and computed style, JavaScript (~14 ms), and overlay paint (~6 ms).
+Overlay reuse and selector indexing reduced median host-thread CPU time per frame from 40.5 to 6.1 ms in the menu and from 37.9 to 29.7 ms in the race on Linux lavapipe; laptop DX12 performance is unverified. Remaining race hotspots include selector matching and computed style, JavaScript (~14 ms), and overlay paint (~6 ms). Separately, cross-document navigation via `location.assign` took about 3.4 s to the first rendered race frame, with 46 render pipelines recreated.
 
 To reproduce, build Driftline with `VITE_BASE=./ make build`. For the capture only, insert an inline module before the app module in `dist/index.html` that calls `history.replaceState(null, '', '?quality=low&bloom=0')` and sets `devicePixelRatio = 0.5`. Run the host with `--entry <driftline>/dist/index.html --content-root <driftline>/dist --headless 24 --capture driftline.png` and select the lavapipe ICD with `VK_DRIVER_FILES`. The image regression `headless_captures_dom_images_and_css_backgrounds` checks final capture pixels on lavapipe and WARP in CI.
 
@@ -85,7 +88,7 @@ After access clears, follow the [clear-probe plan](testing.md#embedded-clear-pro
 
 ## Next steps and working conventions
 
-1. **Retest Driftline on Windows hardware.** Capture the same menu on Mason's Windows laptop. The lavapipe capture verifies Linux offscreen rendering, not Windows presentation.
+1. **Optimize active race-frame CPU time.** Profile the race after startup, then compare before/after host-thread CPU time under matching conditions: same scene, render settings, and backend.
 2. **Build reusable platform support.** Validate #46 against representative builds, then close demonstrated gaps in navigation, Workers, Canvas 2D, and the DOM/UI bridge where browser comparisons justify them. Prefer generic, extensible runtime improvements that help the next app too; don't put Driftline-specific exceptions in the host.
 3. **Resume console bring-up after access is cleared.** Keep the probe, presenter, and scene steps separate so each failure narrows the cause.
 
