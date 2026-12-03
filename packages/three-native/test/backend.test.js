@@ -1079,6 +1079,30 @@ test('copies, clears, passes and queue writes record destroyed buffers and textu
   assert.throws(() => device.createCommandEncoder().copyBufferToBuffer({}, 0, source, 0, 4), TypeError, 'a value that is no buffer is a type error');
 });
 
+test('a fatal GPU frame settles pending promises without recording cleanup commands', async () => {
+  const device = new RecordingDevice();
+  const shader = device.createShaderModule({ code: '' });
+  const unused = device.createShaderModule({ code: '' });
+  const pendingInfo = shader.getCompilationInfo();
+  const pendingWork = device.queue.onSubmittedWorkDone();
+  const buffer = device.createBuffer({ size: 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  const pendingMap = buffer.mapAsync(GPUMapMode.READ);
+  device.takeFrame();
+  const error = new Error('GPU command stream exceeds the per-frame record limit');
+  device.fail(error);
+  await Promise.all([
+    assert.rejects(pendingInfo, error),
+    assert.rejects(pendingWork, error),
+    assert.rejects(pendingMap, reason => reason === error),
+  ]);
+  assert.equal(buffer.mapState, 'unmapped');
+  await assert.rejects(buffer.mapAsync(GPUMapMode.READ), reason => reason === error);
+  assert.deepEqual(await unused.getCompilationInfo(), { messages: [] });
+  assert.deepEqual(await device.lost, { reason: 'unknown', message: error.message });
+  assert.throws(() => device.takeFrame(), /Device is destroyed/);
+  assert.equal(device.commands.finish().byteLength, 20);
+});
+
 // Edge's results for the same calls, from rules.js `destroyed` in the round-12 kit's out/edge/rules-destroyed/console.txt.
 test('promises pending at device.destroy() and made after it resolve as in Edge, and record nothing', async () => {
   const device = new RecordingDevice();

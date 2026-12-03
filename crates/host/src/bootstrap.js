@@ -158,7 +158,7 @@ function runTimers(cap, shared, pacedAt, turn) {
 // The page keeps frames and timers coming however long its entry module awaits, as a browser does.
 ops.op_host_alive();
 globalThis.submitGpuCommands = bytes => {
-  if (!ops.op_gpu_submit(bytes)) throw new Error("Only one GPU command stream is allowed per frame");
+  ops.op_gpu_submit(bytes);
 };
 // HTML's "report an exception": a cancelable error event at the window, whose message has Edge's "Uncaught " prefix,
 // and the console unless a listener cancels the event or onerror returns true. An exception thrown while reporting
@@ -224,5 +224,7 @@ globalThis.__hostFrame = () => {
   ops.op_gpu_carry();
   framesBegan = performance.now();
   runAnimationFrameCallbacks(frameTimestamp, report, frameCheckpoint);
-  if (!ops.op_gpu_submitted()) globalThis.__gpuFrameEnd?.();
+  if (!ops.op_gpu_submitted()) {
+    try { globalThis.__gpuFrameEnd?.(); } catch (error) { report(error); }
+  }
 };

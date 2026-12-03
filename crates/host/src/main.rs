@@ -2,7 +2,7 @@ mod game;
 mod renderer;
 
 use anyhow::{Context, Result, bail};
-use game::{Game, Log, Page, RenderProgress};
+use game::{Game, Log, Page, RenderProgress, fatal_gpu_error};
 use renderer::{Frame, Rendered, Renderer, Target};
 use sdl3::event::Event;
 use serde_json::{Value, json};
@@ -16,6 +16,7 @@ use std::{
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
+use threejsc_gpu::FrameLimits;
 use threejsc_host::{
     platform::{events as input, gamepads::Gamepads},
     script::{PointerAction, Step},
@@ -234,6 +235,7 @@ fn finish(
             }
             values
         }
+        Some(Err(error)) if fatal_gpu_error(error) => return game.fail_gpu(error),
         Some(Err(error)) => {
             log(
                 log_file,
@@ -266,7 +268,7 @@ fn finish(
 }
 /// Runs the entry module's script with no window, GPU or input until its top level finishes, for at most 30 seconds,
 /// then `frames` more frames, for tests of the platform shims. Each frame's GPU command stream is dropped.
-fn headless(options: &Options, frames: u32) -> Result<()> {
+fn headless(options: &Options, frames: u32, gpu_frame_limits: FrameLimits) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -274,6 +276,7 @@ fn headless(options: &Options, frames: u32) -> Result<()> {
     let log: Log = Rc::new(RefCell::new(File::create("host.log")?));
     let page = Page {
         hash: options.hash.clone(),
+        gpu_frame_limits,
         ..Page::default()
     };
     let mut game = Game::open(
@@ -314,11 +317,30 @@ fn headless(options: &Options, frames: u32) -> Result<()> {
     Ok(())
 }
 
+fn gpu_frame_limits() -> Result<FrameLimits> {
+    fn limit(name: &str, default: usize) -> Result<usize> {
+        match std::env::var(name) {
+            Ok(value) => value
+                .parse::<std::num::NonZeroUsize>()
+                .map(|value| value.get())
+                .with_context(|| format!("{name} must be a positive integer")),
+            Err(std::env::VarError::NotPresent) => Ok(default),
+            Err(error) => Err(error).with_context(|| format!("read {name}")),
+        }
+    }
+    let defaults = FrameLimits::default();
+    Ok(FrameLimits {
+        bytes: limit("THREEJSC_GPU_FRAME_MAX_BYTES", defaults.bytes)?,
+        records: limit("THREEJSC_GPU_FRAME_MAX_RECORDS", defaults.records)?,
+    })
+}
+
 fn main() -> Result<()> {
     let options = options()?;
+    let gpu_frame_limits = gpu_frame_limits()?;
     options.jit.apply(options.print_v8_flags);
     if let Some(frames) = options.headless {
-        return headless(&options, frames);
+        return headless(&options, frames, gpu_frame_limits);
     }
     let steps = if let Some(path) = &options.script {
         threejsc_host::script::parse(
@@ -334,11 +356,16 @@ fn main() -> Result<()> {
         }
     }
     let log_file = Rc::new(RefCell::new(File::create("host.log")?));
-    run(&options, &steps, &log_file).inspect_err(|error| {
+    run(&options, &steps, &log_file, gpu_frame_limits).inspect_err(|error| {
         let _ = log(&log_file, &format!("host failed: {error:#}"));
     })
 }
-fn run(options: &Options, steps: &[Step], log_file: &Log) -> Result<()> {
+fn run(
+    options: &Options,
+    steps: &[Step],
+    log_file: &Log,
+    gpu_frame_limits: FrameLimits,
+) -> Result<()> {
     let mut csv = BufWriter::new(File::create("frames.csv")?);
     writeln!(
         csv,
@@ -374,6 +401,7 @@ fn run(options: &Options, steps: &[Step], log_file: &Log) -> Result<()> {
             (f64::from(screen.0) / ratio) as u32,
             (f64::from(screen.1) / ratio) as u32,
         ),
+        gpu_frame_limits,
         audio: threejsc_host::audio::Options {
             device: options.audio_device.clone(),
             out: options.audio_out.clone(),
@@ -419,7 +447,7 @@ fn run(options: &Options, steps: &[Step], log_file: &Log) -> Result<()> {
     let vsync = options.vsync;
     let mut render = Worker::spawn(
         "render",
-        move || Renderer::new(target).inspect_err(|_| initializing.finish()),
+        move || Renderer::new(target, gpu_frame_limits).inspect_err(|_| initializing.finish()),
         move |renderer, frame| {
             let rendered = renderer.frame(frame);
             if let Some(at) = rendered.as_ref().ok().and_then(|rendered| rendered.refresh)

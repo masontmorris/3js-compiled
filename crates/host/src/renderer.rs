@@ -61,6 +61,7 @@ pub struct Renderer {
     adapter: wgpu::Adapter,
     queue: wgpu::Queue,
     executor: threejsc_gpu::Executor,
+    gpu_frame_limits: threejsc_gpu::FrameLimits,
     generation: u64,
     /// The canvas the game draws into, at the size of its drawing buffer. A frame that acquires it
     /// starts from transparent black, and other frames keep the last image, as a browser canvas does.
@@ -317,7 +318,7 @@ impl Target {
     }
 }
 impl Renderer {
-    pub fn new(target: Target) -> Result<Self> {
+    pub fn new(target: Target, gpu_frame_limits: threejsc_gpu::FrameLimits) -> Result<Self> {
         let resources = checked_surface(&target.device, || {
             (
                 game_texture(&target.device, &target.config),
@@ -332,6 +333,7 @@ impl Renderer {
                 target.device.clone(),
                 target.queue.clone(),
             ),
+            gpu_frame_limits,
             adapter: target.adapter,
             generation: 0,
             game,
@@ -396,8 +398,12 @@ impl Renderer {
                     }
                 }
             };
-            self.executor
-                .replay_then(&streams, Some(&mut self.game), Some(&mut trailer))
+            self.executor.replay_then_with_limits(
+                &streams,
+                Some(&mut self.game),
+                Some(&mut trailer),
+                self.gpu_frame_limits,
+            )
         });
         self.window.health.check()?;
         if let Some(error) = trailer_error {
