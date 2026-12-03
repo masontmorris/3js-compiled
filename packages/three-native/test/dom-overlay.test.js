@@ -47,6 +47,20 @@ test('document markup supplies missing head and body wrappers, even for an empty
   assert.deepEqual(document.body.childNodes, []);
 });
 
+test('omitted end tags leave options, list items, paragraphs and table cells as siblings', () => {
+  const { document } = page();
+  applyDocumentMarkup(document, '<select><option>a<option>b<optgroup label=g><option>c</select>' +
+    '<ul><li>one<ul><li>nested</ul><li>two</ul><p>before<div>after</div>' +
+    '<dl><dt>term<dd>definition</dl><table><tr><td>a<th>b<tr><td>c</table>');
+  const select = document.querySelector('select');
+  assert.deepEqual([...select.options].map(option => option.text), ['a', 'b', 'c']);
+  assert.equal(select.options[2].parentElement.label, 'g');
+  assert.deepEqual(document.querySelectorAll('body > ul > li').map(item => item.textContent), ['onenested', 'two']);
+  assert.equal(document.querySelector('p').textContent, 'before');
+  assert.deepEqual(document.querySelectorAll('dl > *').map(item => item.localName), ['dt', 'dd']);
+  assert.deepEqual(document.querySelectorAll('tr').map(row => row.children.length), [2, 1]);
+});
+
 test('a stylesheet HUD measures identically to the same HUD styled inline', () => {
   const sheet = page().document;
   const inline = page().document;

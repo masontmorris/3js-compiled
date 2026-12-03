@@ -1,5 +1,13 @@
 export const VOID = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
 const HEAD = new Set(['base', 'link', 'meta', 'noscript', 'script', 'style', 'template', 'title']);
+const BLOCK_STARTS = 'address article aside blockquote details dialog div dl fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr main menu nav ol p pre search section table ul'.split(' ');
+const IMPLIED_END = new Map([
+  ...BLOCK_STARTS.map(name => [name, ['p']]),
+  ['li', ['p', 'li']], ['dt', ['p', 'dt', 'dd']], ['dd', ['p', 'dt', 'dd']],
+  ['option', ['option']], ['optgroup', ['option', 'optgroup']],
+  ['tr', ['td', 'th', 'tr']], ['td', ['td', 'th']], ['th', ['td', 'th']],
+]);
+const END_SCOPE = new Set(['html', 'head', 'body', 'template', 'button', 'ul', 'ol', 'menu', 'dl', 'table', 'tbody', 'thead', 'tfoot', 'select']);
 
 const entities = new Map([['amp', '&'], ['lt', '<'], ['gt', '>'], ['quot', '"'], ['apos', "'"], ['nbsp', '\u00a0']]);
 function decode(text) {
@@ -56,6 +64,14 @@ export function parseMarkup(document, source, fullDocument = false) {
         stack.splice(1, stack.length, body);
       }
       continue;
+    }
+    const implied = IMPLIED_END.get(name);
+    if (implied) {
+      for (let i = stack.length - 1; i > 0; i--) {
+        const open = stack[i].localName;
+        if (END_SCOPE.has(open) || (open === 'tr' && name !== 'tr')) break;
+        if (implied.includes(open)) stack.length = i;
+      }
     }
     parentFor(name).appendChild(element);
     if (name === 'script' || name === 'style' || name === 'textarea' || name === 'title') {
