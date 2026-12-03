@@ -117,8 +117,9 @@ test('scrolling invalidates the overlay and clips descendants to the scrollport'
   </div>`;
   let frames = 0;
   const paint = createOverlayPainter(document, () => { frames++; });
+  const before = calls.length;
   paint();
-  assert.deepEqual(lastDraw().rect, [15, 40, 20, 10]);
+  assert.equal(calls.length, before, 'content outside the scrollport is not painted at zero scroll');
   document.getElementById('target').scrollIntoView();
   document.getElementById('port').scrollLeft = 4;
   paint();

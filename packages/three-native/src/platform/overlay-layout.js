@@ -145,6 +145,7 @@ export function layoutOverlay(document, styleFor, measureScroll = false) {
   const canvases = new Set();
   const paintOrder = [];
   const layers = [];
+  let hasScrollports = false;
   const skip = element => SKIP.has(element.localName) || element.hidden || styleFor(element).display === 'none';
   function rememberCanvas(element, style) {
     if ((!style.visibility || style.visibility === 'visible') && style.pointerEvents !== 'none') canvases.add(element);
@@ -267,6 +268,10 @@ export function layoutOverlay(document, styleFor, measureScroll = false) {
     box.rect.y += origin.y + box.shiftY;
     boxes.set(box.element, box.rect);
     const style = box.computed.style;
+    if (!hasScrollports && (style.overflow || style.overflowX || style.overflowY)) {
+      const { x, y } = scrollAxes(style);
+      hasScrollports = x || y;
+    }
     const numbered = (positioned(style) || relative(style) || flexItem) && /^[-+]?\d+$/.test(style.zIndex);
     const context = numbered || style.position === 'fixed' ? [] : null;
     layer.push({ box, z: numbered ? Number(style.zIndex) : 0, context });
@@ -325,7 +330,7 @@ export function layoutOverlay(document, styleFor, measureScroll = false) {
   }
   discover(document.documentElement, view.y);
   flatten(layers);
-  const scrollports = measureScroll || hasOverlayScroll(document)
+  const scrollports = measureScroll || hasScrollports || hasOverlayScroll(document)
     ? overlayScrollLayout(document, view, paintOrder, styleFor) : null;
   return { boxes, paintOrder, canvases, scrollports };
 }

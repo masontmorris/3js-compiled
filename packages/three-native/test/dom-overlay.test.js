@@ -16,6 +16,15 @@ const bounds = element => {
   return [x, y, width, height];
 };
 
+test('overflow clips hit targets even when the scroll offset is zero', () => {
+  const { document } = page();
+  document.body.innerHTML = '<section style="width:50px;max-height:30px;overflow:auto">'
+    + '<div style="height:20px"></div><button style="height:20px"></button></section>';
+  const button = document.querySelector('button');
+  assert.equal(document[OVERLAY_HIT](10, 25), button);
+  assert.notEqual(document[OVERLAY_HIT](10, 35), button);
+});
+
 test('scrollIntoView aligns both axes through nested scrollports and updates hit rectangles', () => {
   const { document } = page();
   document.body.innerHTML = `

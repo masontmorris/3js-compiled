@@ -92,7 +92,6 @@ export function overlayScrollLayout(document, view, paintOrder, styleFor) {
     if (port.position.x === 0 && port.position.y === 0) offsets.delete(element);
     else offsets.set(element, port.position);
   }
-  const clipping = hasOverlayScroll(document);
   function translate(rect, chain, clipping) {
     let clip;
     for (let index = chain.length - 1; index >= 0; index--) {
@@ -116,6 +115,6 @@ export function overlayScrollLayout(document, view, paintOrder, styleFor) {
     const own = ports.get(entry.element);
     if (own && entry.element !== root) translate(own.rect, entry.scrollports, false);
   }
-  for (const entry of paintOrder) entry.clip = translate(entry.rect, entry.scrollports, clipping);
+  for (const entry of paintOrder) entry.clip = translate(entry.rect, entry.scrollports, true);
   return ports;
 }
