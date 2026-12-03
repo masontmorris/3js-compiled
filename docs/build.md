@@ -8,8 +8,6 @@ Load `vcvars64.bat` into the shell environment. Add the Cargo, LLVM `bin`, and N
 cargo build --locked -p threejsc-host
 ```
 
-Run `host --entry examples/clear.js` to open a window that changes color on each animation frame. Close the window to exit. On the shared Windows machine, use the GPU lease in [testing](testing.md).
-
 ## Embedded V8 archive
 
 `Cargo.lock` pins the Rust `v8` crate to **150.4.0**. The Cargo checksum covers the crate, not the static library its build script downloads. By default that script selects an asset from [denoland/rusty_v8 v150.4.0](https://github.com/denoland/rusty_v8/releases/tag/v150.4.0) by target, V8 build profile, and enabled V8 features. The host enables `simdutf` through `deno_core`. The build script's `.sum` file records the URL, not a cryptographic digest.
@@ -32,3 +30,5 @@ host --entry examples/clear.js --headless 3 --jitless --print-v8-flags
 ```
 
 This exercises the host's JavaScript frame callbacks without opening a window or using the GPU. It is not a WebAssembly compatibility or Xbox/GDKX support check.
+
+Run `host --entry examples/clear.js` to open a window that changes color on each animation frame. Close the window to exit. On the shared Windows machine, use the GPU lease in [testing](testing.md).
