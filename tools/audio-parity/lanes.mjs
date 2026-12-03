@@ -45,7 +45,7 @@ const lanes = {
     mkdirSync(at('lane5'), { recursive: true });
     const loopback = spawn(loopbackExe, [device, '50', at('lane5', 'loopback.wav')], { stdio: 'inherit' });
     const done = new Promise(r => loopback.on('exit', r));
-    await runHost('examples/audio/realtime.js', '', at('lane5'), { frames: 45 * fps });
+    await runHost('examples/audio/realtime.js', '', at('lane5'), { frames: 45 * fps, args: ['--content-root', resolve('.')] });
     await done;
     node('tools/audio-parity/edge-latency.mjs', device, at('lane5', 'edge-latency.json'));
   },

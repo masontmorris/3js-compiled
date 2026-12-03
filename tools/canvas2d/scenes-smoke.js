@@ -1,6 +1,7 @@
 // Runs every scene of the canvas 2D example headless, with no renderer, for 60 frames each, and logs what each
 // scene logs, so a scene's drawing can be checked with no GPU.
-//   host --headless 1 --entry tools/canvas2d/scenes-smoke.js [--hash pally=<folder URL>]
+//   host --headless 1 --entry tools/canvas2d/scenes-smoke.js --content-root . [--hash pally=<folder URL>]
+// If supplying Pally fonts, the content root must also contain their folder.
 import { SCENES } from '../../examples/canvas2d/src/scenes.js';
 
 const fonts = new URL('../../examples/canvas2d/fonts/', import.meta.url);

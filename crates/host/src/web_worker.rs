@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::platform;
+use crate::platform::{self, content_root::ContentRoot};
 
 const BOOTSTRAP: &str = "threejsc:/platform/worker_scope.js";
 const SHUTDOWN: Duration = Duration::from_millis(500);
@@ -124,6 +124,7 @@ impl Worker {
 
 struct Script {
     url: ModuleSpecifier,
+    content_root: ContentRoot,
     source: Option<String>,
     module: bool,
     name: String,
@@ -324,11 +325,13 @@ fn op_worker_spawn(
     #[string] name: String,
 ) -> Result<u32, JsErrorBox> {
     let url = ModuleSpecifier::parse(url).map_err(JsErrorBox::from_err)?;
+    let content_root = state.borrow::<ContentRoot>().clone();
     state.borrow_mut::<Workers>().reap();
     state
         .borrow_mut::<Workers>()
         .spawn(Script {
             url,
+            content_root,
             source,
             module,
             name,
@@ -492,20 +495,24 @@ fn op_worker_run_classic<'s>(
     ))
 }
 
-fn read_script(url: &ModuleSpecifier) -> Result<String> {
+fn read_script(url: &ModuleSpecifier, content_root: &ContentRoot) -> Result<String> {
     let path = url
         .to_file_path()
         .ok()
         .context("worker scripts must use file: or blob: URLs")?;
+    let path = content_root
+        .check(&path)
+        .with_context(|| format!("load worker script {url}"))?;
     let bytes = std::fs::read(path).with_context(|| format!("read worker script {url}"))?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[op2]
 #[string]
-fn op_worker_import(#[string] url: &str) -> Result<String, JsErrorBox> {
+fn op_worker_import(state: &mut OpState, #[string] url: &str) -> Result<String, JsErrorBox> {
     let url = ModuleSpecifier::parse(url).map_err(JsErrorBox::from_err)?;
-    read_script(&url).map_err(|error| JsErrorBox::generic(format!("{error:#}")))
+    read_script(&url, state.borrow::<ContentRoot>())
+        .map_err(|error| JsErrorBox::generic(format!("{error:#}")))
 }
 
 #[op2(fast)]
@@ -542,6 +549,7 @@ fn run(
 ) -> Result<()> {
     let Script {
         url,
+        content_root,
         source,
         module,
         name,
@@ -554,7 +562,7 @@ fn run(
         .build()?;
     let result = runtime.block_on(async {
         let mut js = JsRuntime::try_new(RuntimeOptions {
-            module_loader: Some(Rc::new(platform::Loader::new())),
+            module_loader: Some(Rc::new(platform::Loader::new(content_root.clone()))),
             extensions: vec![scope_ext::init(), main_ext::init()],
             ..Default::default()
         })
@@ -573,6 +581,7 @@ fn run(
             start: Instant::now(),
         });
         js.op_state().borrow_mut().put(Workers::new(object_urls));
+        js.op_state().borrow_mut().put(content_root.clone());
         let worker = async {
             let config = serde_json::json!({"href": url.as_str(), "name": name, "module": module});
             js.execute_script(
@@ -600,7 +609,7 @@ fn run(
             } else {
                 let source = match source {
                     Some(source) => source.clone(),
-                    None => read_script(url)?,
+                    None => read_script(url, content_root)?,
                 };
                 let entry = js.execute_script("host:worker-start", "__workerStart")?;
                 let start = {
@@ -640,9 +649,11 @@ mod tests {
 
     #[test]
     fn shutdown_interrupts_a_running_worker_and_joins_its_thread() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let mut workers = Workers::default();
         let id = workers.spawn(Script {
             url: ModuleSpecifier::parse("blob:null/worker")?,
+            content_root: ContentRoot::new(dir.path())?,
             source: Some("postMessage('running'); for (;;) {}".into()),
             module: false,
             name: String::new(),
