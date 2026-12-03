@@ -773,6 +773,7 @@ fn run(
         let submitted = Instant::now();
         game.idle(render.worker.job_time_left())?;
         let rendered = render.worker.submit(Frame {
+            overlay: game.take_overlay(),
             index: frame,
             generation: game.generation(),
             started,

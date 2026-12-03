@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 use threejsc_gpu::{GPU_TIMEOUT, map_buffer, wait_for_gpu};
+use threejsc_host::overlay::{Compositor, OverlayFrame};
 use wgpu::rwh::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle};
 
 const CANVAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
@@ -21,6 +22,7 @@ pub struct Frame {
     /// The streams the page submitted for this frame, in order.
     pub commands: Vec<Vec<u8>>,
     pub captures: Vec<PathBuf>,
+    pub overlay: Option<OverlayFrame>,
 }
 pub struct Rendered {
     pub index: u64,
@@ -87,6 +89,7 @@ struct Presenter {
     /// A copy of `game` and its bilinear bind group for `stretch`, kept while `game` keeps its
     /// size. `game` has a canvas's usages, which exclude sampling.
     scaled: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    overlay: Option<Compositor>,
 }
 /// A frame's surface texture, and the buffer that receives a copy of it for the frame's captures.
 struct Shown {
@@ -250,18 +253,23 @@ fn surface_config(
     (width, height): (u32, u32),
     vsync: bool,
 ) -> Option<wgpu::SurfaceConfiguration> {
+    let format = surface_format(&caps.formats)?;
     Some(wgpu::SurfaceConfiguration {
         usage: caps.usages
             & (wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::COPY_DST),
-        format: surface_format(&caps.formats)?,
+        format,
         width: width.max(1),
         height: height.max(1),
         present_mode: present_mode(&caps.present_modes, vsync),
         desired_maximum_frame_latency: 2,
         alpha_mode: *caps.alpha_modes.first()?,
-        view_formats: vec![],
+        view_formats: format
+            .is_srgb()
+            .then(|| format.remove_srgb_suffix())
+            .into_iter()
+            .collect(),
         color_space: wgpu::SurfaceColorSpace::Auto,
     })
 }
@@ -407,6 +415,7 @@ impl Renderer {
             window: Presenter {
                 stretch,
                 scaled: None,
+                overlay: None,
                 surface: target.surface,
                 instance: target.instance,
                 handles: target.handles,
@@ -439,12 +448,12 @@ impl Renderer {
         if drawable {
             self.window.resize(frame.size)?;
         }
-        let capture = !frame.captures.is_empty();
         let mut acquired = None;
         let mut trailer_error = None;
         let replay = (!frame.commands.is_empty()).then(|| {
             let streams: Vec<&[u8]> = frame.commands.iter().map(Vec::as_slice).collect();
             let (window, drawn) = (&mut self.window, self.drawn);
+            let queue = &self.queue;
             let mut trailer = |canvas: &wgpu::Texture, used: bool| {
                 if !drawable {
                     return None;
@@ -452,7 +461,7 @@ impl Renderer {
                 let shown = acquired.insert(window.acquire()).as_mut().ok()?.as_mut()?;
                 let device = window.device.clone();
                 match checked_surface(&device, || {
-                    window.encode(shown, canvas, drawn || used, frame.clear, capture)
+                    window.encode(shown, canvas, drawn || used, queue, &frame)
                 }) {
                     Ok((commands, buffer)) => {
                         shown.capture = buffer;
@@ -492,7 +501,7 @@ impl Renderer {
                 let submitted = checked_surface(&device, || {
                     let (commands, buffer) =
                         self.window
-                            .encode(&shown, &self.game, self.drawn, frame.clear, capture);
+                            .encode(&shown, &self.game, self.drawn, &self.queue, &frame);
                     self.queue.submit([commands]);
                     buffer
                 });
@@ -558,6 +567,7 @@ impl Presenter {
         self.health.check()?;
         self.stretch = stretch.context("create the window pipeline on the new device")?;
         self.scaled = None;
+        self.overlay = None;
         self.configure().context("adopt the new window device")
     }
 
@@ -627,10 +637,11 @@ impl Presenter {
         shown: &Shown,
         canvas: &wgpu::Texture,
         drawn: bool,
-        clear: [f64; 4],
-        capture: bool,
+        queue: &wgpu::Queue,
+        frame: &Frame,
     ) -> (wgpu::CommandBuffer, Option<wgpu::Buffer>) {
         let target = &shown.surface.texture;
+        let capture = !frame.captures.is_empty();
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -651,18 +662,18 @@ impl Presenter {
                     dimension: wgpu::TextureDimension::D2,
                     format: target.format(),
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
+                    view_formats: &self.config.view_formats,
                 })
             });
         let destinations = std::iter::once(target).chain(capture_texture.as_ref());
         if !drawn {
-            let [r, g, b, a] = clear;
+            let [r, g, b, a] = frame.clear;
             let [r, g, b] = if target.format().is_srgb() {
                 [r, g, b].map(srgb_to_linear)
             } else {
                 [r, g, b]
             };
-            for dest in destinations {
+            for dest in destinations.clone() {
                 let view = dest.create_view(&Default::default());
                 window_pass(&mut encoder, &view, wgpu::Color { r, g, b, a });
             }
@@ -686,7 +697,7 @@ impl Presenter {
                 copy.as_image_copy(),
                 canvas.size(),
             );
-            for dest in destinations {
+            for dest in destinations.clone() {
                 let view = dest.create_view(&Default::default());
                 let mut pass = window_pass(&mut encoder, &view, wgpu::Color::TRANSPARENT);
                 pass.set_pipeline(&self.stretch);
@@ -694,8 +705,11 @@ impl Presenter {
                 pass.draw(0..3, 0..1);
             }
         }
-        // Overlays that composite over the game frame, such as E2's UI, draw here so captures
-        // include them.
+        if let Some(overlay) = &frame.overlay {
+            self.overlay
+                .get_or_insert_with(|| Compositor::new(&self.device, self.config.format))
+                .encode(&self.device, queue, &mut encoder, destinations, overlay);
+        }
         let capture = capture.then(|| {
             let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("capture"),

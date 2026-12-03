@@ -25,7 +25,7 @@ use threejsc_gpu::{DecodeError, FrameBudget, FrameLimits};
 use threejsc_host::audio::{Audio, Recording};
 use threejsc_host::platform::content_root::ContentRoot;
 use threejsc_host::worker::{FRAME_TIMEOUT, SHUTDOWN_TIMEOUT, join_until};
-use threejsc_host::{canvas2d, platform, web_worker};
+use threejsc_host::{canvas2d, overlay, platform, web_worker};
 
 pub type Log = Rc<RefCell<Option<File>>>;
 struct State {
@@ -630,6 +630,7 @@ impl<'a> Game<'a> {
                 platform::extension::init(),
                 threejsc_host::audio::extension::init(),
                 canvas2d::extension::init(),
+                overlay::extension::init(),
                 web_worker::main_ext::init(),
             ],
             ..Default::default()
@@ -815,11 +816,15 @@ impl<'a> Game<'a> {
         self.check_gpu_failure()?;
         self.navigate()?;
         self.check_gpu_failure()?;
+        let _ = self.take_overlay();
         let result = self.js.execute_script("host:frame", "__hostFrame()");
         self.check_gpu_failure()?;
         result?;
         self.tick()?;
         Ok(self.clear_color())
+    }
+    pub fn take_overlay(&mut self) -> Option<overlay::OverlayFrame> {
+        overlay::take(&mut self.js.op_state().borrow_mut())
     }
     fn clear_color(&self) -> [f64; 4] {
         self.js.op_state().borrow().borrow::<ClearColor>().rgba()
@@ -1074,6 +1079,67 @@ mod tests {
             color = game.frame()?;
         }
         assert_eq!(color, [1.0, 1.0, 0.0, 1.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn dom_overlay_rasterizes_a_hud_and_dispatches_host_clicks() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let log = Rc::new(RefCell::new(None));
+        let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/dom-overlay.js");
+        let mut game = Game::new(entry, log, &runtime, None, (96, 72), None)?;
+        let started = Instant::now();
+        while !game.evaluated() {
+            game.frame()?;
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "overlay fixture did not load"
+            );
+        }
+        game.frame()?;
+        let overlay = game.take_overlay().context("no HUD pixels")?;
+        assert_eq!(overlay.dimensions(), (96, 72));
+        let pixel = |x: usize, y: usize| {
+            let start = (y * 96 + x) * 4;
+            &overlay.premultiplied_rgba()[start..start + 4]
+        };
+        assert_eq!(pixel(7, 10), [0, 0, 0, 0]);
+        assert_eq!(pixel(8, 10), [255, 0, 0, 255]);
+        assert_eq!(pixel(12, 12), [32, 64, 96, 255]);
+        assert_eq!(pixel(15, 15), [0, 128, 0, 255]);
+        assert_eq!(pixel(41, 15), [32, 64, 96, 255]);
+        assert_eq!(pixel(67, 15), [0, 0, 255, 255]);
+        assert_eq!(pixel(75, 44), [255, 255, 0, 255]);
+        assert_eq!(pixel(90, 61), [128, 0, 0, 128]);
+        assert!(
+            (14..30).any(|y| (44..66).any(|x| pixel(x, y)[0] > 150)),
+            "HUD text was not rasterized"
+        );
+
+        for (x, y) in [(46, 18), (2, 2)] {
+            for kind in ["pointerdown", "pointerup"] {
+                game.event(
+                    &serde_json::json!({"type": kind, "clientX": x, "clientY": y, "button": 0}),
+                )?;
+            }
+        }
+        assert!(game.condition("overlayClicks.join(',') === 'button:2:true,canvas'")?);
+        game.event(&serde_json::json!({"type": "resize", "width": 96, "height": 72, "ratio": 2}))?;
+        game.frame()?;
+        assert_eq!(
+            game.take_overlay()
+                .context("no HiDPI HUD pixels")?
+                .dimensions(),
+            (192, 144)
+        );
+        game.event(&serde_json::json!({"type": "hide-hud"}))?;
+        game.frame()?;
+        assert!(
+            game.take_overlay().is_none(),
+            "removed HUD must not leave stale pixels"
+        );
         Ok(())
     }
 

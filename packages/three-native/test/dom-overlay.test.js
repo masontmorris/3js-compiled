@@ -1,0 +1,210 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { Document } from '../src/platform/dom.js';
+import { InputRouter, addEventListener, dispatchEvent } from '../src/platform/events.js';
+
+function page() {
+  const window = { addEventListener, dispatchEvent, innerWidth: 200, innerHeight: 120 };
+  const document = new Document(window);
+  window.document = document;
+  return { window, document };
+}
+
+const bounds = element => {
+  const { x, y, width, height } = element.getBoundingClientRect();
+  return [x, y, width, height];
+};
+
+test('innerHTML creates editable text and element nodes with inert script content', () => {
+  const { document } = page();
+  const menu = document.createElement('section');
+  menu.innerHTML = 'Score &amp; <button class="primary" data-id="a>b">go &#x2192;</button><!-- note --><script>let x = "<div>";</script>';
+  const button = menu.querySelector('button.primary');
+  assert.equal(menu.firstChild.data, 'Score & ');
+  assert.equal(button.getAttribute('data-id'), 'a>b');
+  assert.equal(button.textContent, 'go →');
+  assert.equal(menu.querySelector('script').textContent, 'let x = "<div>";');
+  assert.equal(menu.querySelector('div'), null);
+  button.classList.remove('primary');
+  button.textContent = 'Play';
+  menu.removeChild(menu.lastChild);
+  assert.equal(menu.innerHTML, 'Score &amp; <button class="" data-id="a>b">Play</button>');
+  menu.innerHTML = '';
+  assert.equal(button.parentNode, null);
+  assert.equal(menu.childNodes.length, 0);
+});
+
+test('fixed boxes use the viewport while absolute descendants use their positioned ancestor', () => {
+  const { document, window } = page();
+  document.body.innerHTML = `<section style="position:fixed;right:10px;top:12px;width:50%;height:40px;padding:4px;border:2px solid red;display:flex;align-items:center;gap:8px">
+    <div style="width:18px;height:10px"></div><div style="width:20px;height:12px"></div>
+    <div id="absolute" style="position:absolute;right:3px;bottom:5px;width:20px;height:10px"></div>
+    <div id="fixed" style="position:fixed;left:4px;bottom:0;width:8px;height:6px"></div></section>`;
+  const menu = document.body.firstElementChild;
+  assert.deepEqual(bounds(menu), [78, 12, 112, 52]);
+  assert.deepEqual(bounds(menu.children[0]), [84, 33, 18, 10]);
+  assert.deepEqual(bounds(menu.children[1]), [110, 32, 20, 12]);
+  assert.deepEqual(bounds(menu.children[2]), [165, 47, 20, 10]);
+  assert.deepEqual(bounds(menu.children[3]), [4, 114, 8, 6]);
+  window.innerWidth = 240;
+  assert.deepEqual(bounds(menu), [98, 12, 132, 52]);
+  menu.remove();
+  assert.deepEqual(bounds(menu.children[0]), [0, 0, 0, 0]);
+});
+
+test('host pointer facts target the frontmost overlay box, bubble, and fall through to the canvas', () => {
+  const { document, window } = page();
+  document.body.innerHTML = `<canvas></canvas>
+    <section style="position:fixed;inset:0;pointer-events:none">
+      <button style="position:absolute;left:8px;top:8px;width:30px;height:30px;pointer-events:auto;z-index:1">front</button>
+      <button style="position:absolute;left:8px;top:8px;width:30px;height:30px;pointer-events:auto">back</button>
+    </section><canvas hidden></canvas>`;
+  const [canvas, menu] = document.body.children;
+  const [front, back] = menu.children;
+  const router = new InputRouter(window, document);
+  const seen = [];
+  front.addEventListener('pointerdown', event => seen.push(['down', event.target.textContent, event.offsetX, event.isTrusted]));
+  menu.addEventListener('click', event => seen.push(['bubble', event.target.textContent]));
+  canvas.addEventListener('click', () => seen.push(['canvas']));
+  const click = (clientX, clientY) => {
+    for (const type of ['pointerdown', 'pointerup']) router.pointer({ type, clientX, clientY, button: 0 });
+  };
+  click(12, 12);
+  front.style.display = 'none';
+  click(12, 12);
+  menu.removeChild(back);
+  click(12, 12);
+  assert.deepEqual(seen, [['down', 'front', 4, true], ['bubble', 'front'], ['bubble', 'back'], ['canvas']]);
+});
+
+test('reverse flex places the first child at the main-axis end and inherits font shorthand', () => {
+  const { document } = page();
+  document.body.innerHTML = `<section style="display:flex;flex-direction:column-reverse;align-items:flex-start;gap:2px;width:40px;height:50px;font:20px sans-serif">
+    <div>Hi</div><div style="width:8px;height:12px"></div></section>`;
+  const [first, second] = document.body.firstElementChild.children;
+  assert.deepEqual(bounds(first), [0, 26, 24, 24]);
+  assert.deepEqual(bounds(second), [0, 12, 8, 12]);
+});
+
+test('an unstyled game canvas inside a flex wrapper still fills the viewport and receives clicks', () => {
+  const { document, window } = page();
+  document.body.innerHTML = `<main style="display:flex;width:80px;height:60px"><canvas></canvas>
+    <button style="width:20px;height:20px">HUD</button></main>`;
+  const canvas = document.querySelector('canvas');
+  const router = new InputRouter(window, document);
+  const seen = [];
+  canvas.addEventListener('click', () => seen.push('canvas'));
+  document.querySelector('button').addEventListener('click', () => seen.push('button'));
+  for (const [clientX, clientY] of [[150, 100], [5, 5]]) {
+    for (const type of ['pointerdown', 'pointerup']) router.pointer({ type, clientX, clientY, button: 0 });
+  }
+  assert.deepEqual(seen, ['canvas', 'button']);
+  assert.deepEqual(bounds(canvas), [0, 0, 200, 120]);
+});
+
+test('host clicks do not focus or activate disabled HUD buttons', () => {
+  const { document, window } = page();
+  document.body.innerHTML = `<button disabled style="position:fixed;left:20px;top:20px;width:60px;height:30px"><span>Play</span></button>`;
+  const button = document.querySelector('button');
+  const router = new InputRouter(window, document);
+  const seen = [];
+  button.addEventListener('click', event => seen.push(event.isTrusted));
+  function click() {
+    for (const type of ['pointerdown', 'pointerup']) router.pointer({ type, clientX: 22, clientY: 22, button: 0 });
+  }
+  click();
+  assert.deepEqual(seen, []);
+  assert.equal(document.activeElement, document.body);
+  button.disabled = false;
+  click();
+  assert.deepEqual(seen, [true]);
+  assert.equal(document.activeElement, button);
+});
+
+test('an absolute HUD control uses its non-flex relative wrapper as the containing block', () => {
+  const { document } = page();
+  document.body.innerHTML = `<section style="position:relative;left:40px;top:25px;width:80px;height:40px;padding:3px;border:2px solid black">
+    <div><button style="position:absolute;right:5px;bottom:4px;width:20px;height:10px">Go</button></div>
+    <span style="position:fixed;right:0;top:0;width:8px;height:8px"></span></section>`;
+  assert.deepEqual(bounds(document.querySelector('button')), [103, 59, 20, 10]);
+  assert.deepEqual(bounds(document.querySelector('section')), [40, 25, 90, 50]);
+  assert.deepEqual(bounds(document.querySelector('span')), [192, 0, 8, 8]);
+});
+
+test('a flex row stretches auto-height items to its content height by default', () => {
+  const { document } = page();
+  document.body.innerHTML = `<section style="position:fixed;left:10px;top:20px;width:80px;height:40px;padding:4px;border:2px solid black;display:flex">
+    <button style="width:20px;padding:2px;border:1px solid black"></button>
+    <div style="width:12px;height:8px"></div>
+    <div style="width:10px;align-self:flex-start"></div>
+    <div style="width:18px;height:0"></div></section>`;
+  const [button, fixedHeight, start, zeroHeight] = document.querySelector('section').children;
+  assert.deepEqual(bounds(button), [16, 26, 26, 40]);
+  assert.deepEqual(bounds(fixedHeight), [42, 26, 12, 8]);
+  assert.deepEqual(bounds(start), [54, 26, 10, 0]);
+  assert.deepEqual(bounds(zeroHeight), [64, 26, 18, 0]);
+});
+
+test('a game canvas stays viewport-sized with position relative and no CSS size', () => {
+  const { document, window } = page();
+  document.body.innerHTML = `<canvas style="position:relative"></canvas>
+    <section style="position:relative;width:200px;height:120px;pointer-events:none">
+      <button style="position:absolute;width:30px;height:30px;pointer-events:auto">HUD</button>
+    </section>`;
+  const router = new InputRouter(window, document);
+  const [canvas, panel] = document.body.children;
+  const seen = [];
+  canvas.addEventListener('click', () => seen.push('canvas'));
+  panel.addEventListener('click', event => seen.push(event.target.localName));
+  for (const [clientX, clientY] of [[150, 100], [5, 5]]) {
+    for (const type of ['pointerdown', 'pointerup']) router.pointer({ type, clientX, clientY, button: 0 });
+  }
+  assert.deepEqual(bounds(canvas), [0, 0, 200, 120]);
+  assert.deepEqual(seen, ['canvas', 'button']);
+});
+
+test('a relative wrapper with auto z-index does not trap its fixed child below other overlays', () => {
+  const { document, window } = page();
+  document.body.innerHTML = `<section style="position:relative;width:100px;height:80px">
+    <button id="high" style="position:fixed;left:0;top:0;width:20px;height:20px;z-index:5">High</button>
+    </section><button id="low" style="position:fixed;left:0;top:0;width:20px;height:20px;z-index:1">Low</button>`;
+  const router = new InputRouter(window, document);
+  const seen = [];
+  document.body.addEventListener('click', event => seen.push(event.target.id));
+  function click() {
+    for (const type of ['pointerdown', 'pointerup']) router.pointer({ type, clientX: 5, clientY: 5, button: 0 });
+  }
+  click();
+  assert.deepEqual(seen, ['high']);
+  document.querySelector('section').style.zIndex = '0';
+  click();
+  assert.deepEqual(seen, ['high', 'low']);
+});
+
+test('relative block siblings stack in flow without reserving their visual offsets', () => {
+  const { document } = page();
+  document.body.innerHTML = `<main>
+    <section id="first" style="position:relative;top:7px;width:80px;height:20px"></section>
+    <span id="fixed" style="position:fixed;top:2px;width:8px;height:8px"></span>
+    <div><section id="second" style="position:relative;width:80px;height:30px"></section></div>
+    <section id="third" style="position:relative;top:-4px;width:80px;height:20px"></section>
+    </main>`;
+  assert.deepEqual(bounds(document.getElementById('first')), [0, 7, 80, 20]);
+  assert.deepEqual(bounds(document.getElementById('second')), [0, 20, 80, 30]);
+  assert.deepEqual(bounds(document.getElementById('third')), [0, 46, 80, 20]);
+  assert.deepEqual(bounds(document.getElementById('fixed')), [0, 2, 8, 8]);
+});
+
+test('inline style assignment and setProperty trim z-index before hit testing', () => {
+  const { document, window } = page();
+  document.body.innerHTML = `<button id="high" style="position:fixed;width:20px;height:20px"></button>
+    <button id="low" style="position:fixed;width:20px;height:20px;z-index:1"></button>`;
+  const high = document.getElementById('high');
+  const router = new InputRouter(window, document);
+  high.style.zIndex = ' 5 ';
+  assert.equal(high.style.zIndex, '5');
+  assert.equal(router.hit(5, 5), high);
+  high.style.setProperty('z-index', '\t 6 ');
+  assert.equal(high.style.getPropertyValue('z-index'), '6');
+  assert.equal(router.hit(5, 5), high);
+});
