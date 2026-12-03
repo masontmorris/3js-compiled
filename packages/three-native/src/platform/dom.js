@@ -103,6 +103,7 @@ const OWNER = Symbol('owner');
 const READ_ONLY = Symbol('readOnly');
 const CHECK_WRITABLE = Symbol('checkWritable');
 const cssName = key => key === 'cssFloat' ? 'float' : key.startsWith('-') ? key : kebab(key).replace(/^webkit-/, '-webkit-');
+const cssNames = new Map([...CSS_PROPERTIES].map(key => [key, cssName(key)]));
 const propertyName = name => name.startsWith('--') ? name : name.toLowerCase();
 const cssStringsOrComments = /"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\/\*[\s\S]*?(?:\*\/|$)/g;
 const withoutComments = text => text.replace(cssStringsOrComments, token => token.startsWith('/*') ? '' : token);
@@ -129,8 +130,15 @@ export class CSSStyleDeclaration {
     this[OWNER] = element;
     this[READ_ONLY] = readOnly;
     return new Proxy(this, {
-      get: (target, key, receiver) => typeof key === 'string' && !(key in target) && (CSS_PROPERTIES.has(key) || target[DECLARATIONS].has(cssName(key)))
-        ? target.getPropertyValue(cssName(key)) : Reflect.get(target, key, receiver),
+      get: (target, key, receiver) => {
+        if (typeof key === 'string' && !(key in target)) {
+          const name = cssNames.get(key);
+          if (name !== undefined) return target.getPropertyValue(name);
+          const custom = cssName(key);
+          if (target[DECLARATIONS].has(custom)) return target.getPropertyValue(custom);
+        }
+        return Reflect.get(target, key, receiver);
+      },
       set: (target, key, value, receiver) => {
         if (typeof key !== 'string' || key in target || !(CSS_PROPERTIES.has(key) || target[DECLARATIONS].has(cssName(key)))) return Reflect.set(target, key, value, receiver);
         target.setProperty(cssName(key), value);
@@ -461,6 +469,7 @@ function* expandedDeclarations(declarations) {
 }
 
 function substituteVariables(value, custom) {
+  if (!/var\(/i.test(value)) return value.trim();
   let end = 0, result = '';
   for (const match of value.matchAll(/"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|(?<![\w-])var\(/gi)) {
     if (match.index < end || !/^var\(/i.test(match[0])) continue;
