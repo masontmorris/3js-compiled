@@ -7,6 +7,8 @@ const rect = (x, y, width, height) => ({ x, y, width, height });
 const positioned = style => style.position === 'absolute' || style.position === 'fixed';
 const relative = style => style.position === 'relative';
 const flex = style => style.display === 'flex' || style.display === 'inline-flex';
+const viewportCanvas = element => element.localName === 'canvas' && !positioned(element.style)
+  && !element.style.width && !element.style.height;
 const nonnegative = value => Math.max(0, value ?? 0);
 
 export function viewport(document) {
@@ -137,7 +139,7 @@ export function layoutOverlay(document) {
         if (run) children.push(run);
       } else if (child.nodeType === 1 && !skip(child)) {
         if (positioned(child.style)) floating.push(child);
-        else if (child.localName === 'canvas' && !child.style.width && !child.style.height) rememberCanvas(child, computedStyle);
+        else if (viewportCanvas(child)) rememberCanvas(child, computedStyle);
         else {
           const align = alignment(child.style.alignSelf, style.alignItems);
           const stretch = align === 'normal' || align === 'stretch';
@@ -198,6 +200,10 @@ export function layoutOverlay(document) {
   const roots = [];
   function discover(element, parent) {
     if (!element || skip(element)) return;
+    if (viewportCanvas(element)) {
+      rememberCanvas(element, parent);
+      return;
+    }
     if (positioned(element.style) || relative(element.style) || flex(element.style)) {
       roots.push(size(element, parent, view, { width: !positioned(element.style) && element.style.display !== 'inline-flex' }));
       return;

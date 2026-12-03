@@ -144,3 +144,21 @@ test('a flex row stretches auto-height items to its content height by default', 
   assert.deepEqual(bounds(start), [54, 26, 10, 0]);
   assert.deepEqual(bounds(zeroHeight), [64, 26, 18, 0]);
 });
+
+test('a game canvas stays viewport-sized with position relative and no CSS size', () => {
+  const { document, window } = page();
+  document.body.innerHTML = `<canvas style="position:relative"></canvas>
+    <section style="position:relative;width:200px;height:120px;pointer-events:none">
+      <button style="position:absolute;width:30px;height:30px;pointer-events:auto">HUD</button>
+    </section>`;
+  const router = new InputRouter(window, document);
+  const [canvas, panel] = document.body.children;
+  const seen = [];
+  canvas.addEventListener('click', () => seen.push('canvas'));
+  panel.addEventListener('click', event => seen.push(event.target.localName));
+  for (const [clientX, clientY] of [[150, 100], [5, 5]]) {
+    for (const type of ['pointerdown', 'pointerup']) router.pointer({ type, clientX, clientY, button: 0 });
+  }
+  assert.deepEqual(bounds(canvas), [0, 0, 200, 120]);
+  assert.deepEqual(seen, ['canvas', 'button']);
+});
