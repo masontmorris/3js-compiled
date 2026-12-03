@@ -491,12 +491,13 @@ export class HTMLImageElement extends HTMLElement {
     this.naturalHeight = 0;
     this.currentSrc = '';
     this.decoding = 'auto';
-    this.loading = 'eager';
     this.generation = 0;
     this.loaded = null;
   }
   get src() { return this.getAttribute('src') ?? ''; }
   set src(value) { this.setAttribute('src', value); }
+  get loading() { return this.getAttribute('loading')?.toLowerCase() === 'lazy' ? 'lazy' : 'eager'; }
+  set loading(value) { this.setAttribute('loading', value); }
   [ATTRIBUTE_CHANGED](name) {
     if (name === 'src') this.#load(this.getAttribute('src'));
   }

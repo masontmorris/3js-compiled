@@ -1,7 +1,7 @@
 import { isStylesheetLink } from './dom.js';
 import { applyDocumentMarkup } from './dom-markup.js';
 import { Event, trusted } from './events.js';
-import { fetch, resolveContentUrl } from './images.js';
+import { fetch, HTMLImageElement, resolveContentUrl } from './images.js';
 import { MutationObserver } from './observers.js';
 
 export function resolveHtmlAssetUrl(value, base, contentRoot) {
@@ -80,6 +80,9 @@ export function createHtmlLoader(document, contentRoot, registerInline, log) {
     }
     document.readyState = 'interactive';
     document.dispatchEvent(trusted(new Event('DOMContentLoaded', { bubbles: true })));
+    const pendingImages = document.querySelectorAll('img')
+      .filter(image => image instanceof HTMLImageElement && image.loading !== 'lazy' && !image.complete);
+    if (pendingImages.length) await Promise.allSettled(pendingImages.map(image => image.decode()));
     document.readyState = 'complete';
     document.defaultView.dispatchEvent(trusted(new Event('load')));
   };
