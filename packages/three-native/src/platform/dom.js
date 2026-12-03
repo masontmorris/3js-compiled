@@ -341,10 +341,13 @@ function* descendants(root) {
 
 const LINKED_SHEETS = Symbol('linkedSheets');
 const overlayRevisions = new WeakMap();
+const styleRevisions = new WeakMap();
 export const overlayRevision = document => overlayRevisions.get(document) ?? 0;
-export function invalidateOverlay(node) {
+export function invalidateOverlay(node, stylesChanged = false) {
   const document = node.getRootNode();
-  if (document.nodeType === 9) overlayRevisions.set(document, overlayRevision(document) + 1);
+  if (document.nodeType !== 9) return;
+  overlayRevisions.set(document, overlayRevision(document) + 1);
+  if (stylesChanged) styleRevisions.set(document, (styleRevisions.get(document) ?? 0) + 1);
 }
 const parsedSheets = new WeakMap();
 const INLINE_SPECIFICITY = [1, 0, 0, 0];
@@ -518,7 +521,7 @@ function indexStyleRules(document) {
 
 export function createStyleResolver(document) {
   const candidates = indexStyleRules(document);
-  const styles = new Map();
+  const styles = new WeakMap();
   function resolve(element) {
     if (styles.has(element)) return styles.get(element);
     const winners = new Map();
@@ -583,6 +586,19 @@ export function createStyleResolver(document) {
     return style;
   }
   return resolve;
+}
+
+const overlayStyles = new WeakMap();
+export function overlayStyleResolver(document) {
+  const view = document.defaultView;
+  const width = view?.innerWidth, height = view?.innerHeight, ratio = view?.devicePixelRatio;
+  const revision = styleRevisions.get(document);
+  let cache = overlayStyles.get(document);
+  if (!cache || cache.revision !== revision || cache.width !== width || cache.height !== height || cache.ratio !== ratio) {
+    cache = { width, height, ratio, revision, resolve: createStyleResolver(document) };
+    overlayStyles.set(document, cache);
+  }
+  return cache.resolve;
 }
 
 export function getComputedStyle(element) {
@@ -1204,7 +1220,7 @@ export class HTMLOptionElement extends DisableableElement {
     else if (name === 'selected' || name === 'disabled') optionContext(this.parentElement)?.select[RESET_SELECTION]();
   }
   #updateSelected(value) {
-    invalidateOverlay(this);
+    invalidateOverlay(this, true);
     this[SELECTED] = value;
     const select = optionContext(this.parentElement)?.select;
     if (select && value && !select.multiple) {
@@ -1320,7 +1336,7 @@ export class HTMLSelectElement extends DisableableElement {
     this.#choose(options => options.find(option => option.value === value));
   }
   #choose(find) {
-    invalidateOverlay(this);
+    invalidateOverlay(this, true);
     const options = listOptions(this);
     const selected = find(options);
     for (const option of options) option[SELECTED] = false;
@@ -1463,7 +1479,7 @@ export class Document extends Node {
     if (link.ownerDocument !== this || link.localName !== 'link') throw new TypeError('Expected a link element owned by this document.');
     if (text === null) this[LINKED_SHEETS].delete(link);
     else this[LINKED_SHEETS].set(link, { href: link.getAttribute('href'), text: String(text), base });
-    invalidateOverlay(link);
+    invalidateOverlay(link, true);
   }
   get nodeName() { return '#document'; }
   get documentElement() { return this.firstElementChild; }
@@ -1513,7 +1529,7 @@ export class Document extends Node {
     const next = element ?? this.body;
     if (old === next) return;
     this.activeNode = element;
-    invalidateOverlay(this);
+    invalidateOverlay(this, true);
     if (old && old !== this.body) {
       old.dispatchEvent(trusted(new FocusEvent('blur', { view: this.defaultView, relatedTarget: null, composed: true })));
       old.dispatchEvent(trusted(new FocusEvent('focusout', { bubbles: true, view: this.defaultView, relatedTarget: null, composed: true })));

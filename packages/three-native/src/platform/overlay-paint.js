@@ -1,5 +1,5 @@
 import { layoutOverlay, length, OVERLAY_MEASURE, viewport } from './overlay-layout.js';
-import { createStyleResolver, declarationBase, invalidateOverlay, overlayRevision } from './dom.js';
+import { declarationBase, invalidateOverlay, overlayRevision, overlayStyleResolver } from './dom.js';
 import { DRAW_IMAGE_PATTERN } from './canvas2d.js';
 import { decodeURL, PIXELS, resolveContentUrl } from './images.js';
 import { splitCssList } from './css-values.js';
@@ -90,7 +90,7 @@ export function createOverlayPainter(document, submit, clear = () => {}) {
     if (!changed && !animated && now >= transitionUntil) return previous.pending;
     const current = { revision, width: view.width, height: view.height, ratio, fonts };
     if (!(view.width > 0 && view.height > 0)) { clear(); previous = current; return; }
-    const styleFor = createStyleResolver(document);
+    const styleFor = overlayStyleResolver(document);
     const { paintOrder } = layoutOverlay(document, styleFor);
     if (changed) {
       let duration = 0;

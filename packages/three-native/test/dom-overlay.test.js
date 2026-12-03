@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
-import { Document, getComputedStyle } from '../src/platform/dom.js';
+import { Document, getComputedStyle, overlayStyleResolver } from '../src/platform/dom.js';
 import { applyDocumentMarkup } from '../src/platform/dom-markup.js';
 import { InputRouter, OVERLAY_HIT, addEventListener, dispatchEvent } from '../src/platform/events.js';
 
@@ -12,6 +12,91 @@ function page() {
   window.document = document;
   return { window, document };
 }
+
+test('overlay styles reuse text-only mutations and invalidate selector and cascade inputs', () => {
+  const { window, document } = page();
+  const sheet = document.createElement('style');
+  const css = `
+    div { color: navy; }
+    .hot > .item { color: red; }
+    [data-on] + .item { color: blue; }
+    #special[data-emphasis] { color: orange; }
+    .item:empty { color: teal; }
+    .item:first-child { color: gold; }
+    button:focus { color: lime; }
+    option:checked { color: purple; }
+    @media (min-width: 300px) { .item { font-size: 22px; } }
+  `;
+  sheet.textContent = css;
+  document.head.append(sheet);
+  const link = document.createElement('link');
+  link.setAttribute('rel', 'stylesheet');
+  document.head.append(link);
+  document.body.innerHTML = '<section><div></div><div class="item">10</div><div class="item">11</div>'
+    + '<button class="item">12</button><select><option>13</option><option>14</option></select></section>';
+  const parent = document.querySelector('section');
+  const [before, item, other, button, select] = parent.children;
+  const check = () => {
+    const resolve = overlayStyleResolver(document);
+    for (const el of document.querySelectorAll('*')) {
+      assert.equal(resolve(el).cssText, getComputedStyle(el).cssText, el.outerHTML);
+    }
+    return resolve;
+  };
+  const first = check();
+  item.textContent = '20';
+  item.firstChild.data = '21';
+  assert.equal(check(), first);
+  item.textContent = '';
+  assert.notEqual(check(), first);
+  assert.equal(overlayStyleResolver(document)(item).color, 'teal');
+  item.textContent = '22';
+  assert.equal(check()(item).color, 'navy');
+  const withText = check();
+  item.replaceChild(document.createTextNode('23'), item.firstChild);
+  assert.equal(check(), withText);
+  item.id = 'special';
+  item.setAttribute('data-emphasis', '');
+  assert.equal(check()(item).color, 'orange');
+  item.style.color = 'black';
+  assert.equal(check()(item).color, 'black');
+  item.removeAttribute('style');
+  item.removeAttribute('data-emphasis');
+  item.removeAttribute('id');
+  sheet.firstChild.data = css + '.item { background-color: black; }';
+  assert.equal(check()(item).backgroundColor, 'black');
+  sheet.textContent = css;
+  assert.equal(check()(item).backgroundColor, '');
+  document.setLinkedStylesheet(link, '.item { background-color: white; }', 'https://example.test/');
+  assert.equal(check()(item).backgroundColor, 'white');
+  document.setLinkedStylesheet(link, null);
+  assert.equal(check()(item).backgroundColor, '');
+  window.innerWidth = 310;
+  assert.equal(check()(item).fontSize, '22px');
+  button.focus();
+  assert.equal(check()(button).color, 'lime');
+  button.blur();
+  check();
+  select.selectedIndex = 1;
+  assert.equal(check()(select.options[1]).color, 'purple');
+  const mutations = [
+    () => parent.classList.toggle('hot'),
+    () => before.toggleAttribute('data-on'),
+    () => { parent.style.fontSize = parent.style.fontSize ? '' : '18px'; },
+    () => parent.prepend(other),
+    () => parent.append(other),
+    () => item.classList.toggle('item'),
+    () => { item.textContent = item.textContent ? '' : '23'; },
+    () => sheet.isConnected ? sheet.remove() : document.head.append(sheet),
+    () => { window.innerWidth = window.innerWidth === 310 ? 200 : 310; },
+  ];
+  let seed = 38;
+  for (let i = 0; i < 72; i++) {
+    seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+    mutations[seed % mutations.length]();
+    check();
+  }
+});
 
 const bounds = element => {
   const { x, y, width, height } = element.getBoundingClientRect();
