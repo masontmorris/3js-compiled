@@ -241,6 +241,18 @@ export function externalImageBytes(pixels, { from = {}, flipY = false, width, he
   const source = pixels.data;
   const multiply = premultiplied && !pixels.premultiplied;
   const divide = !premultiplied && pixels.premultiplied;
+  if (!bgra && !multiply && !divide && Number.isInteger(x) && Number.isInteger(y)
+    && Number.isInteger(width) && width >= 0 && Number.isInteger(height) && height >= 0
+    && (source instanceof Uint8Array || source instanceof Uint8ClampedArray)
+    && Number.isSafeInteger(pixels.width) && pixels.width * (y + height) * 4 <= source.length) {
+    const rowBytes = width * 4;
+    for (let row = 0; row < height; row++) {
+      const sourceRow = flipY ? y + height - 1 - row : y + row;
+      const start = (sourceRow * pixels.width + x) * 4;
+      out.set(source.subarray(start, start + rowBytes), row * rowBytes);
+    }
+    return out;
+  }
   for (let row = 0; row < height; row++) {
     const sourceRow = flipY ? y + height - 1 - row : y + row;
     let i = (sourceRow * pixels.width + x) * 4;

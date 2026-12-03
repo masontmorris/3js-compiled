@@ -78,6 +78,17 @@ The DOM overlay paints PNG, JPEG, and WebP images from the content root, data UR
 
 Overlay reuse and selector indexing reduced median host-thread CPU time per frame from 40.5 to 6.1 ms in the menu and from 37.9 to 29.7 ms in the race on Linux lavapipe; laptop DX12 performance is unverified. Remaining race hotspots include selector matching and computed style, JavaScript (~14 ms), and overlay paint (~6 ms). Separately, cross-document navigation via `location.assign` took about 3.4 s to the first rendered race frame, with 46 render pipelines recreated.
 
+Round 2 used a fresh merged-main reference and measured host-thread CPU time, excluding GPU wait. Each p50/p95 pair below is the median of three release runs on Linux lavapipe (111 warm menu frames or 107 warm Crossover race frames per run, no driving input or ghosts, low quality, bloom off, DPR 0.5). The initial baseline and the start of the later interleaved row-copy trial are separate measurements, not interchangeable references.
+
+| Build / comparison | Race p50/p95 (ms) | Menu p50/p95 (ms) |
+| --- | ---: | ---: |
+| Merged-main baseline | 31.500 / 38.107 | 5.541 / 39.692 |
+| Cheaper CSS property reads and literal values | 30.148 / 36.850 | 6.584 / 36.305 |
+| CSS build, interleaved row-copy control | 28.993 / 48.174 | 5.815 / 34.474 |
+| CSS plus WebGPU external-image row copies, interleaved | 28.301 / 33.345 | 6.172 / 35.251 |
+
+The CSS change cut race layout p50 from 9.163 to 7.502 ms without caching selector results across mutations. In a separate interleaved menu check, the apparent standalone menu regression did not reproduce (control 6.454/39.675 vs CSS 5.806/35.426 ms). The WebGPU change copies matching RGBA/alpha rows in bulk without changing cropping, flipping, ownership, or the conversion path. It lowered CPU p50 in all three paired race runs and reduced race JS p50 from 14.007 to 13.421 ms. Menu ranges overlapped and race p95 was noisy. The bounded repaint prototype was reverted: deterministic menu capture and 102 race HUD comparisons matched full repaint exactly, but all compared race frames took the full path and race paint p50 was unchanged (6.130 vs 6.134 ms). No partial upload was added. Warm race frames did not create bind groups, buffers, or pipelines. These measurements do not establish an FPS gain on DX12.
+
 To reproduce, build Driftline with `VITE_BASE=./ make build`. For the capture only, insert an inline module before the app module in `dist/index.html` that calls `history.replaceState(null, '', '?quality=low&bloom=0')` and sets `devicePixelRatio = 0.5`. Run the host with `--entry <driftline>/dist/index.html --content-root <driftline>/dist --headless 24 --capture driftline.png` and select the lavapipe ICD with `VK_DRIVER_FILES`. The image regression `headless_captures_dom_images_and_css_backgrounds` checks final capture pixels on lavapipe and WARP in CI.
 
 ## Xbox Series X GDKX status (reported as of 2026-12-03)

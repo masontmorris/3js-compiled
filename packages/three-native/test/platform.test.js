@@ -213,6 +213,20 @@ test('copyExternalImageToTexture with flipY takes the source rows from the origi
   assert.deepEqual(read(1), [30, 20]);
 });
 
+test('external image row copies own their bytes and honor crop, stride and flip', () => {
+  const data = Uint8ClampedArray.from({ length: 36 }, (_, i) => i);
+  const pixels = { width: 3, height: 3, data };
+  const format = 'rgba8unorm';
+  const crop = { from: { x: 1, y: 1 }, flipY: true, width: 2, height: 2, format };
+  const bytes = externalImageBytes(pixels, crop);
+  const expected = [28, 29, 30, 31, 32, 33, 34, 35, 16, 17, 18, 19, 20, 21, 22, 23];
+  assert.deepEqual([...bytes], expected);
+  data.fill(0);
+  assert.deepEqual([...bytes], expected);
+  assert.equal(externalImageBytes(pixels, { ...crop, width: 0 }).length, 0);
+  assert.throws(() => externalImageBytes(pixels, { ...crop, height: 3 }), { name: 'OperationError' });
+});
+
 test('URL percent-encodes paths, queries and fragments with WHATWG sets, as Node does', () => {
   const base = 'file:///C:/games/folio/index.js';
   for (const input of ['assets/{name}.png', 'assets/a^b.png', 'assets/naïve.png', 'assets/😀.png', "assets/it's.png", "x.png?a=1&b='2'", 'tex.png#a b`<>', 'a|b.png', 'https://x.com/p{q}?r={s}\'#t{u}']) {
