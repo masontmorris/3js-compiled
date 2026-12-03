@@ -27,6 +27,16 @@ test('overflow clips hit targets even when the scroll offset is zero', () => {
   assert.notEqual(document[OVERLAY_HIT](10, 35), button);
 });
 
+test('body overflow propagates to the viewport when root overflow is visible', () => {
+  const { document } = page();
+  document.body.style.cssText = 'position:relative;height:30px;overflow:hidden';
+  document.body.innerHTML = '<div style="height:40px"></div><button style="height:20px"></button>';
+  const button = document.querySelector('button');
+  assert.equal(document[OVERLAY_HIT](10, 45), button);
+  document.documentElement.style.overflow = 'hidden';
+  assert.notEqual(document[OVERLAY_HIT](10, 45), button);
+});
+
 test('an absolute box escapes intervening scrollports outside its containing block', () => {
   const { document } = page();
   document.body.innerHTML = `<div style="position:fixed;width:100px;height:100px">

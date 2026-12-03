@@ -4,9 +4,13 @@ const axes = ['x', 'y'];
 const size = { x: 'width', y: 'height' };
 const overflow = new Set(['auto', 'scroll', 'hidden', 'overlay']);
 
-export function scrollAxes(style) {
+function overflowValues(style) {
   const [x = 'visible', y = x] = style.overflow.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const horizontal = style.overflowX.toLowerCase() || x, vertical = style.overflowY.toLowerCase() || y;
+  return [style.overflowX.toLowerCase() || x, style.overflowY.toLowerCase() || y];
+}
+
+export function scrollAxes(style) {
+  const [horizontal, vertical] = overflowValues(style);
   const coupled = overflow.has(horizontal) || overflow.has(vertical);
   const scrolls = value => overflow.has(value) || (coupled && (value === 'visible' || value === 'clip'));
   return { x: scrolls(horizontal), y: scrolls(vertical) };
@@ -43,9 +47,12 @@ export function overlayScrollLayout(document, view, paintOrder, styleFor) {
   const ports = new Map();
   if (!root) return ports;
   const port = (element, rect, enabled, style) => ({ element, rect, enabled, style, max: { x: 0, y: 0 }, position: origin });
-  ports.set(root, port(root, { ...view }, { x: true, y: true }, styleFor(root)));
+  const rootStyle = styleFor(root);
+  const viewportBody = root.localName === 'html' && overflowValues(rootStyle).every(value => value === 'visible')
+    ? document.body : null;
+  ports.set(root, port(root, { ...view }, { x: true, y: true }, rootStyle));
   for (const { element, rect, computed } of paintOrder) {
-    if (!element || element === root) continue;
+    if (!element || element === root || element === viewportBody) continue;
     const enabled = scrollAxes(computed.style);
     if (!enabled.x && !enabled.y) continue;
     const [top, right, bottom, left] = computed.borders;
