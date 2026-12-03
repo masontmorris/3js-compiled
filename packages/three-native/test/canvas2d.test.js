@@ -63,6 +63,28 @@ test('the overlay painter submits identical pixels for stylesheet and inline box
   assert.deepEqual(pixel(10, 4), [34, 68, 102, 255]);
 });
 
+test('an opacity-zero overlay and its descendants do not paint over the scene', () => {
+  const document = new Document({ innerWidth: 32, innerHeight: 24 });
+  document.head.innerHTML = '<style>#fade { position: fixed; inset: 0; background: black; z-index: 10; }</style>';
+  document.body.innerHTML = '<div id="fade"><div style="position:fixed;inset:0;background:red;opacity:1">Hidden text</div></div>' +
+    '<div style="position:fixed;left:0;top:0;width:2px;height:2px;background:lime"></div>';
+  const fade = document.querySelector('#fade');
+  let pixels;
+  const paint = createOverlayPainter(document, (_width, _height, data) => { pixels = data; });
+  const center = () => [...pixels.subarray((12 * 32 + 16) * 4, (12 * 32 + 17) * 4)];
+  fade.style.opacity = '1';
+  paint();
+  assert.deepEqual(center(), [255, 0, 0, 255]);
+
+  const start = calls.length;
+  fade.style.opacity = '0';
+  paint();
+  assert.deepEqual(center(), [0, 0, 0, 0]);
+  assert.deepEqual([...pixels.subarray(0, 4)], [0, 255, 0, 255]);
+  assert.equal(calls.slice(start).some(([operation]) => operation === 'text'), false);
+  assert.equal(fade.getClientRects().length, 1);
+});
+
 test('the current path records each segment in device space, independently of save and restore', () => {
   const ctx = context();
   const initial = calls.length;
