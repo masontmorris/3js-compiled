@@ -134,3 +134,14 @@ test('Location and History resolve root-relative URLs from the content root', ()
     assert.equal(requests.pop().entry.href, `${root}next.js#replaced`);
   }
 });
+
+test('Location and History accept an in-root file pathname without rebasing it twice', () => {
+  const { location, history, requests } = session('file:///my%20game/nested/page.js', 'file:///my%20game/');
+  history.replaceState('updated', '', location.pathname + '?mode=2');
+  assert.equal(history.state, 'updated');
+  assert.equal(location.href, 'file:///my%20game/nested/page.js?mode=2');
+  location.assign('/my game/next.js');
+  assert.equal(requests.pop().entry.href, 'file:///my%20game/next.js');
+  location.assign('/my%20games/next.js');
+  assert.equal(requests.pop().entry.href, 'file:///my%20game/my%20games/next.js');
+});
