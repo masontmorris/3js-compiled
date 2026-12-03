@@ -50,11 +50,13 @@ if (track === null && !sessionStorage.started) {
   location.pathname = location.pathname.replace(/navigation\.js$/, 'navigation-next.js');
 } else if (track === '3' && !history.state) {
   check(history.length === 3, 'Location.replace added a history entry');
-  history.replaceState({ reloaded: true }, '', '?track=3#reload');
+  history.replaceState({ reloaded: true }, '', '?track=3&view=reload#reload');
   globalThis.beforeReload = true;
   history.go(0);
 } else if (track === '3') {
   check(!globalThis.beforeReload && history.state.reloaded && location.hash === '#reload', 'reload did not preserve the entry');
+  check(location.search === '?track=3&view=reload' && new URL(import.meta.url).search === '?track=3',
+    'the history rewrite should change the document URL without changing the module source');
   history.go(-2);
 } else if (track === null) {
   const event = await new Promise(resolve => addEventListener('popstate', resolve, { once: true }));
