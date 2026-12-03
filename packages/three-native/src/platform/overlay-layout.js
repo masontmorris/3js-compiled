@@ -17,7 +17,8 @@ export function viewport(document) {
 }
 
 function length(value, basis, view) {
-  const scaled = /^calc\((.*)\)$/i.exec(value ?? '');
+  value = value?.trim() ?? '';
+  const scaled = /^calc\((.*)\)$/is.exec(value);
   if (scaled) {
     const parts = splitCssList(scaled[1], /\*/);
     if (parts.length === 1) return length(parts[0], basis, view);
@@ -28,7 +29,7 @@ function length(value, basis, view) {
     const extent = length(parts[0], basis, view);
     return extent === null ? null : extent * Number(parts[1]);
   }
-  const expression = /^(min|max|clamp)\((.*)\)$/i.exec(value ?? '');
+  const expression = /^(min|max|clamp)\((.*)\)$/is.exec(value);
   if (expression) {
     const values = splitCssList(expression[2], /,/).map(part => length(part, basis, view));
     if (!values.length || values.includes(null)) return null;
@@ -38,7 +39,7 @@ function length(value, basis, view) {
       case 'clamp': return values.length === 3 ? Math.max(values[0], Math.min(values[1], values[2])) : null;
     }
   }
-  const match = /^(-?\d*\.?\d+)(px|%|vw|vh|vmin|vmax)?$/.exec(value ?? '');
+  const match = /^(-?\d*\.?\d+)(px|%|vw|vh|vmin|vmax)?$/.exec(value);
   if (!match) return null;
   const number = Number(match[1]);
   if (!Number.isFinite(number)) return null;
@@ -56,13 +57,13 @@ function length(value, basis, view) {
 function tracks(value, width, gap, view) {
   const sizes = [];
   for (const track of splitCssList(value, /\s/)) {
-    const repeat = /^repeat\((\d+)\s*,\s*(.+)\)$/.exec(track);
+    const repeat = /^repeat\(\s*(\d+)\s*,\s*(.+)\)$/s.exec(track);
     const count = repeat ? Number(repeat[1]) : 1;
     const parts = splitCssList(repeat?.[2] ?? track, /\s/);
     if (!count || !parts.length || sizes.length + count * parts.length > 1000) return [];
     const group = [];
     for (const part of parts) {
-      const fr = /^(\d*\.?\d+)fr$/.exec(part) ?? /^minmax\(0(?:px)?\s*,\s*(\d*\.?\d+)fr\)$/.exec(part);
+      const fr = /^(\d*\.?\d+)fr$/.exec(part) ?? /^minmax\(\s*0(?:px)?\s*,\s*(\d*\.?\d+)fr\s*\)$/.exec(part);
       const fixed = length(part, width, view);
       if (!fr && (fixed === null || fixed < 0)) return [];
       group.push({ fixed: fixed ?? 0, fr: Number(fr?.[1] ?? 0) });

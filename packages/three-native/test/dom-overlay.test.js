@@ -16,6 +16,28 @@ const bounds = element => {
   return [x, y, width, height];
 };
 
+test('multiline CSS functions keep responsive dimensions and explicit grid columns', () => {
+  const { document } = page();
+  document.head.innerHTML = `<style>
+    section { position: fixed; width: min(
+      130px,
+      50vw
+    ); padding: calc(
+      2px * 2
+    ); }
+    article { display: grid; grid-template-columns: repeat(
+      2,
+      minmax(0, 1fr)
+    ); gap: 4px; }
+    span { height: 12px; }
+  </style>`;
+  document.body.innerHTML = '<section><article><span id="left"></span><span id="right"></span></article></section>';
+  const elements = ['section', '#left', '#right'];
+  assert.deepEqual(elements.map(selector => bounds(document.querySelector(selector))), [
+    [0, 0, 108, 20], [4, 4, 48, 12], [56, 4, 48, 12],
+  ]);
+});
+
 test('document markup replaces the default root and preserves wrapper attributes and raw text', () => {
   const { document } = page();
   const oldBody = document.body;
