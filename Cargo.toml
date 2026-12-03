@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/host", "crates/gpu", "crates/audio"]
+members = ["crates/host", "crates/gpu", "crates/audio", "crates/clear-probe"]
 exclude = ["spikes/host", "spikes/host/grafting-servo", "third_party/web-audio-api"]
 resolver = "3"
 

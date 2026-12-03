@@ -3395,6 +3395,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "threejsc-clear-probe"
+version = "0.1.0"
+dependencies = [
+ "deno_core",
+ "tokio",
+]
+
+[[package]]
 name = "threejsc-gpu"
 version = "0.1.0"
 dependencies = [
