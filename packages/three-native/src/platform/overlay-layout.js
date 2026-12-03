@@ -1,4 +1,5 @@
 import { parseColor } from './canvas2d.js';
+import { splitCssList } from './css-values.js';
 
 export const OVERLAY_MEASURE = Symbol('overlayMeasure');
 const SKIP = new Set(['head', 'link', 'meta', 'script', 'style', 'template', 'title']);
@@ -7,6 +8,7 @@ const rect = (x, y, width, height) => ({ x, y, width, height });
 const positioned = style => style.position === 'absolute' || style.position === 'fixed';
 const relative = style => style.position === 'relative';
 const flex = style => style.display === 'flex' || style.display === 'inline-flex';
+const grid = style => style.display === 'grid' || style.display === 'inline-grid';
 const viewportCanvas = (element, style) => element.localName === 'canvas' && !positioned(style) && !style.width && !style.height;
 const nonnegative = value => Math.max(0, value ?? 0);
 
@@ -15,7 +17,28 @@ export function viewport(document) {
 }
 
 function length(value, basis, view) {
-  const match = /^(-?\d*\.?\d+)(px|%|vw|vh)?$/.exec(value ?? '');
+  const scaled = /^calc\((.*)\)$/i.exec(value ?? '');
+  if (scaled) {
+    const parts = splitCssList(scaled[1], /\*/);
+    if (parts.length === 1) return length(parts[0], basis, view);
+    if (parts.length !== 2) return null;
+    const scalar = /^-?\d*\.?\d+$/;
+    if (scalar.test(parts[0])) parts.reverse();
+    if (!scalar.test(parts[1])) return null;
+    const extent = length(parts[0], basis, view);
+    return extent === null ? null : extent * Number(parts[1]);
+  }
+  const expression = /^(min|max|clamp)\((.*)\)$/i.exec(value ?? '');
+  if (expression) {
+    const values = splitCssList(expression[2], /,/).map(part => length(part, basis, view));
+    if (!values.length || values.includes(null)) return null;
+    switch (expression[1].toLowerCase()) {
+      case 'min': return Math.min(...values);
+      case 'max': return Math.max(...values);
+      case 'clamp': return values.length === 3 ? Math.max(values[0], Math.min(values[1], values[2])) : null;
+    }
+  }
+  const match = /^(-?\d*\.?\d+)(px|%|vw|vh|vmin|vmax)?$/.exec(value ?? '');
   if (!match) return null;
   const number = Number(match[1]);
   if (!Number.isFinite(number)) return null;
@@ -24,8 +47,39 @@ function length(value, basis, view) {
     case '%': return number * basis / 100;
     case 'vw': return number * view.width / 100;
     case 'vh': return number * view.height / 100;
+    case 'vmin': return number * Math.min(view.width, view.height) / 100;
+    case 'vmax': return number * Math.max(view.width, view.height) / 100;
     default: return number === 0 ? 0 : null;
   }
+}
+
+function tracks(value, width, gap, view) {
+  const sizes = [];
+  for (const track of splitCssList(value, /\s/)) {
+    const repeat = /^repeat\((\d+)\s*,\s*(.+)\)$/.exec(track);
+    const count = repeat ? Number(repeat[1]) : 1;
+    const parts = splitCssList(repeat?.[2] ?? track, /\s/);
+    if (!count || !parts.length || sizes.length + count * parts.length > 1000) return [];
+    const group = [];
+    for (const part of parts) {
+      const fr = /^(\d*\.?\d+)fr$/.exec(part) ?? /^minmax\(0(?:px)?\s*,\s*(\d*\.?\d+)fr\)$/.exec(part);
+      const fixed = length(part, width, view);
+      if (!fr && (fixed === null || fixed < 0)) return [];
+      group.push({ fixed: fixed ?? 0, fr: Number(fr?.[1] ?? 0) });
+    }
+    for (let i = 0; i < count; i++) sizes.push(...group);
+  }
+  const fixed = sizes.reduce((sum, size) => sum + size.fixed, 0);
+  const fractions = sizes.reduce((sum, size) => sum + size.fr, 0);
+  const unit = Math.max(0, width - fixed - gap * Math.max(0, sizes.length - 1)) / Math.max(1, fractions);
+  return sizes.map(size => size.fixed + size.fr * unit);
+}
+
+function aspectRatio(value) {
+  const match = /^(?:auto\s+)?(\d*\.?\d+)(?:\s*\/\s*(\d*\.?\d+))?$/.exec(value);
+  if (!match) return 0;
+  const ratio = Number(match[1]) / Number(match[2] ?? 1);
+  return Number.isFinite(ratio) && ratio > 0 ? ratio : 0;
 }
 
 function computed(style, relativeTo, view) {
@@ -111,10 +165,17 @@ export function layoutOverlay(document, styleFor) {
     const y = axis(outOfFlow ? t : null, outOfFlow ? b : null, style.height, basis.height, vertical, view, borderBox);
     const shiftX = relative(style) ? length(l, basis.width, view) ?? -(length(r, basis.width, view) ?? 0) : 0;
     const shiftY = relative(style) ? length(t, basis.height, view) ?? -(length(b, basis.height, view) ?? 0) : 0;
-    const width = x.extent ?? (fill.width ? nonnegative(basis.width - horizontal) : null);
-    const height = y.extent ?? (fill.height ? nonnegative(basis.height - vertical) : null);
+    let width = x.extent ?? (fill.width ? nonnegative(basis.width - horizontal) : null);
+    let height = y.extent ?? (fill.height ? nonnegative(basis.height - vertical) : null);
+    const ratio = aspectRatio(style.aspectRatio);
+    if (ratio) {
+      const extraWidth = borderBox ? horizontal : 0, extraHeight = borderBox ? vertical : 0;
+      if (width !== null && height === null) height = nonnegative((width + extraWidth) / ratio - extraHeight);
+      else if (height !== null && width === null) width = nonnegative((height + extraHeight) * ratio - extraWidth);
+    }
     const available = rect(0, 0, width ?? nonnegative(basis.width - horizontal), height ?? 0);
     const isFlex = flex(style);
+    const columns = grid(style) ? tracks(style.gridTemplateColumns, available.width, computedStyle.columnGap, view) : [];
     const column = !isFlex || style.flexDirection.startsWith('column');
     const main = column ? 'height' : 'width', cross = column ? 'width' : 'height';
     const gap = isFlex ? computedStyle[column ? 'rowGap' : 'columnGap'] : 0;
@@ -128,6 +189,11 @@ export function layoutOverlay(document, styleFor) {
         if (positioned(childStyle)) floating.push(child);
         else if (viewportCanvas(child, childStyle)) rememberCanvas(child, childStyle);
         else {
+          if (columns.length) {
+            const track = columns[children.length % columns.length];
+            children.push(size(child, rect(0, 0, track, available.height), { width: true }));
+            continue;
+          }
           const align = alignment(childStyle.alignSelf, style.alignItems);
           const stretch = align === 'normal' || align === 'stretch';
           children.push(size(child, available, {
@@ -136,6 +202,24 @@ export function layoutOverlay(document, styleFor) {
           }));
         }
       }
+    }
+    if (columns.length) {
+      let cy = top, cx = left, rowHeight = 0;
+      for (const [i, child] of children.entries()) {
+        const index = i % columns.length;
+        if (i > 0 && index === 0) {
+          cy += rowHeight + computedStyle.rowGap;
+          cx = left;
+          rowHeight = 0;
+        }
+        child.rect.x = cx;
+        child.rect.y = cy;
+        cx += columns[index] + computedStyle.columnGap;
+        rowHeight = Math.max(rowHeight, child.rect.height);
+      }
+      const contentWidth = width ?? columns.reduce((sum, track) => sum + track, computedStyle.columnGap * (columns.length - 1));
+      const contentHeight = height ?? cy - top + rowHeight;
+      return box(contentWidth, contentHeight);
     }
     const occupied = children.reduce((total, child) => total + child.rect[main], gap * Math.max(0, children.length - 1));
     const widest = children.reduce((max, child) => Math.max(max, child.rect[cross]), 0);
@@ -148,14 +232,19 @@ export function layoutOverlay(document, styleFor) {
     for (const child of children) {
       if (reversed) cursor -= child.rect[main];
       const align = alignment(child.computed?.style.alignSelf, style.alignItems);
-      const [offset] = isFlex ? spacing(align, content[cross] - child.rect[cross], 1) : [0];
+      const mode = isFlex ? align : child.text ? style.textAlign === 'right' ? 'end' : style.textAlign : '';
+      const [offset] = spacing(mode, content[cross] - child.rect[cross], 1);
       child.rect.x = left + (column ? offset : cursor);
       child.rect.y = top + (column ? cursor : offset);
       cursor += reversed ? -gap - between : child.rect[main] + gap + between;
     }
-    const outerWidth = contentWidth + horizontal, outerHeight = contentHeight + vertical;
-    return { element, computed: computedStyle, rect: rect(x.offset(outerWidth), y.offset(outerHeight), outerWidth, outerHeight),
-      children, floating, shiftX, shiftY, containing: rect(borders[3], borders[0], outerWidth - borders[1] - borders[3], outerHeight - borders[0] - borders[2]) };
+    return box(contentWidth, contentHeight);
+
+    function box(contentWidth, contentHeight) {
+      const outerWidth = contentWidth + horizontal, outerHeight = contentHeight + vertical;
+      return { element, computed: computedStyle, rect: rect(x.offset(outerWidth), y.offset(outerHeight), outerWidth, outerHeight),
+        children, floating, shiftX, shiftY, containing: rect(borders[3], borders[0], outerWidth - borders[1] - borders[3], outerHeight - borders[0] - borders[2]) };
+    }
   }
 
   function place(box, origin, containing, layer, flexItem = false) {
@@ -202,8 +291,8 @@ export function layoutOverlay(document, styleFor) {
       return 0;
     }
     const floating = positioned(style);
-    if (floating || relative(style) || flex(style)) {
-      const box = size(element, view, { width: !floating && style.display !== 'inline-flex' });
+    if (floating || relative(style) || flex(style) || grid(style)) {
+      const box = size(element, view, { width: !floating && style.display !== 'inline-flex' && style.display !== 'inline-grid' });
       place(box, floating ? view : rect(view.x, y, view.width, view.height), view, layers);
       return floating ? 0 : box.rect.height;
     }

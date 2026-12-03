@@ -8,6 +8,7 @@ import { CanvasRenderingContext2D, CONTEXT_2D, CONTEXT_GPU, FontFaceSet, RESIZE,
 import { parseMarkup, VOID } from './dom-markup.js';
 import { layoutOverlay, overlayHit, viewport } from './overlay-layout.js';
 import { evaluateMedia } from './media.js';
+import { cssDelimiters, splitCssList } from './css-values.js';
 
 const ATTRIBUTES = Symbol('attributes');
 const CHILDREN = Symbol('children');
@@ -103,21 +104,6 @@ const cssName = key => key === 'cssFloat' ? 'float' : key.startsWith('-') ? key 
 const propertyName = name => name.startsWith('--') ? name : name.toLowerCase();
 const cssStringsOrComments = /"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\/\*[\s\S]*?(?:\*\/|$)/g;
 const withoutComments = text => text.replace(cssStringsOrComments, token => token.startsWith('/*') ? '' : token);
-
-function* cssDelimiters(text, delimiters) {
-  let quote = '', parentheses = 0, brackets = 0;
-  for (let i = 0; i < text.length; i++) {
-    const char = text[i];
-    if (char === '\\') i++;
-    else if (quote) { if (char === quote) quote = ''; }
-    else if (char === '"' || char === "'") quote = char;
-    else if (char === '(') parentheses++;
-    else if (char === ')' && parentheses) parentheses--;
-    else if (char === '[') brackets++;
-    else if (char === ']' && brackets) brackets--;
-    else if (!parentheses && !brackets && delimiters.test(char)) yield i;
-  }
-}
 
 function* declarationList(text) {
   text = withoutComments(String(text));
@@ -413,12 +399,12 @@ function shorthandFields(name, value) {
     });
   }
   if (name === 'padding' || name === 'inset' || name === 'border-width') {
-    return edgeValues(value.split(/\s+/)).map((part, i) => [
+    return edgeValues(splitCssList(value, /\s/)).map((part, i) => [
       name === 'padding' ? `padding-${EDGES[i]}` : name === 'border-width' ? `border-${EDGES[i]}-width` : EDGES[i], part,
     ]);
   }
   if (name === 'gap') {
-    const [row, column = row] = value.split(/\s+/);
+    const [row, column = row] = splitCssList(value, /\s/);
     return [['row-gap', row], ['column-gap', column]];
   }
   if (name === 'background') return [['background-color', value]];
@@ -438,8 +424,35 @@ function shorthandFields(name, value) {
 function* expandedDeclarations(declarations) {
   for (const [name, declaration] of declarations) {
     yield [name, declaration];
-    for (const [property, value] of shorthandFields(name, declaration.value)) yield [property, { value, priority: declaration.priority }];
+    const deferred = /\bvar\(/i.test(declaration.value);
+    for (const [property, value] of shorthandFields(name, deferred ? 'inherit' : declaration.value)) {
+      yield [property, deferred ? { ...declaration, shorthand: name } : { value, priority: declaration.priority }];
+    }
   }
+}
+
+function substituteVariables(value, custom) {
+  let end = 0, result = '';
+  for (const match of value.matchAll(/"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|(?<![\w-])var\(/gi)) {
+    if (match.index < end || !/^var\(/i.test(match[0])) continue;
+    const start = match.index + match[0].length;
+    const argumentsText = value.slice(start);
+    const delimiters = cssDelimiters(argumentsText, /[,)]/);
+    const first = delimiters.next().value;
+    if (first === undefined) return null;
+    const name = argumentsText.slice(0, first).trim();
+    if (!/^--[\w-]+$/.test(name)) return null;
+    let close = first;
+    if (argumentsText[first] === ',') {
+      for (const at of delimiters) if (argumentsText[at] === ')') { close = at; break; }
+      if (close === first) return null;
+    }
+    const replacement = custom(name) ?? (close === first ? null : substituteVariables(argumentsText.slice(first + 1, close), custom));
+    if (replacement === null) return null;
+    result += value.slice(end, match.index) + replacement;
+    end = start + close + 1;
+  }
+  return (result + value.slice(end)).trim();
 }
 
 export function createStyleResolver(document) {
@@ -449,11 +462,12 @@ export function createStyleResolver(document) {
     if (styles.has(element)) return styles.get(element);
     const winners = new Map();
     function apply(declarations, specificity) {
-      for (const [name, { value, priority }] of declarations) {
+      for (const [name, declaration] of declarations) {
+        const { priority } = declaration;
         const previous = winners.get(name);
         if (previous && (priority < previous.priority || (priority === previous.priority
           && compareSpecificity(specificity, previous.specificity) < 0))) continue;
-        winners.set(name, { value, priority, specificity });
+        winners.set(name, { ...declaration, specificity });
       }
     }
     if (element.isConnected) for (const rule of rules) {
@@ -464,12 +478,36 @@ export function createStyleResolver(document) {
     const parent = element.parentElement && resolve(element.parentElement)[DECLARATIONS];
     const declarations = new Map();
     for (const [name, declaration] of parent ?? []) if (isInherited(name)) declarations.set(name, declaration);
-    for (const [name, { value }] of winners) {
-      const keyword = value.toLowerCase();
+    const resolved = new Map(), resolving = new Set(), cyclic = new Set();
+    function custom(name) {
+      if (resolved.has(name)) return resolved.get(name);
+      if (resolving.has(name)) {
+        let inCycle = false;
+        for (const active of resolving) {
+          inCycle ||= active === name;
+          if (inCycle) cyclic.add(active);
+        }
+        return null;
+      }
+      const value = winners.get(name)?.value;
+      const keyword = value?.trim().toLowerCase();
+      if (keyword === 'initial') return null;
+      if (value === undefined || keyword === 'unset' || keyword === 'inherit') return parent?.get(name)?.value ?? null;
+      resolving.add(name);
+      const computed = substituteVariables(value, custom);
+      resolving.delete(name);
+      resolved.set(name, cyclic.has(name) ? null : computed);
+      return resolved.get(name);
+    }
+    for (const [name, winner] of winners) {
+      let value = name.startsWith('--') ? custom(name) : substituteVariables(winner.value, custom);
+      if (winner.shorthand && value !== null) value = shorthandFields(winner.shorthand, value).find(([property]) => property === name)?.[1] ?? null;
+      const keyword = value?.toLowerCase();
       if (keyword === 'inherit' || (keyword === 'unset' && isInherited(name)) || (keyword === 'currentcolor' && name === 'color')) {
         if (parent?.has(name)) declarations.set(name, parent.get(name));
       } else if (keyword === 'initial' || keyword === 'unset') declarations.delete(name);
-      else declarations.set(name, { value, priority: '' });
+      else if (value !== null) declarations.set(name, { value, priority: '' });
+      else if (name.startsWith('--')) declarations.delete(name);
     }
     const fontSize = declarations.get('font-size')?.value ?? '';
     const relativeSize = /^(\d*\.?\d+)(%|em)$/i.exec(fontSize);

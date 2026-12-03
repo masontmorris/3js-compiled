@@ -1,10 +1,9 @@
-//! The fonts canvas text draws with: faces a page loads through `FontFace`, and installed Windows fonts, which
-//! DirectWrite finds by family name or picks for characters a page's fonts lack, as Edge's do.
+//! Fonts loaded through `FontFace` and installed fonts resolved by DirectWrite or Fontconfig.
 
 use anyhow::{Context, Result};
 use harfrust::ShaperData;
 use skrifa::{FontRef, MetadataProvider, Tag, raw::TableProvider};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::path::PathBuf;
 use std::{collections::HashMap, sync::Arc};
 
@@ -33,7 +32,8 @@ impl Face {
 }
 
 /// Edge's generic families on Windows.
-pub fn generic(family: &str) -> Option<&'static str> {
+#[cfg(windows)]
+fn generic(family: &str) -> Option<&'static str> {
     Some(match family {
         "sans-serif" => "arial",
         "serif" => "times new roman",
@@ -46,6 +46,7 @@ pub fn generic(family: &str) -> Option<&'static str> {
 }
 
 /// The Windows family Chromium substitutes for a family name Windows lacks.
+#[cfg(windows)]
 fn alias(family: &str) -> Option<&'static str> {
     Some(match family {
         "helvetica" => "arial",
@@ -56,16 +57,17 @@ fn alias(family: &str) -> Option<&'static str> {
 }
 
 /// The family Edge draws with when none of a font's families is available.
+#[cfg(not(target_os = "linux"))]
 pub const STANDARD: &str = "times new roman";
+#[cfg(target_os = "linux")]
+pub const STANDARD: &str = "serif";
 
 #[derive(Default)]
 pub struct Fonts {
     faces: Vec<Face>,
-    /// Windows font files by path, so the faces of one collection share their bytes.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     files: HashMap<PathBuf, Arc<Vec<u8>>>,
-    /// Windows faces by file, index and bold simulation.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     installed: HashMap<(PathBuf, u32, bool), FaceId>,
     families: HashMap<(String, u16, bool), Option<FaceId>>,
     fallbacks: HashMap<(char, u16, bool), Option<FaceId>>,
@@ -123,16 +125,16 @@ impl Fonts {
         &self.faces[id as usize]
     }
 
-    /// The installed face for a family name or one of Chromium's aliases, at this weight and style, loaded on
-    /// first use. `None` when Windows has no such family.
+    /// The installed face for a family name at this weight and style, loaded on first use.
     pub fn family(&mut self, name: &str, weight: f32, italic: bool) -> Option<FaceId> {
         self.family_cached(&name.to_lowercase(), weight, italic)
     }
 
-    /// The installed face for a generic family keyword, which Edge maps to a named Windows family.
+    /// The installed face for a generic family keyword.
     pub fn generic(&mut self, name: &str, weight: f32, italic: bool) -> Option<FaceId> {
-        let name = generic(name).unwrap_or(name).to_lowercase();
-        self.family_cached(&name, weight, italic)
+        #[cfg(windows)]
+        let name = generic(name).unwrap_or(name);
+        self.family(name, weight, italic)
     }
 
     fn family_cached(&mut self, name: &str, weight: f32, italic: bool) -> Option<FaceId> {
@@ -144,9 +146,10 @@ impl Fonts {
         if self.none_installed {
             return None;
         }
-        let found = self
-            .lookup(name, weight, italic)
-            .or_else(|| alias(name).and_then(|other| self.lookup(other, weight, italic)));
+        let found = self.lookup(name, weight, italic);
+        #[cfg(windows)]
+        let found =
+            found.or_else(|| alias(name).and_then(|other| self.lookup(other, weight, italic)));
         self.families.insert(key, found);
         found
     }
@@ -183,28 +186,92 @@ impl Fonts {
         self.install(found)
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    fn lookup(&mut self, family: &str, weight: f32, italic: bool) -> Option<FaceId> {
+        let generic = matches!(
+            family,
+            "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui"
+        );
+        let alias = match family {
+            "arial" | "helvetica" => Some("sans-serif"),
+            "times" | "times new roman" => Some("serif"),
+            "courier" | "courier new" => Some("monospace"),
+            _ => None,
+        };
+        let name = family.chars().fold(String::new(), |mut escaped, c| {
+            if matches!(c, '\\' | '-' | ',' | ':' | '=') {
+                escaped.push('\\');
+            }
+            escaped.push(c);
+            escaped
+        });
+        let fc_weight = match weight.round() as u32 {
+            0..=149 => 0,
+            150..=249 => 40,
+            250..=349 => 50,
+            350..=449 => 80,
+            450..=549 => 100,
+            550..=649 => 180,
+            650..=749 => 200,
+            750..=849 => 205,
+            _ => 210,
+        };
+        let slant = if italic { 100 } else { 0 };
+        let output = std::process::Command::new("fc-match")
+            .args(["--format", "%{family}\n%{file}\n%{index}", "--"])
+            .arg(format!(":family={name}:weight={fc_weight}:slant={slant}"))
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let output = String::from_utf8(output.stdout).ok()?;
+        let mut fields = output.lines();
+        let matched = fields.next()?;
+        let path = PathBuf::from(fields.next()?);
+        let index = fields.next()?.parse().ok()?;
+        if generic
+            || matched
+                .split(',')
+                .any(|name| name.eq_ignore_ascii_case(family))
+        {
+            self.install_file(path, index, false, false)
+        } else {
+            self.family(alias?, weight, italic)
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
     fn lookup(&mut self, _family: &str, _weight: f32, _italic: bool) -> Option<FaceId> {
         None
     }
 
     #[cfg(windows)]
     fn install(&mut self, found: super::dwrite::Found) -> Option<FaceId> {
-        let key = (found.path.clone(), found.index, found.simulated_bold);
+        self.install_file(found.path, found.index, true, found.simulated_bold)
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn install_file(
+        &mut self,
+        path: PathBuf,
+        index: u32,
+        system: bool,
+        simulated_bold: bool,
+    ) -> Option<FaceId> {
+        let key = (path.clone(), index, simulated_bold);
         if let Some(id) = self.installed.get(&key) {
             return Some(*id);
         }
-        let data = match self.files.get(&found.path) {
+        let data = match self.files.get(&path) {
             Some(data) => data.clone(),
             None => {
-                let data = Arc::new(std::fs::read(&found.path).ok()?);
-                self.files.insert(found.path.clone(), data.clone());
+                let data = Arc::new(std::fs::read(&path).ok()?);
+                self.files.insert(path, data.clone());
                 data
             }
         };
-        let id = self
-            .add(data, found.index, true, found.simulated_bold)
-            .ok()?;
+        let id = self.add(data, index, system, simulated_bold).ok()?;
         self.installed.insert(key, id);
         Some(id)
     }

@@ -1252,9 +1252,10 @@ mod tests {
         assert_eq!(pixel(75, 50), [0, 128, 0, 255]);
         assert_eq!(pixel(20, 67), [16, 32, 48, 255]);
         assert!(
-            (18..42).any(|y| (18..80).any(|x| pixel(x, y)[1] > 160)),
+            (18..42).any(|y| (50..90).any(|x| pixel(x, y)[1] > 160)),
             "expected styled system-font text pixels above the grid"
         );
+        assert!((18..42).all(|y| (18..45).all(|x| pixel(x, y)[1] < 160)));
         Ok(())
     }
 
