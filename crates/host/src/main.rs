@@ -469,12 +469,13 @@ fn headless(
     )?;
     check_uncaught_errors(&mut game)?;
     let start = Instant::now();
+    let mut saw_activity = false;
     let mut gpu_frame = 0u64;
     while !game.evaluated() {
         let clear = game.frame()?;
         let overlay = game.take_overlay();
         let commands = game.take_commands();
-        let interactive = game.raf_pending() || overlay.is_some() || !commands.is_empty();
+        saw_activity |= game.raf_pending() || overlay.is_some() || !commands.is_empty();
         render_headless_frame(
             &mut game,
             renderer.as_mut(),
@@ -491,7 +492,7 @@ fn headless(
             break;
         }
         if start.elapsed() >= options.startup_timeout {
-            if interactive {
+            if saw_activity {
                 log(
                     log_file,
                     "entry module is running an interactive loop; continuing headless frames",
