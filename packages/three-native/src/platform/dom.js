@@ -7,7 +7,7 @@ import { queueAttribute, queueCharacterData, queueChildList } from './observers.
 import { CanvasRenderingContext2D, CONTEXT_2D, CONTEXT_GPU, FontFaceSet, RESIZE, encodeCanvasPNG, parseColor, parseFont, webgpuContext } from './canvas2d.js';
 import { parseMarkup, VOID } from './dom-markup.js';
 import { layoutOverlay, overlayHit, viewport } from './overlay-layout.js';
-import { clampOverlayScroll, hasOverlayScroll, scrollDelta, setOverlayScroll } from './overlay-scroll.js';
+import { clampOverlayScroll, hasScrollOffset, scrollDelta, setOverlayScroll } from './overlay-scroll.js';
 import { evaluateMedia } from './media.js';
 import { cssDelimiters, cssImageURL, splitCssList } from './css-values.js';
 
@@ -1039,9 +1039,9 @@ export class Element extends Node {
     const port = this.#scrollPort();
     return port ? Math.round(port.rect.height + port.max.y) : this.clientHeight;
   }
-  get scrollLeft() { return hasOverlayScroll(this.ownerDocument) ? this.#scrollPort()?.position.x ?? 0 : 0; }
+  get scrollLeft() { return hasScrollOffset(this) ? this.#scrollPort()?.position.x ?? 0 : 0; }
   set scrollLeft(value) { this.#setScroll('x', value); }
-  get scrollTop() { return hasOverlayScroll(this.ownerDocument) ? this.#scrollPort()?.position.y ?? 0 : 0; }
+  get scrollTop() { return hasScrollOffset(this) ? this.#scrollPort()?.position.y ?? 0 : 0; }
   set scrollTop(value) { this.#setScroll('y', value); }
   #setScroll(axis, value) {
     value = +value;

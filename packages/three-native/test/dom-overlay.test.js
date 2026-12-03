@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { Document, getComputedStyle } from '../src/platform/dom.js';
 import { applyDocumentMarkup } from '../src/platform/dom-markup.js';
 import { InputRouter, OVERLAY_HIT, addEventListener, dispatchEvent } from '../src/platform/events.js';
@@ -137,6 +139,28 @@ test('overflow-x auto enables vertical scrolling in a max-height scroll containe
   target.scrollIntoView({ block: 'nearest' });
   assert.equal(port.scrollTop, 90);
   assert.deepEqual(bounds(target), [0, 10, 50, 20]);
+});
+
+test('detached scrolled panels can be collected while another scrollport remains', async () => {
+  setFlagsFromString('--expose-gc');
+  const gc = runInNewContext('gc');
+  const { document } = page();
+  document.body.innerHTML = '<section style="height:20px;overflow:auto"><div style="height:60px"></div></section>'.repeat(2);
+  const detached = (() => {
+    const panel = document.querySelector('section');
+    panel.scrollTop = 10;
+    assert.equal(panel.scrollTop, 10);
+    panel.remove();
+    return new WeakRef(panel);
+  })();
+  const remaining = document.querySelector('section');
+  document[OVERLAY_HIT](5, 5);
+  for (let i = 0; i < 5; i++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+    gc();
+  }
+  assert.equal(remaining.isConnected, true);
+  assert.equal(detached.deref(), undefined, 'scroll state must not retain detached panels');
 });
 
 test('multiline CSS functions keep responsive dimensions and explicit grid columns', () => {

@@ -12,23 +12,13 @@ export function scrollAxes(style) {
   return { x: scrolls(horizontal), y: scrolls(vertical) };
 }
 
-export function hasOverlayScroll(document) {
-  const offsets = positions.get(document);
-  if (!offsets) return false;
-  for (const element of offsets.keys()) if (!element.isConnected) offsets.delete(element);
-  return offsets.size !== 0;
-}
+export function hasScrollOffset(element) { return positions.has(element); }
 
 export function setOverlayScroll(element, value) {
-  const document = element.ownerDocument;
-  let offsets = positions.get(document);
-  const previous = offsets?.get(element) ?? origin;
+  const previous = positions.get(element) ?? origin;
   if (previous.x === value.x && previous.y === value.y) return false;
-  if (value.x === 0 && value.y === 0) offsets.delete(element);
-  else {
-    if (!offsets) positions.set(document, offsets = new Map());
-    offsets.set(element, value);
-  }
+  if (value.x === 0 && value.y === 0) positions.delete(element);
+  else positions.set(element, value);
   return true;
 }
 
@@ -90,13 +80,11 @@ export function overlayScrollLayout(document, view, paintOrder, styleFor) {
       container.max[axis] = Math.max(container.max[axis], edge - container.rect[axis] - container.rect[size[axis]]);
     }
   }
-  const offsets = positions.get(document);
   for (const [element, port] of ports) {
-    const point = offsets?.get(element);
+    const point = positions.get(element);
     if (!point) continue;
     port.position = clampOverlayScroll(port, point);
-    if (port.position.x === 0 && port.position.y === 0) offsets.delete(element);
-    else offsets.set(element, port.position);
+    setOverlayScroll(element, port.position);
   }
   function translate(rect, chain, clipping) {
     let clip;

@@ -1,6 +1,6 @@
 import { parseColor } from './canvas2d.js';
 import { cssImageURL, splitCssList } from './css-values.js';
-import { hasOverlayScroll, overlayScrollLayout, scrollAxes } from './overlay-scroll.js';
+import { hasScrollOffset, overlayScrollLayout, scrollAxes } from './overlay-scroll.js';
 
 export const OVERLAY_MEASURE = Symbol('overlayMeasure');
 const SKIP = new Set(['head', 'link', 'meta', 'script', 'style', 'template', 'title']);
@@ -330,7 +330,7 @@ export function layoutOverlay(document, styleFor, measureScroll = false) {
   }
   discover(document.documentElement, view.y);
   flatten(layers);
-  const scrollports = measureScroll || hasScrollports || hasOverlayScroll(document)
+  const scrollports = measureScroll || hasScrollports || hasScrollOffset(document.documentElement)
     ? overlayScrollLayout(document, view, paintOrder, styleFor) : null;
   return { boxes, paintOrder, canvases, scrollports };
 }
