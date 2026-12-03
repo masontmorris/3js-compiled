@@ -1,0 +1,18 @@
+#hud {
+  position: fixed;
+  left: 8px;
+  top: 8px;
+  width: 64px;
+  height: 32px;
+  display: flex;
+  gap: 6px;
+  border: 2px solid red;
+  padding: 4px;
+  background: #204060;
+  color: white;
+  font-family: Hud;
+  font-size: 14px;
+}
+#hud > .meter, #hud > button { width: 24px; height: 16px; }
+#hud > .meter { background: green; }
+.tint { position: absolute; right: 1px; bottom: 1px; width: 8px; height: 12px; background: rgba(255, 0, 0, 0.5); }

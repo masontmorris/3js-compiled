@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Document, getComputedStyle } from '../src/platform/dom.js';
+import { applyDocumentMarkup } from '../src/platform/dom-markup.js';
 import { InputRouter, addEventListener, dispatchEvent } from '../src/platform/events.js';
 
 function page() {
@@ -14,6 +15,37 @@ const bounds = element => {
   const { x, y, width, height } = element.getBoundingClientRect();
   return [x, y, width, height];
 };
+
+test('document markup replaces the default root and preserves wrapper attributes and raw text', () => {
+  const { document } = page();
+  const oldBody = document.body;
+  applyDocumentMarkup(document, `<!DOCTYPE html>
+    <html lang=en><head data-mode="game">
+      <title>Game &amp; HUD</title><style>.hud::before { content: "<test>"; }</style>
+    <body id="game"><p class=hud>Score &lt; 10</p>
+    <script type="module">const raw = "&amp;<div>";</script></body></html>`);
+  assert.equal(oldBody.isConnected, false);
+  assert.deepEqual(document.childNodes.map(node => node.localName), ['html']);
+  assert.equal(document.documentElement.getAttribute('lang'), 'en');
+  assert.equal(document.head.getAttribute('data-mode'), 'game');
+  assert.equal(document.body.id, 'game');
+  assert.equal(document.title, 'Game & HUD');
+  assert.equal(document.head.querySelector('style').textContent, '.hud::before { content: "<test>"; }');
+  assert.equal(document.body.querySelector('p').textContent, 'Score < 10');
+  assert.equal(document.body.querySelector('script').textContent, 'const raw = "&amp;<div>";');
+});
+
+test('document markup supplies missing head and body wrappers, even for an empty page', () => {
+  const { document } = page();
+  applyDocumentMarkup(document, '<!doctype html><!-- ignored --><title>HUD</title><link rel="stylesheet" href="hud.css"><main>Play</main>');
+  assert.equal(document.title, 'HUD');
+  assert.deepEqual(document.head.children.map(node => node.localName), ['title', 'link']);
+  assert.deepEqual(document.body.children.map(node => node.localName), ['main']);
+  applyDocumentMarkup(document, '');
+  assert.equal(document.title, '');
+  assert.deepEqual(document.head.childNodes, []);
+  assert.deepEqual(document.body.childNodes, []);
+});
 
 test('a stylesheet HUD measures identically to the same HUD styled inline', () => {
   const sheet = page().document;

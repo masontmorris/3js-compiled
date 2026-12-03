@@ -1,7 +1,7 @@
 // Installs the platform shims on the host's global object before the entry module runs, and turns the host's
 // input facts into DOM events. The host serves this module and its siblings as threejsc:/platform/.
 import * as events from './events.js';
-import { Document, DocumentFragment, Element, HTMLElement, HTMLCanvasElement, HTMLInputElement, HTMLTextAreaElement, Node, Text, DOMTokenList, CSSStyleDeclaration, getComputedStyle, setLog, logOnce } from './dom.js';
+import { Document, DocumentFragment, Element, HTMLElement, HTMLCanvasElement, HTMLInputElement, HTMLLinkElement, HTMLTextAreaElement, Node, Text, DOMTokenList, CSSStyleDeclaration, getComputedStyle, setLog, logOnce } from './dom.js';
 import { Gamepad, GamepadButton, GamepadEvent, GamepadHapticActuator, Gamepads } from './gamepad.js';
 import { Storage, storageEntries } from './storage.js';
 import { URL, URLSearchParams, Blob, File, Headers, Request, Response, fetch, HTMLImageElement, ImageBitmap, createImageBitmap, imageConstructor, setHost } from './images.js';
@@ -16,6 +16,7 @@ import { XMLHttpRequest, ProgressEvent } from './xhr.js';
 import { createNavigation, HashChangeEvent, PopStateEvent } from './navigation.js';
 import { installWorkers } from './workers.js';
 import { createOverlayPainter } from './overlay-paint.js';
+import { createHtmlLoader } from './html-entry.js';
 
 const ops = Deno.core.ops;
 const config = globalThis.__hostConfig;
@@ -35,6 +36,7 @@ window.dispatchEvent = event => events.dispatchEvent.call(window, event);
 events.defineHandlers(window, EVENT_HANDLERS.window.filter(type => type !== 'error'));
 
 const document = new Document(window);
+export const loadHtml = createHtmlLoader(document, ops.op_register_html_modules, message => ops.op_log(message));
 const savedPage = ops.op_navigation_data();
 const restored = savedPage && Deno.core.deserialize(savedPage.storage);
 const cookies = new CookieJar(restored?.cookies ?? config.cookies, new URL(config.href).pathname, () => Date.now(), saved => ops.op_cookies_save(JSON.stringify(saved)));
@@ -242,7 +244,7 @@ const screen = {
 };
 Object.assign(window, {
   ...Object.fromEntries(['Event', 'CustomEvent', 'ErrorEvent', 'PromiseRejectionEvent', 'UIEvent', 'FocusEvent', 'KeyboardEvent', 'MouseEvent', 'PointerEvent', 'WheelEvent', 'EventTarget'].map(name => [name, events[name]])),
-  Node, Element, HTMLElement, HTMLCanvasElement, HTMLInputElement, HTMLTextAreaElement, HTMLImageElement, Text, Document,
+  Node, Element, HTMLElement, HTMLCanvasElement, HTMLInputElement, HTMLLinkElement, HTMLTextAreaElement, HTMLImageElement, Text, Document,
   DocumentFragment, DOMTokenList, CSSStyleDeclaration, Gamepad, GamepadButton, GamepadEvent, GamepadHapticActuator,
   MutationObserver, MutationRecord, NodeList, IntersectionObserver, IntersectionObserverEntry,
   Storage, URL, URLSearchParams, Blob, File, Headers, Request, Response, ImageBitmap, MediaQueryList, MediaQueryListEvent,

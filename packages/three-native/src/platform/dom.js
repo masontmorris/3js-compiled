@@ -335,6 +335,8 @@ const parsedSheets = new WeakMap();
 const INLINE_SPECIFICITY = [1, 0, 0, 0];
 const INHERITED = new Set(['color', 'font', 'line-height', 'visibility', 'pointer-events', 'text-align', 'white-space', 'letter-spacing', 'cursor']);
 const isInherited = name => INHERITED.has(name) || name.startsWith('font-') || name.startsWith('--');
+export const isStylesheetLink = node => node.localName === 'link'
+  && (node.getAttribute('rel') ?? '').toLowerCase().split(/\s+/).includes('stylesheet');
 
 function parseStylesheet(source) {
   const text = withoutComments(source);
@@ -362,8 +364,8 @@ function parseStylesheet(source) {
 function* styleRules(document) {
   for (const node of descendants(document)) {
     let text;
-    if (node.localName === 'style') text = node.textContent;
-    else if (node.localName === 'link' && (node.getAttribute('rel') ?? '').toLowerCase().split(/\s+/).includes('stylesheet')) {
+    if (node.localName === 'style' && !node.closest('template')) text = node.textContent;
+    else if (isStylesheetLink(node) && !node.closest('template')) {
       const sheet = document[LINKED_SHEETS].get(node);
       if (sheet && sheet.href === node.getAttribute('href')) text = sheet.text;
     }
@@ -946,10 +948,22 @@ export class HTMLCanvasElement extends HTMLElement {
 Object.defineProperties(HTMLCanvasElement.prototype, { width: reflectSize('width', 300), height: reflectSize('height', 150) });
 
 // Element classes by tag name. images.js adds the image element.
+export class HTMLLinkElement extends HTMLElement {
+  get href() {
+    const href = this.getAttribute('href');
+    if (href === null) return '';
+    return globalThis.URL.parse(href, this.ownerDocument.URL)?.href ?? href;
+  }
+  set href(value) { this.setAttribute('href', value); }
+  get rel() { return this.getAttribute('rel') ?? ''; }
+  set rel(value) { this.setAttribute('rel', value); }
+}
+
 export const ELEMENT_CLASSES = new Map([
   ['button', DisableableElement],
   ['canvas', HTMLCanvasElement],
   ['input', HTMLInputElement],
+  ['link', HTMLLinkElement],
   ['textarea', HTMLTextAreaElement],
 ]);
 
@@ -980,7 +994,8 @@ export class Document extends Node {
   [OVERLAY_HIT](x, y) { return overlayHit(this, x, y, createStyleResolver(this)); }
   setLinkedStylesheet(link, text) {
     if (link.ownerDocument !== this || link.localName !== 'link') throw new TypeError('Expected a link element owned by this document.');
-    this[LINKED_SHEETS].set(link, { href: link.getAttribute('href'), text: String(text) });
+    if (text === null) this[LINKED_SHEETS].delete(link);
+    else this[LINKED_SHEETS].set(link, { href: link.getAttribute('href'), text: String(text) });
   }
   get nodeName() { return '#document'; }
   get documentElement() { return this.firstElementChild; }

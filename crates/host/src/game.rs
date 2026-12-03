@@ -622,8 +622,9 @@ impl<'a> Game<'a> {
         navigation: Option<NavigationData>,
     ) -> Result<(JsRuntime, Evaluation)> {
         let _entered = runtime.enter();
+        let loader = Rc::new(platform::Loader::new(window.content_root.clone()));
         let mut js = JsRuntime::try_new(RuntimeOptions {
-            module_loader: Some(Rc::new(platform::Loader::new(window.content_root.clone()))),
+            module_loader: Some(loader.clone()),
             extensions: vec![
                 host_ext::init(),
                 clear_ext::init(),
@@ -716,7 +717,28 @@ impl<'a> Game<'a> {
         // As in a browser, frames and timers run while the module's top level awaits.
         let evaluation = runtime
             .block_on(async {
-                let id = js.load_main_es_module(source).await?;
+                let path = source
+                    .to_file_path()
+                    .map_err(|()| anyhow::anyhow!("Invalid entry module URL: {source}"))?;
+                let id = if path.extension().is_some_and(|extension| {
+                    extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
+                }) {
+                    let checked = window.content_root.check(&path)?;
+                    let html = std::fs::read_to_string(&checked)
+                        .with_context(|| format!("read HTML entry {}", checked.display()))?;
+                    let markup = serde_json::to_string(html.trim_start_matches('\u{feff}'))?;
+                    js.op_state().borrow_mut().put(platform::HtmlEntry {
+                        source: source.clone(),
+                        loader,
+                    });
+                    let code = format!(
+                        "import {{ loadHtml }} from '{}'; await loadHtml({markup}, import.meta.url);",
+                        platform::ENTRY
+                    );
+                    js.load_main_es_module_from_code(source, code).await?
+                } else {
+                    js.load_main_es_module(source).await?
+                };
                 let evaluation = js.mod_evaluate(id);
                 js.execute_script(
                     "host:navigation",
@@ -1140,6 +1162,112 @@ mod tests {
             game.take_overlay().is_none(),
             "removed HUD must not leave stale pixels"
         );
+        Ok(())
+    }
+
+    fn finish_entry(game: &mut Game<'_>) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !game.evaluated() {
+            anyhow::ensure!(Instant::now() < deadline, "HTML entry fixture did not load");
+            game.frame()?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn html_entry_and_inline_styles_paint_identical_overlays() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let paint_and_click = |entry: &str, html: bool| -> Result<_> {
+            let mut game = Game::new(
+                entry,
+                Rc::new(RefCell::new(None)),
+                &runtime,
+                None,
+                (96, 72),
+                None,
+            )?;
+            finish_entry(&mut game)?;
+            game.frame()?;
+            let overlay = game.take_overlay().context("no HUD pixels")?;
+            if html {
+                assert!(game.condition(
+                    "location.href === document.URL && location.pathname.endsWith('/dom-overlay.html') &&
+                      document.documentElement.getAttribute('lang') === 'en' &&
+                      document.head.getAttribute('data-test') === 'overlay' &&
+                      document.body.getAttribute('data-test') === 'hud' &&
+                      document.title === 'Overlay & HTML' &&
+                      htmlScriptOrder.join(',') === 'inline:start,inline:end,external:start,external:end,last'"
+                )?);
+            }
+            for (x, y) in [(46, 18), (2, 2)] {
+                for kind in ["pointerdown", "pointerup"] {
+                    game.event(
+                        &serde_json::json!({"type": kind, "clientX": x, "clientY": y, "button": 0}),
+                    )?;
+                }
+            }
+            assert!(game.condition("overlayClicks.join(',') === 'button:2:true,canvas'")?);
+            game.close()?;
+            Ok(overlay)
+        };
+        let inline = paint_and_click(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/dom-overlay.js"),
+            false,
+        )?;
+        let html = paint_and_click(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/dom-overlay.html"),
+            true,
+        )?;
+        assert_eq!(html.dimensions(), inline.dimensions());
+        assert!(
+            html.premultiplied_rgba() == inline.premultiplied_rgba(),
+            "stylesheet and inline overlays differ"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn html_entry_confines_linked_stylesheets_and_loads_links_added_by_scripts() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let entry = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/html-entry/confined.htm"
+        );
+        for (content_root, color) in [
+            (None, "green"),
+            (
+                Some(PathBuf::from(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures"
+                ))),
+                "white",
+            ),
+        ] {
+            let page = Page {
+                content_root,
+                ..Page::default()
+            };
+            let mut game = Game::open(
+                entry,
+                Rc::new(RefCell::new(None)),
+                &runtime,
+                None,
+                (96, 72),
+                None,
+                &page,
+            )?;
+            finish_entry(&mut game)?;
+            assert!(game.condition(&format!(
+                "initialColor === '{color}' && dynamicColor === 'navy' &&
+                  removedColor === 'red' && stylesheetEvents === 'load,error'"
+            ))?);
+            game.close()?;
+        }
         Ok(())
     }
 
