@@ -1,10 +1,25 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use crate::{FrameLimits, GPU_TIMEOUT, decode_frame, map_buffer};
+
+fn timed_map(
+    device: &wgpu::Device,
+    slice: wgpu::BufferSlice<'_>,
+    mode: wgpu::MapMode,
+    deadline: Instant,
+    time: &mut Option<Duration>,
+) -> Result<(), crate::wait::WaitError> {
+    let started = time.is_some().then(Instant::now);
+    let result = map_buffer(device, slice, mode, deadline);
+    if let Some((time, started)) = time.as_mut().zip(started) {
+        *time += started.elapsed();
+    }
+    result
+}
 
 struct Buffer {
     raw: wgpu::Buffer,
@@ -282,6 +297,7 @@ pub struct Executor {
     destroyed: Vec<u32>,
     /// Whether this replay took a new device, whose canvas the host's window must adopt.
     new_device: bool,
+    map_time: Option<Duration>,
     /// Whether the canvas was configured after the last acquire. Edge's first acquire after a
     /// configure raises its size error twice when it cannot create the canvas texture.
     configured: bool,
@@ -493,6 +509,7 @@ impl Executor {
             destroyed_use: None,
             destroyed: Vec::new(),
             new_device: false,
+            map_time: None,
             configured: false,
             surface: None,
             expired: None,
@@ -763,6 +780,14 @@ impl Executor {
     /// Whether the last replay submitted its trailer's commands.
     pub fn trailed(&self) -> bool {
         self.trailed
+    }
+
+    pub fn measure_maps(&mut self, enabled: bool) {
+        self.map_time = enabled.then_some(Duration::ZERO);
+    }
+
+    pub fn map_time(&self) -> Duration {
+        self.map_time.unwrap_or_default()
     }
 
     fn submit(
@@ -1424,8 +1449,14 @@ impl Executor {
                     return Err(error.to_string());
                 }
                 let slice = staging.slice(..);
-                map_buffer(&self.device, slice, wgpu::MapMode::Read, deadline)
-                    .map_err(|e| e.to_string())?;
+                timed_map(
+                    &self.device,
+                    slice,
+                    wgpu::MapMode::Read,
+                    deadline,
+                    &mut self.map_time,
+                )
+                .map_err(|e| e.to_string())?;
                 let data = slice
                     .get_mapped_range()
                     .map_err(|e| e.to_string())?
@@ -1720,8 +1751,14 @@ impl Executor {
                     return Err(error.to_string());
                 }
                 let slice = staging.slice(..);
-                map_buffer(&self.device, slice, wgpu::MapMode::Read, deadline)
-                    .map_err(|e| e.to_string())?;
+                timed_map(
+                    &self.device,
+                    slice,
+                    wgpu::MapMode::Read,
+                    deadline,
+                    &mut self.map_time,
+                )
+                .map_err(|e| e.to_string())?;
                 let data = slice.get_mapped_range().map_err(|e| e.to_string())?;
                 let mut bytes = Vec::with_capacity(row_bytes as usize * height as usize);
                 for row in data.chunks(stride as usize) {
@@ -3001,7 +3038,8 @@ impl Executor {
                     Vec::new()
                 } else {
                     let slice = buffer.raw.slice(offset..offset + len);
-                    map_buffer(&self.device, slice, mode, deadline).map_err(|e| e.to_string())?;
+                    timed_map(&self.device, slice, mode, deadline, &mut self.map_time)
+                        .map_err(|e| e.to_string())?;
                     slice
                         .get_mapped_range()
                         .inspect_err(|_| buffer.raw.unmap())

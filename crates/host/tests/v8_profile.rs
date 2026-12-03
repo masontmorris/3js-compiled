@@ -34,6 +34,35 @@ fn unchanged_clear_example_runs_in_both_v8_profiles() {
             .collect();
         assert_eq!(flags, [expected]);
         let log = log.expect("read the host log");
-        assert!(log.is_empty(), "{expected}: unexpected page output: {log}");
+        let mut lines = log.lines();
+        assert!(
+            lines
+                .next()
+                .is_some_and(|line| line.starts_with("frame stats: ")),
+            "{expected}: expected the frame stats header: {log}"
+        );
+        for stage in [
+            "js_callbacks",
+            "overlay_style_layout",
+            "overlay_paint",
+            "overlay_bridge_upload",
+            "gpu_decode_encode_submit",
+            "surface_acquire",
+            "present",
+            "gpu_wait_readback",
+            "frame",
+            "frame_interval",
+        ] {
+            assert!(
+                lines
+                    .next()
+                    .is_some_and(|line| line.starts_with(&format!("  {stage}: "))),
+                "{expected}: expected {stage} in frame stats: {log}"
+            );
+        }
+        assert!(
+            lines.next().is_none(),
+            "{expected}: unexpected page output: {log}"
+        );
     }
 }

@@ -1,7 +1,9 @@
+mod frame_stats;
 mod game;
 mod renderer;
 
 use anyhow::{Context, Result, bail};
+use frame_stats::{FrameStats, GameTimes, RenderTimes};
 use game::{Game, Log, Page, RenderProgress, fatal_gpu_error};
 use renderer::{Frame, Rendered, Renderer, Target};
 use sdl3::event::Event;
@@ -301,6 +303,7 @@ struct Row {
     cpu: Duration,
     interval: Duration,
     handed: Instant,
+    times: Option<(Instant, GameTimes)>,
 }
 /// Logs `replay`'s errors and dispatches its responses to JavaScript.
 fn dispatch_gpu_responses(
@@ -358,7 +361,13 @@ fn finish(
     row: Row,
     rendered: Rendered,
     clock: Instant,
+    stats: Option<&mut FrameStats>,
 ) -> Result<()> {
+    if let Some(((started, game), render)) = row.times.zip(rendered.times)
+        && let Some(stats) = stats
+    {
+        stats.record(started, rendered.latency, game, render)?;
+    }
     dispatch_gpu_responses(
         game,
         log_file,
@@ -405,17 +414,19 @@ fn render_headless_frame(
     overlay: Option<threejsc_host::overlay::OverlayFrame>,
     commands: Vec<Vec<u8>>,
     captures: Vec<PathBuf>,
-) -> Result<()> {
+    started: Option<Instant>,
+) -> Result<RenderTimes> {
     if let Some(renderer) = renderer {
         let rendered = renderer.frame(Frame {
             index,
             generation: game.generation(),
-            started: Instant::now(),
+            started: started.unwrap_or_else(Instant::now),
             size: HEADLESS_SIZE,
             clear,
             commands,
             captures,
             overlay,
+            measure: started.is_some(),
         })?;
         dispatch_gpu_responses(
             game,
@@ -424,8 +435,10 @@ fn render_headless_frame(
             rendered.generation,
             rendered.replay,
         )?;
+        Ok(rendered.times.unwrap_or_default())
+    } else {
+        Ok(RenderTimes::default())
     }
-    Ok(())
 }
 
 /// Runs the entry module with no window until its top level finishes (or enters an interactive
@@ -454,6 +467,7 @@ fn headless(
         content_root: options.content_root.clone(),
         hash: options.hash.clone(),
         gpu_frame_limits,
+        frame_stats: options.log.is_some(),
         ..Page::default()
     };
     let mut game = Game::open(
@@ -471,12 +485,15 @@ fn headless(
     let start = Instant::now();
     let mut saw_activity = false;
     let mut gpu_frame = 0u64;
+    let mut stats = FrameStats::new(log_file);
     while !game.evaluated() {
+        let started = stats.as_ref().map(|_| Instant::now());
         let clear = game.frame()?;
+        let times = game.take_frame_times();
         let overlay = game.take_overlay();
         let commands = game.take_commands();
         saw_activity |= game.raf_pending() || overlay.is_some() || !commands.is_empty();
-        render_headless_frame(
+        let render = render_headless_frame(
             &mut game,
             renderer.as_mut(),
             log_file,
@@ -485,7 +502,11 @@ fn headless(
             overlay,
             commands,
             Vec::new(),
+            started,
         )?;
+        if let Some(((started, game), stats)) = started.zip(times).zip(stats.as_mut()) {
+            stats.record(started, started.elapsed(), game, render)?;
+        }
         gpu_frame += 1;
         check_uncaught_errors(&mut game)?;
         if game.evaluated() {
@@ -519,7 +540,9 @@ fn headless(
         .as_ref()
         .map(|path| (options.capture_frame.unwrap_or(frames - 1), path));
     for frame in 0..frames {
+        let started = stats.as_ref().map(|_| Instant::now());
         let clear = game.frame()?;
+        let times = game.take_frame_times();
         let commands = game.take_commands();
         let captures = capture_target
             .filter(|(target_frame, _)| *target_frame == frame)
@@ -536,7 +559,7 @@ fn headless(
             game.prepare_overlay_capture(options.startup_timeout)?;
         }
         let overlay = game.take_overlay();
-        render_headless_frame(
+        let render = render_headless_frame(
             &mut game,
             renderer.as_mut(),
             log_file,
@@ -545,7 +568,11 @@ fn headless(
             overlay,
             commands,
             captures,
+            started,
         )?;
+        if let Some(((started, game), stats)) = started.zip(times).zip(stats.as_mut()) {
+            stats.record(started, started.elapsed(), game, render)?;
+        }
         gpu_frame += 1;
         check_uncaught_errors(&mut game)?;
         if let Some(colors) = &mut colors {
@@ -555,6 +582,9 @@ fn headless(
     }
     if let Some(mut colors) = colors {
         colors.flush()?;
+    }
+    if let Some(stats) = &mut stats {
+        stats.flush()?;
     }
     if let Some(mut renderer) = renderer {
         renderer.shutdown()?;
@@ -671,6 +701,7 @@ fn run(
             (f64::from(screen.1) / ratio) as u32,
         ),
         gpu_frame_limits,
+        frame_stats: options.log.is_some(),
         audio: threejsc_host::audio::Options {
             device: options.audio_device.clone(),
             out: options.audio_out.clone(),
@@ -740,6 +771,7 @@ fn run(
     let mut frame = 0u64;
     let mut last = Instant::now();
     let mut row = None;
+    let mut stats = FrameStats::new(log_file);
     'running: loop {
         let started = Instant::now();
         let scale = css_scale(window.pixel_density(), ratio);
@@ -965,6 +997,7 @@ fn run(
         let commands = game.take_commands();
         let submitted = Instant::now();
         game.idle(render.worker.job_time_left())?;
+        let times = game.take_frame_times().map(|times| (started, times));
         let rendered = render.worker.submit(Frame {
             overlay: game.take_overlay(),
             index: frame,
@@ -974,18 +1007,28 @@ fn run(
             clear,
             commands,
             captures,
+            measure: times.is_some(),
         })?;
         let handed = Instant::now();
         progress.submitted.fetch_add(1, Ordering::Release);
         let render_wait = submitted.elapsed();
         if let Some(rendered) = rendered {
             let row = row.take().expect("a rendered frame has a game-thread row");
-            finish(&mut game, log_file, csv.as_mut(), row, rendered, clock)?;
+            finish(
+                &mut game,
+                log_file,
+                csv.as_mut(),
+                row,
+                rendered,
+                clock,
+                stats.as_mut(),
+            )?;
         }
         row = Some(Row {
             cpu: started.elapsed() - render_wait,
             interval: started.duration_since(last),
             handed,
+            times,
         });
         last = started;
         frame += 1;
@@ -993,7 +1036,18 @@ fn run(
     }
     if let Some(rendered) = render.worker.close()? {
         let row = row.take().expect("a rendered frame has a game-thread row");
-        finish(&mut game, log_file, csv.as_mut(), row, rendered, clock)?;
+        finish(
+            &mut game,
+            log_file,
+            csv.as_mut(),
+            row,
+            rendered,
+            clock,
+            stats.as_mut(),
+        )?;
+    }
+    if let Some(stats) = &mut stats {
+        stats.flush()?;
     }
     game.close()?;
     if let Some(csv) = &mut csv {
