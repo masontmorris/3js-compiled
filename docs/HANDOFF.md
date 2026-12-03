@@ -83,7 +83,7 @@ After access clears, follow the [clear-probe plan](testing.md#embedded-clear-pro
 
 ## Next steps and working conventions
 
-1. **Fill remaining platform gaps.** Resolve root-relative URLs against the content root for `fetch()` and navigation, and retest the Driftline menu on Windows hardware.
+1. **Retest Driftline on Windows hardware.** Capture the same menu on Mason's Windows laptop. The lavapipe capture verifies Linux offscreen rendering, not Windows presentation.
 2. **Build reusable platform support.** Validate #46 against representative builds, then close demonstrated gaps in navigation, Workers, Canvas 2D, and the DOM/UI bridge where browser comparisons justify them. Prefer generic, extensible runtime improvements that help the next app too; don't put Driftline-specific exceptions in the host.
 3. **Resume console bring-up after access is cleared.** Keep the probe, presenter, and scene steps separate so each failure narrows the cause.
 
