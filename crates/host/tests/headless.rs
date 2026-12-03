@@ -448,7 +448,7 @@ fn headless_distinguishes_interactive_loop_and_menu_from_hung_entry() -> anyhow:
         let n = 0;
         function loop() {
           n += 1;
-          setClearColor(Math.min(1, n / 255), 0.5, 0.25, 1);
+          setClearColor(((n % 200) + 1) / 255, 0.5, 0.25, 1);
           requestAnimationFrame(loop);
         }
         requestAnimationFrame(loop);
@@ -479,8 +479,8 @@ fn headless_distinguishes_interactive_loop_and_menu_from_hung_entry() -> anyhow:
         3,
         "expected 3 headless frames after interactive loop"
     );
-    assert!(
-        colors[2][0] > colors[0][0],
+    assert_ne!(
+        colors[2][0], colors[0][0],
         "rAF loop should advance across frames: {colors:?}"
     );
 
@@ -500,6 +500,48 @@ fn headless_distinguishes_interactive_loop_and_menu_from_hung_entry() -> anyhow:
         .args(["--headless", "2", "--startup-timeout", "500"])
         .output()?;
     assert_success(output);
+
+    let loading_entry = dir.path().join("loading-screen.js");
+    fs::write(
+        &loading_entry,
+        r#"
+        let loading = true;
+        document.body.innerHTML = `<div style="position:fixed;left:0;top:0;width:100px;height:40px;background:#888">Loading</div>`;
+        function spin() {
+          if (!loading) return;
+          setClearColor(1, 0, 0, 1);
+          requestAnimationFrame(spin);
+        }
+        requestAnimationFrame(spin);
+        await new Promise(resolve => setTimeout(resolve, 350));
+        loading = false;
+        setClearColor(0, 1, 0, 1);
+        "#,
+    )?;
+    let loading_colors = dir.path().join("loading-colors.jsonl");
+    let output = Command::new(env!("CARGO_BIN_EXE_host"))
+        .current_dir(dir.path())
+        .arg("--entry")
+        .arg(&loading_entry)
+        .args([
+            "--headless",
+            "1",
+            "--startup-timeout",
+            "2000",
+            "--dump-clear-colors",
+        ])
+        .arg(&loading_colors)
+        .output()?;
+    assert_success(output);
+    let colors: Vec<[f64; 4]> = fs::read_to_string(&loading_colors)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        colors,
+        vec![[0.0, 1.0, 0.0, 1.0]],
+        "loading screen must finish entry init before headless capture starts"
+    );
 
     let hung_entry = dir.path().join("hung.js");
     fs::write(&hung_entry, "await new Promise(() => {});\n")?;

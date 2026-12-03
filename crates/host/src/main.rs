@@ -386,8 +386,6 @@ fn finish(
 }
 
 const HEADLESS_SIZE: (u32, u32) = (1280, 720);
-const INTERACTIVE_GRACE: Duration = Duration::from_millis(250);
-const INTERACTIVE_MIN_FRAMES: u32 = 5;
 
 fn check_uncaught_errors(game: &mut Game<'_>) -> Result<()> {
     let errors = game.take_uncaught_errors();
@@ -471,9 +469,6 @@ fn headless(
     )?;
     check_uncaught_errors(&mut game)?;
     let start = Instant::now();
-    let grace = INTERACTIVE_GRACE.min(options.startup_timeout);
-    let mut interactive_since: Option<Instant> = None;
-    let mut interactive_frames = 0u32;
     let mut gpu_frame = 0u64;
     while !game.evaluated() {
         let clear = game.frame()?;
@@ -495,27 +490,18 @@ fn headless(
         if game.evaluated() {
             break;
         }
-        if interactive {
-            let since = *interactive_since.get_or_insert_with(Instant::now);
-            interactive_frames += 1;
-            if (interactive_frames >= INTERACTIVE_MIN_FRAMES && since.elapsed() >= grace)
-                || start.elapsed() >= options.startup_timeout
-            {
+        if start.elapsed() >= options.startup_timeout {
+            if interactive {
                 log(
                     log_file,
                     "entry module is running an interactive loop; continuing headless frames",
                 )?;
                 break;
             }
-        } else {
-            interactive_since = None;
-            interactive_frames = 0;
-            if start.elapsed() >= options.startup_timeout {
-                bail!(
-                    "the entry module did not finish within {} ms (no active rAF loop, GPU commands, or UI overlay)",
-                    options.startup_timeout.as_millis()
-                );
-            }
+            bail!(
+                "the entry module did not finish within {} ms (no active rAF loop, GPU commands, or UI overlay)",
+                options.startup_timeout.as_millis()
+            );
         }
         if renderer.is_none() {
             std::thread::sleep(Duration::from_millis(1));
