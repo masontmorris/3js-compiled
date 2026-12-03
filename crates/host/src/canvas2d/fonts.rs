@@ -235,10 +235,15 @@ impl Fonts {
                 .split(',')
                 .any(|name| name.eq_ignore_ascii_case(family))
         {
-            self.install_file(path, index, false, false)
+            self.install_fontconfig_file(path, index)
         } else {
             self.family(alias?, weight, italic)
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn install_fontconfig_file(&mut self, path: PathBuf, index: u32) -> Option<FaceId> {
+        self.install_file(path, index & 0xffff, false, false)
     }
 
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -274,5 +279,24 @@ impl Fonts {
         let id = self.add(data, index, system, simulated_bold).ok()?;
         self.installed.insert(key, id);
         Some(id)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fontconfig_named_instance_loads_its_variable_face() {
+        let mut fonts = Fonts::default();
+        let path = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/canvas2d/fonts/Nunito-wght.ttf"
+        ));
+        let id = fonts
+            .install_fontconfig_file(path, 6 << 16)
+            .expect("Fontconfig's bold named instance should load");
+        assert_eq!(fonts.get(id).index, 0);
+        assert!(fonts.get(id).weight_axis.is_some());
     }
 }
