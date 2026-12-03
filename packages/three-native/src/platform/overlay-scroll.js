@@ -66,9 +66,15 @@ export function overlayScrollLayout(document, view, paintOrder, styleFor) {
   }
   function ancestors(element, first) {
     const chain = [];
+    let seekContainingBlock = element && styleFor(element).position === 'absolute';
     for (let node = first; node; node = node.parentElement) {
-      if (node !== element && ports.has(node)) chain.push(ports.get(node));
-      if (styleFor(node).position === 'fixed') break;
+      const { position } = styleFor(node);
+      if (position === 'fixed' || position === 'absolute' || position === 'relative' || node === root) {
+        seekContainingBlock = false;
+      }
+      if (!seekContainingBlock && ports.has(node)) chain.push(ports.get(node));
+      if (position === 'fixed') break;
+      if (position === 'absolute') seekContainingBlock = true;
     }
     return chain;
   }

@@ -25,6 +25,26 @@ test('overflow clips hit targets even when the scroll offset is zero', () => {
   assert.notEqual(document[OVERLAY_HIT](10, 35), button);
 });
 
+test('an absolute box escapes intervening scrollports outside its containing block', () => {
+  const { document } = page();
+  document.body.innerHTML = `<div style="position:fixed;width:100px;height:100px">
+    <section style="width:50px;height:30px;overflow:auto">
+      <div style="height:100px"></div>
+      <div id="escape" style="position:absolute;left:10px;top:60px;width:20px;height:20px">
+        <button style="height:20px"></button>
+      </div>
+    </section>
+  </div>`;
+  const port = document.querySelector('section');
+  const escaping = document.getElementById('escape'), button = document.querySelector('button');
+  assert.deepEqual(bounds(escaping), [10, 60, 20, 20]);
+  port.scrollTop = 20;
+  assert.equal(port.scrollTop, 20);
+  assert.deepEqual(bounds(escaping), [10, 60, 20, 20]);
+  assert.deepEqual(bounds(button), [10, 60, 20, 20]);
+  assert.equal(document[OVERLAY_HIT](15, 65), button);
+});
+
 test('scrollIntoView aligns both axes through nested scrollports and updates hit rectangles', () => {
   const { document } = page();
   document.body.innerHTML = `
