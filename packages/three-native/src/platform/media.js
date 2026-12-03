@@ -41,7 +41,33 @@ function condition(text, env, log) {
     const flip = { '<': '>', '<=': '>=', '>': '<', '>=': '<=', '=': '=' };
     return (!range[1] || compare(actual, flip[range[2]], measure(range[1]))) && (!range[4] || compare(actual, range[4], measure(range[5])));
   }
+  if (text.startsWith('(') && text.endsWith(')')) return evaluateCondition(text.slice(1, -1).trim(), env, log);
   return ['all', 'screen'].includes(text);
+}
+
+function evaluateCondition(text, env, log) {
+  const negate = text.startsWith('not ');
+  if (negate) text = text.slice(4);
+  text = text.replace(/^only\s+/, '');
+  const terms = [];
+  let operator, depth = 0, start = 0;
+  for (const match of text.matchAll(/[()]|\s+(and|or)\s+/g)) {
+    const [token, next] = match;
+    if (token === '(') depth++;
+    else if (token === ')') {
+      if (--depth < 0) return false;
+    } else if (depth === 0) {
+      if (operator && operator !== next) return false;
+      operator = next;
+      terms.push(text.slice(start, match.index).trim());
+      start = match.index + token.length;
+    }
+  }
+  terms.push(text.slice(start).trim());
+  if (depth !== 0 || terms.some(term => !term || (operator === 'or' && !term.startsWith('(')))) return false;
+  const matches = term => condition(term, env, log);
+  const result = operator === 'or' ? terms.some(matches) : terms.every(matches);
+  return negate ? !result : result;
 }
 // A media query list's text as Edge serializes it: lowercase, single spaces, `: ` after a feature name, spaces around
 // a ratio's slash and around range operators, and `, ` between queries. Text that is not a media query stays as it is.
@@ -60,12 +86,5 @@ export function serializeMedia(query) {
 }
 
 export function evaluateMedia(query, env, log) {
-  return String(query).split(',').some(part => {
-    let text = part.trim().toLowerCase();
-    const negate = text.startsWith('not ');
-    if (negate) text = text.slice(4);
-    text = text.replace(/^only\s+/, '');
-    const result = text.split(/\s+and\s+/).every(term => condition(term.trim(), env, log));
-    return negate ? !result : result;
-  });
+  return String(query).split(',').some(part => evaluateCondition(part.trim().toLowerCase(), env, log));
 }

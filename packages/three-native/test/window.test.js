@@ -53,6 +53,16 @@ test('matchMedia answers boolean and range forms as Edge 157 does at 1280x720', 
   for (const [query, matches] of Object.entries(expected)) assert.equal(evaluateMedia(query, env), matches, query);
 });
 
+test('media conditions can be joined with or, including in a parenthesized group', () => {
+  const env = { width: 1280, height: 720, ratio: 1 };
+  assert.equal(evaluateMedia('(min-width: 2000px) or (min-height: 700px)', env), true);
+  assert.equal(evaluateMedia('screen and ((min-width: 1000px) or (min-height: 1000px))', env), true);
+  assert.equal(evaluateMedia('(min-width: 2000px) or (min-height: 1000px)', env), false);
+  assert.equal(evaluateMedia('(width) or (height) and (color)', env), false);
+  assert.equal(evaluateMedia('(width) or', env), false);
+  assert.equal(evaluateMedia('print or (width)', env), false);
+});
+
 test('window.open sends http and https URLs to the default browser and returns null', () => {
   const opened = [];
   const logged = [];
