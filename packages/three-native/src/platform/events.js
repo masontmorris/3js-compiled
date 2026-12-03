@@ -2,6 +2,7 @@
 // phases, and event handler attributes. Listener state lives under symbols, so the window, which no constructor
 // makes, can be an EventTarget too.
 import { platformError } from './errors.js';
+export const OVERLAY_HIT = Symbol('overlayHit');
 const LISTENERS = Symbol('listeners');
 // A mouse event's exact pointer position, from which its offset is rounded.
 const EXACT = Symbol('exact position');
@@ -303,8 +304,7 @@ const POINTER = { pointerId: 1, pointerType: 'mouse', isPrimary: true, width: 1,
 const ancestors = node => { const list = []; for (; node; node = node.parentNode) list.push(node); return list; };
 
 // Turns the host's input facts into the DOM events Edge fires for them, in Edge's order. A key goes to the focused
-// element. Pointer and wheel events go to the element under the pointer, which is the last canvas in the document,
-// since the canvas fills the window, or else the body, unless an element has captured the pointer.
+// element. Pointer and wheel events hit the overlay first, then fall back to the game canvas or the body.
 export class InputRouter {
   constructor(window, document) {
     this.window = window;
@@ -320,7 +320,8 @@ export class InputRouter {
     document[INPUT] = this;
   }
   hit() {
-    return this.document.querySelectorAll('canvas').at(-1) ?? this.document.body ?? this.document.documentElement;
+    return this.document[OVERLAY_HIT](this.x, this.y)
+      ?? this.document.querySelectorAll('canvas').at(-1) ?? this.document.body ?? this.document.documentElement;
   }
   modifiers(fact) {
     return { ctrlKey: !!fact.ctrl, shiftKey: !!fact.shift, altKey: !!fact.alt, metaKey: !!fact.meta };

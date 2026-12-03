@@ -1,18 +1,19 @@
-// A stand-in DOM for game code: an inert element tree with attributes, classList, style, dataset, selectors, focus
-// and listeners. Nothing lays out or paints. A canvas in the document fills the window, as a game's canvas does.
-import { EventTarget, Event, FocusEvent, MouseEvent, trusted, defineHandlers, INPUT } from './events.js';
+// A lightweight DOM for game code, with a viewport-sized canvas fallback for the game surface.
+import { EventTarget, Event, FocusEvent, MouseEvent, trusted, defineHandlers, INPUT, OVERLAY_HIT } from './events.js';
 import { DOM_METHODS, EVENT_HANDLERS, CSS_PROPERTIES } from './dom-methods.js';
 import { DOMRect } from './geometry.js';
 import { platformError } from './errors.js';
 import { queueAttribute, queueCharacterData, queueChildList } from './observers.js';
 import { CanvasRenderingContext2D, CONTEXT_2D, FontFaceSet, RESIZE } from './canvas2d.js';
+import { parseMarkup, VOID } from './dom-markup.js';
+import { layoutOverlay, overlayHit, viewport } from './overlay-layout.js';
 
 const ATTRIBUTES = Symbol('attributes');
 const CHILDREN = Symbol('children');
 const STYLE = Symbol('style');
 const CLASSES = Symbol('classes');
 const DATASET = Symbol('dataset');
-const MARKUP = Symbol('markup');
+const REFLECT_STYLE = Symbol('reflectStyle');
 const NAMESPACE = Symbol('namespace');
 const PREFIX = Symbol('prefix');
 const QUALIFIED = Symbol('qualifiedName');
@@ -109,7 +110,7 @@ export class CSSStyleDeclaration {
     });
   }
   // Writes the declaration's text to the owner's style attribute.
-  [MARKUP]() { this[OWNER]?.[WRITE_STYLE](this.cssText); }
+  [REFLECT_STYLE]() { this[OWNER]?.[WRITE_STYLE](this.cssText); }
   // Replaces the declarations with those parsed from `text`, without touching the attribute.
   [STYLE](text) {
     this[DECLARATIONS].clear();
@@ -126,14 +127,14 @@ export class CSSStyleDeclaration {
     name = String(name);
     if (value === null || value === '') return void this.removeProperty(name);
     this[DECLARATIONS].set(name.startsWith('--') ? name : name.toLowerCase(), { value: String(value), priority: priority === 'important' ? 'important' : '' });
-    this[MARKUP]();
+    this[REFLECT_STYLE]();
   }
   getPropertyValue(name) { return this[DECLARATIONS].get(String(name).startsWith('--') ? String(name) : String(name).toLowerCase())?.value ?? ''; }
   getPropertyPriority(name) { return this[DECLARATIONS].get(String(name).startsWith('--') ? String(name) : String(name).toLowerCase())?.priority ?? ''; }
   removeProperty(name) {
     const key = String(name).startsWith('--') ? String(name) : String(name).toLowerCase();
     const value = this.getPropertyValue(key);
-    if (this[DECLARATIONS].delete(key)) this[MARKUP]();
+    if (this[DECLARATIONS].delete(key)) this[REFLECT_STYLE]();
     return value;
   }
   get length() { return this[DECLARATIONS].size; }
@@ -143,7 +144,7 @@ export class CSSStyleDeclaration {
   }
   set cssText(text) {
     this[STYLE](text);
-    this[MARKUP]();
+    this[REFLECT_STYLE]();
   }
 }
 
@@ -267,7 +268,6 @@ function detach(node) {
   siblings.splice(index, 1);
   node.parentNode = null;
   parent.ownerDocument?.[INPUT]?.removed(node);
-  if (parent.nodeType === 1) parent[MARKUP] = undefined;
   return { parent, previous, next };
 }
 function removeNode(node) {
@@ -290,7 +290,6 @@ function insertNode(parent, node, reference) {
     child.parentNode = parent;
   }
   queueChildList(parent, nodes, [], previous, reference ?? null);
-  if (parent.nodeType === 1) parent[MARKUP] = undefined;
 }
 function replaceNode(parent, old, node) {
   const reference = old.nextSibling === node ? node.nextSibling : old.nextSibling;
@@ -319,7 +318,6 @@ function replaceAll(parent, node) {
     parent.ownerDocument?.[INPUT]?.removed(child);
   }
   parent[CHILDREN].length = 0;
-  if (parent.nodeType === 1) parent[MARKUP] = undefined;
   if (node?.nodeType === 11) node[CHILDREN].length = 0;
   for (const child of added) {
     if (child.parentNode) removeNode(child);
@@ -389,7 +387,6 @@ export class Node extends EventTarget {
     node.parentNode = null;
     this.ownerDocument?.[INPUT]?.removed(node);
     queueChildList(this, [], [node], previous, next);
-    if (this.nodeType === 1) this[MARKUP] = undefined;
     return node;
   }
   replaceChild(node, old) {
@@ -441,52 +438,7 @@ export class DocumentFragment extends Node {
 }
 
 const escapeText = text => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-const VOID = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'source', 'track', 'wbr']);
 const FOCUSABLE = new Set(['a', 'button', 'input', 'select', 'textarea', 'iframe']);
-
-// A length from an inline style, in CSS pixels against `size`: px, % of `size`, vw and vh. Anything else is unknown.
-function length(value, size, window) {
-  const match = /^(-?\d*\.?\d+)(px|%|vw|vh)?$/.exec(String(value ?? '').trim());
-  if (!match) return null;
-  const number = Number(match[1]);
-  const unit = match[2] ?? (number === 0 ? 'px' : null);
-  if (unit === 'px') return number;
-  if (unit === '%') return (number * size) / 100;
-  if (unit === 'vw') return (number * window.innerWidth) / 100;
-  if (unit === 'vh') return (number * window.innerHeight) / 100;
-  return null;
-}
-// The box an inline style with position fixed or absolute gives an element, taken against the window: each axis
-// from its start and size, or its end and size, or its start and end. Null when the style does not fix the box.
-// The window an element measures against.
-const viewOf = element => {
-  const view = element.ownerDocument?.defaultView ?? globalThis;
-  return { innerWidth: view.innerWidth ?? 0, innerHeight: view.innerHeight ?? 0 };
-};
-function inlineBox(element) {
-  const style = element.style;
-  const window = viewOf(element);
-  if (style.position !== 'fixed' && style.position !== 'absolute') return null;
-  const inset = String(style.inset ?? '').trim().split(/\s+/).filter(Boolean);
-  const sides = inset.length ? [inset[0], inset[1] ?? inset[0], inset[2] ?? inset[0], inset[3] ?? inset[1] ?? inset[0]] : [];
-  const axis = (start, end, size, total) => {
-    const from = length(start, total, window);
-    const to = length(end, total, window);
-    const extent = length(size, total, window);
-    if (extent !== null && from !== null) return [from, extent];
-    if (extent !== null && to !== null) return [total - to - extent, extent];
-    if (from !== null && to !== null) return [from, Math.max(0, total - from - to)];
-    return [from ?? 0, extent ?? 0];
-  };
-  const [x, width] = axis(style.left || sides[3], style.right || sides[1], style.width, window.innerWidth);
-  const [y, height] = axis(style.top || sides[0], style.bottom || sides[2], style.height, window.innerHeight);
-  return { x, y, width, height };
-}
-function fills(element) {
-  const full = ['canvas', 'body', 'html'].includes(element.localName);
-  const window = viewOf(element);
-  return { x: 0, y: 0, width: full ? window.innerWidth : 0, height: full ? window.innerHeight : 0 };
-}
 
 // Attributes as Edge keeps them: one per namespace and local name, with the prefix and qualified name it was given.
 // getAttribute() and setAttribute() lower-case only on HTML elements, and getAttribute compares qualified names.
@@ -647,16 +599,10 @@ export class Element extends Node {
     return [...descendants(this)].filter(element => name === '*' || element.localName === name);
   }
   get innerHTML() {
-    if (this[MARKUP] !== undefined) return this[MARKUP];
     return this[CHILDREN].map(child => child.nodeType === 3 ? escapeText(child.data) : child.outerHTML).join('');
   }
   set innerHTML(value) {
-    this.textContent = '';
-    value = String(value ?? '');
-    if (value) {
-      logOnce('DOM stand-in: innerHTML does not parse markup; the element keeps the string and has no children');
-      this[MARKUP] = value;
-    }
+    replaceAll(this, parseMarkup(this.ownerDocument, String(value ?? '')));
   }
   get outerHTML() {
     const attributes = [...this[ATTRIBUTES].values()].map(({ qualifiedName, value }) => ` ${qualifiedName}="${value.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"`).join('');
@@ -665,11 +611,16 @@ export class Element extends Node {
   }
   get innerText() { return this.textContent; }
   set innerText(value) { this.textContent = value; }
-  // Layout without CSS: an element whose inline style fixes its box against the window measures that box, a canvas,
-  // the body and the root element otherwise fill the window, and every other element has no box.
   getBoundingClientRect() {
-    const { x, y, width, height } = this.isConnected ? inlineBox(this) ?? fills(this) : { x: 0, y: 0, width: 0, height: 0 };
-    return new DOMRect(x, y, width, height);
+    if (!this.isConnected) return new DOMRect();
+    const box = layoutOverlay(this.ownerDocument).boxes.get(this);
+    if (box) return new DOMRect(box.x, box.y, box.width, box.height);
+    if (!['canvas', 'body', 'html'].includes(this.localName)) return new DOMRect();
+    for (let element = this; element; element = element.parentElement) {
+      if (element.hidden || element.style.display === 'none') return new DOMRect();
+    }
+    const { width, height } = viewport(this.ownerDocument);
+    return new DOMRect(0, 0, width, height);
   }
   get clientWidth() { return Math.round(this.getBoundingClientRect().width); }
   get clientHeight() { return Math.round(this.getBoundingClientRect().height); }
@@ -790,6 +741,7 @@ export class Document extends Node {
     this.activeNode = null;
   }
   get nodeType() { return 9; }
+  [OVERLAY_HIT](x, y) { return overlayHit(this, x, y); }
   get nodeName() { return '#document'; }
   get documentElement() { return this.firstElementChild; }
   get head() { return this.documentElement?.children.find(child => child.localName === 'head') ?? null; }

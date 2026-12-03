@@ -1,0 +1,78 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { Document } from '../src/platform/dom.js';
+import { InputRouter, addEventListener, dispatchEvent } from '../src/platform/events.js';
+
+function page() {
+  const window = { addEventListener, dispatchEvent, innerWidth: 200, innerHeight: 120 };
+  const document = new Document(window);
+  window.document = document;
+  return { window, document };
+}
+
+const bounds = element => {
+  const { x, y, width, height } = element.getBoundingClientRect();
+  return [x, y, width, height];
+};
+
+test('innerHTML creates editable text and element nodes with inert script content', () => {
+  const { document } = page();
+  const menu = document.createElement('section');
+  menu.innerHTML = 'Score &amp; <button class="primary" data-id="a>b">go &#x2192;</button><!-- note --><script>let x = "<div>";</script>';
+  const button = menu.querySelector('button.primary');
+  assert.equal(menu.firstChild.data, 'Score & ');
+  assert.equal(button.getAttribute('data-id'), 'a>b');
+  assert.equal(button.textContent, 'go →');
+  assert.equal(menu.querySelector('script').textContent, 'let x = "<div>";');
+  assert.equal(menu.querySelector('div'), null);
+  button.classList.remove('primary');
+  button.textContent = 'Play';
+  menu.removeChild(menu.lastChild);
+  assert.equal(menu.innerHTML, 'Score &amp; <button class="" data-id="a>b">Play</button>');
+  menu.innerHTML = '';
+  assert.equal(button.parentNode, null);
+  assert.equal(menu.childNodes.length, 0);
+});
+
+test('fixed boxes use the viewport while absolute descendants use their positioned ancestor', () => {
+  const { document, window } = page();
+  document.body.innerHTML = `<section style="position:fixed;right:10px;top:12px;width:50%;height:40px;padding:4px;border:2px solid red;display:flex;align-items:center;gap:8px">
+    <div style="width:18px;height:10px"></div><div style="width:20px;height:12px"></div>
+    <div id="absolute" style="position:absolute;right:3px;bottom:5px;width:20px;height:10px"></div>
+    <div id="fixed" style="position:fixed;left:4px;bottom:0;width:8px;height:6px"></div></section>`;
+  const menu = document.body.firstElementChild;
+  assert.deepEqual(bounds(menu), [78, 12, 112, 52]);
+  assert.deepEqual(bounds(menu.children[0]), [84, 33, 18, 10]);
+  assert.deepEqual(bounds(menu.children[1]), [110, 32, 20, 12]);
+  assert.deepEqual(bounds(menu.children[2]), [165, 47, 20, 10]);
+  assert.deepEqual(bounds(menu.children[3]), [4, 114, 8, 6]);
+  window.innerWidth = 240;
+  assert.deepEqual(bounds(menu), [98, 12, 132, 52]);
+  menu.remove();
+  assert.deepEqual(bounds(menu.children[0]), [0, 0, 0, 0]);
+});
+
+test('host pointer facts target the frontmost overlay box, bubble, and fall through to the canvas', () => {
+  const { document, window } = page();
+  document.body.innerHTML = `<canvas></canvas>
+    <section style="position:fixed;inset:0;pointer-events:none">
+      <button style="position:absolute;left:8px;top:8px;width:30px;height:30px;pointer-events:auto;z-index:1">front</button>
+      <button style="position:absolute;left:8px;top:8px;width:30px;height:30px;pointer-events:auto">back</button>
+    </section>`;
+  const [canvas, menu] = document.body.children;
+  const [front, back] = menu.children;
+  const router = new InputRouter(window, document);
+  const seen = [];
+  front.addEventListener('pointerdown', event => seen.push(['down', event.target.textContent, event.offsetX, event.isTrusted]));
+  menu.addEventListener('click', event => seen.push(['bubble', event.target.textContent]));
+  canvas.addEventListener('click', () => seen.push(['canvas']));
+  const click = (clientX, clientY) => {
+    for (const type of ['pointerdown', 'pointerup']) router.pointer({ type, clientX, clientY, button: 0 });
+  };
+  click(12, 12);
+  front.style.display = 'none';
+  click(12, 12);
+  menu.removeChild(back);
+  click(12, 12);
+  assert.deepEqual(seen, [['down', 'front', 4, true], ['bubble', 'front'], ['bubble', 'back'], ['canvas']]);
+});
