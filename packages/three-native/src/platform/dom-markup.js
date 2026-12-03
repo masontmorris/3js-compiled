@@ -25,10 +25,11 @@ export function parseMarkup(document, source, fullDocument = false) {
   if (fullDocument) root.append(head, body);
   let beforeBody = fullDocument;
   const stack = [root];
+  const insertInto = node => node.localName === 'template' ? node.content : node;
   function parentFor(name) {
-    if (!fullDocument) return stack.at(-1);
+    if (!fullDocument) return insertInto(stack.at(-1));
     if (stack.at(-1) === head && !HEAD.has(name)) stack.pop();
-    if (stack.length > 1) return stack.at(-1);
+    if (stack.length > 1) return insertInto(stack.at(-1));
     if (beforeBody && HEAD.has(name)) return head;
     beforeBody = false;
     return body;
@@ -40,14 +41,16 @@ export function parseMarkup(document, source, fullDocument = false) {
     const tag = /^<(\/?)([a-z][\w-]*)/i.exec(token);
     if (!tag) {
       if (beforeBody && /^\s*$/.test(token)) {
-        if (stack.length > 1) stack.at(-1).appendChild(document.createTextNode(token));
+        if (stack.length > 1) insertInto(stack.at(-1)).appendChild(document.createTextNode(token));
       } else parentFor('').appendChild(document.createTextNode(decode(token)));
       continue;
     }
     const name = tag[2].toLowerCase();
+    const template = stack.findLastIndex(node => node.localName === 'template');
+    if (template > 0 && (name === 'html' || name === 'head' || name === 'body')) continue;
     if (tag[1]) {
       const index = stack.findLastIndex(node => node.localName === name);
-      if (index > 0) stack.length = index;
+      if (index > 0 && index >= template) stack.length = index;
       if (fullDocument && name === 'head') beforeBody = false;
       continue;
     }

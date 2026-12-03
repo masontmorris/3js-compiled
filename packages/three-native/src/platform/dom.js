@@ -367,8 +367,8 @@ function parseStylesheet(source) {
 function* styleRules(document) {
   for (const node of descendants(document)) {
     let text;
-    if (node.localName === 'style' && !node.closest('template')) text = node.textContent;
-    else if (isStylesheetLink(node) && !node.closest('template')) {
+    if (node.localName === 'style') text = node.textContent;
+    else if (isStylesheetLink(node)) {
       const sheet = document[LINKED_SHEETS].get(node);
       if (sheet && sheet.href === node.getAttribute('href')) text = sheet.text;
     }
@@ -685,6 +685,7 @@ export class DocumentFragment extends Node {
 }
 
 const escapeText = text => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const serializeChildren = node => node[CHILDREN].map(child => child.nodeType === 3 ? escapeText(child.data) : child.outerHTML).join('');
 const FOCUSABLE = new Set(['a', 'button', 'input', 'select', 'textarea', 'iframe']);
 
 // Attributes as Edge keeps them: one per namespace and local name, with the prefix and qualified name it was given.
@@ -848,7 +849,7 @@ export class Element extends Node {
     return [...descendants(this)].filter(element => name === '*' || element.localName === name);
   }
   get innerHTML() {
-    return this[CHILDREN].map(child => child.nodeType === 3 ? escapeText(child.data) : child.outerHTML).join('');
+    return serializeChildren(this);
   }
   set innerHTML(value) {
     replaceAll(this, parseMarkup(this.ownerDocument, String(value ?? '')));
@@ -941,6 +942,18 @@ export class HTMLInputElement extends DisableableElement {
   set checked(value) { this.toggleAttribute('checked', !!value); }
 }
 export class HTMLTextAreaElement extends HTMLInputElement {}
+
+export class HTMLTemplateElement extends HTMLElement {
+  #content = this.ownerDocument.createDocumentFragment();
+  get content() { return this.#content; }
+  get innerHTML() { return serializeChildren(this.#content); }
+  set innerHTML(value) { replaceAll(this.#content, parseMarkup(this.ownerDocument, String(value ?? ''))); }
+  cloneNode(deep = false) {
+    const copy = super.cloneNode(deep);
+    if (deep) for (const child of this.#content.childNodes) copy.content.append(child.cloneNode(true));
+    return copy;
+  }
+}
 
 export class HTMLOptGroupElement extends DisableableElement {
   get label() { return this.getAttribute('label') ?? ''; }
@@ -1189,6 +1202,7 @@ export const ELEMENT_CLASSES = new Map([
   ['optgroup', HTMLOptGroupElement],
   ['option', HTMLOptionElement],
   ['select', HTMLSelectElement],
+  ['template', HTMLTemplateElement],
   ['textarea', HTMLTextAreaElement],
 ]);
 

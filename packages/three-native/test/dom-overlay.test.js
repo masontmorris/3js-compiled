@@ -61,6 +61,31 @@ test('omitted end tags leave options, list items, paragraphs and table cells as 
   assert.deepEqual(document.querySelectorAll('tr').map(row => row.children.length), [2, 1]);
 });
 
+test('template markup stays in detached content until inserted elsewhere', () => {
+  const { document } = page();
+  applyDocumentMarkup(document, '<body><template><button id=x>inert</button><style>#x { display: none; }</style></template>' +
+    '<button id=x style="width: 30px">live</button>');
+  const template = document.querySelector('template');
+  const live = document.getElementById('x');
+  assert.equal(live.textContent, 'live');
+  assert.equal(bounds(live)[2], 30);
+  assert.deepEqual(document.querySelectorAll('#x'), [live]);
+  assert.equal(template.firstChild, null);
+  assert.equal(template.content.isConnected, false);
+  assert.equal(template.content.firstChild.textContent, 'inert');
+  assert.equal(template.querySelector('#x'), null);
+  assert.equal(template.content.querySelector('#x'), template.content.firstChild);
+  assert.match(template.innerHTML, /^<button id="x">inert<\/button>/);
+  assert.equal(template.cloneNode(true).innerHTML, template.innerHTML);
+  assert.equal(template.cloneNode().innerHTML, '');
+  template.innerHTML = '<span>&amp;</span>';
+  assert.equal(template.content.firstChild.textContent, '&');
+  assert.equal(template.innerHTML, '<span>&amp;</span>');
+  document.body.append(template.content);
+  assert.equal(document.querySelector('span').textContent, '&');
+  assert.equal(template.innerHTML, '');
+});
+
 test('a stylesheet HUD measures identically to the same HUD styled inline', () => {
   const sheet = page().document;
   const inline = page().document;

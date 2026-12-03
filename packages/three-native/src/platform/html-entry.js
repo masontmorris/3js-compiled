@@ -12,7 +12,7 @@ function localUrl(value, base) {
 
 export function createHtmlLoader(document, registerInline, log) {
   const pending = new WeakMap();
-  const active = link => link.isConnected && isStylesheetLink(link) && !link.closest('template');
+  const active = link => link.isConnected && isStylesheetLink(link);
   function loadStylesheet(link, base = document.URL) {
     const href = active(link) && link.getAttribute('href')?.trim();
     const previous = pending.get(link);
@@ -65,7 +65,7 @@ export function createHtmlLoader(document, registerInline, log) {
   return async (markup, url) => {
     document.readyState = 'loading';
     applyDocumentMarkup(document, markup);
-    const scripts = document.querySelectorAll('script').filter(script => !script.closest('template'));
+    const scripts = document.querySelectorAll('script');
     const modules = scripts.filter(script => script.getAttribute('type')?.trim().toLowerCase() === 'module');
     if (scripts.some(script => /^$|^(?:text|application)\/(?:java|ecma)script$/i.test(script.getAttribute('type')?.trim() ?? ''))) {
       log('Classic scripts in HTML entries are not supported.');
