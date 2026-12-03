@@ -39,29 +39,72 @@ pub struct Options {
 
 /// The page's audio graph. Making it opens no device; the first online context resolves the output.
 pub struct Audio {
-    options: Options,
     graph: Graph,
     ended: Option<UnboundedReceiver<Id>>,
     output: Option<Output>,
-    recorder: Option<Rc<RefCell<Recorder>>>,
     // Keeps the default-device follower thread alive.
     followed: Option<threejsc_audio::device::Followed>,
     // The batches op_audio_batch has run, and the commands in them.
     batched: (u64, u64),
+    recording: Rc<Recording>,
+}
+
+/// One recording per window, with context numbers shared across its documents.
+pub struct Recording {
+    options: Options,
+    recorder: RefCell<Option<Recorder>>,
+}
+
+impl Recording {
+    pub fn new(options: Options) -> Self {
+        Self {
+            options,
+            recorder: RefCell::new(None),
+        }
+    }
+
+    fn log(&self, message: String) {
+        if let Some(log) = &self.options.log {
+            log(message);
+        }
+    }
+
+    fn start(&self) -> Result<(), JsErrorBox> {
+        let mut recorder = self.recorder.borrow_mut();
+        if recorder.is_none() {
+            *recorder = Some(
+                Recorder::start(self.options.out.clone(), &self.options.csv)
+                    .map_err(|e| JsErrorBox::generic(format!("audio.csv: {e}")))?,
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        if let Some(mut recorder) = self.recorder.get_mut().take() {
+            let summary = recorder.finish();
+            self.log(format!("audio: recorder finished: {summary:?}"));
+        }
+    }
 }
 
 impl Audio {
     pub fn new(options: Options) -> Self {
+        Self::with_recording(Rc::new(Recording::new(options)))
+    }
+
+    pub fn with_recording(recording: Rc<Recording>) -> Self {
         threejsc_audio::init();
         let (graph, ended) = Graph::new();
         Self {
-            options,
             graph,
             ended: Some(ended),
             output: None,
-            recorder: None,
             followed: None,
             batched: (0, 0),
+            recording,
         }
     }
 
@@ -80,30 +123,30 @@ impl Audio {
         self.graph.current_time(context)
     }
 
-    fn log(&self, message: String) {
-        if let Some(log) = &self.options.log {
-            log(message);
-        }
-    }
-
     // Resolves the device, starts the recorder and, on the default device, the follower.
     fn ensure_output(&mut self) -> Result<(), JsErrorBox> {
         if self.output.is_some() {
             return Ok(());
         }
-        let sink_id = match &self.options.device {
+        let options = &self.recording.options;
+        let sink_id = match &options.device {
             Some(name) => threejsc_audio::device::sink_for(name).map_err(JsErrorBox::generic)?,
             None => String::new(),
         };
-        let recorder = Recorder::start(self.options.out.clone(), &self.options.csv)
-            .map_err(|e| JsErrorBox::generic(format!("audio.csv: {e}")))?;
-        let recorder = Rc::new(RefCell::new(recorder));
+        self.recording.start()?;
         let observer: ObserverFactory = {
-            let recorder = Rc::clone(&recorder);
-            Box::new(move |rate, channels| recorder.borrow_mut().observer(rate, channels))
+            let recording = Rc::clone(&self.recording);
+            Box::new(move |rate, channels| {
+                recording
+                    .recorder
+                    .borrow_mut()
+                    .as_mut()
+                    .expect("recording started")
+                    .observer(rate, channels)
+            })
         };
         let on_online: Option<OnlineHook> = if sink_id.is_empty() {
-            let log = self.options.log.clone();
+            let log = options.log.clone();
             let lines = Arc::new(Mutex::new(Vec::new()));
             let sink = Arc::clone(&lines);
             let followed =
@@ -132,14 +175,13 @@ impl Audio {
         } else {
             None
         };
-        self.log(format!(
+        self.recording.log(format!(
             "audio: output {}",
-            self.options
+            options
                 .device
                 .as_deref()
                 .unwrap_or("the default device, followed as it changes")
         ));
-        self.recorder = Some(recorder);
         self.output = Some(Output {
             sink_id,
             observer: Some(observer),
@@ -163,17 +205,6 @@ impl Audio {
 
     fn get(&mut self) -> Result<&mut Graph, JsErrorBox> {
         Ok(&mut self.graph)
-    }
-}
-
-impl Drop for Audio {
-    fn drop(&mut self) {
-        let (graph, _) = Graph::new();
-        drop(std::mem::replace(&mut self.graph, graph));
-        if let Some(recorder) = self.recorder.take() {
-            let summary = recorder.borrow_mut().finish();
-            self.log(format!("audio: recorder finished: {summary:?}"));
-        }
     }
 }
 

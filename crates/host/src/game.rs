@@ -17,6 +17,7 @@ use std::{
     time::Instant,
 };
 use threejsc_clear_probe::{ClearColor, FRAME_CALLBACKS, clear_ext};
+use threejsc_host::audio::{Audio, Recording};
 use threejsc_host::{canvas2d, platform};
 
 pub type Log = Rc<RefCell<File>>;
@@ -335,7 +336,7 @@ struct WindowState {
     size: (u32, u32),
     ratio: f64,
     screen: (u32, u32),
-    audio: threejsc_host::audio::Options,
+    recording: Rc<Recording>,
     limits: Option<wgpu::Limits>,
     features: Option<wgpu::Features>,
     display_interval: Option<f64>,
@@ -390,6 +391,12 @@ impl<'a> Game<'a> {
         adapter: Option<(&wgpu::Limits, wgpu::Features)>,
         page: &Page,
     ) -> Result<Self> {
+        let mut audio = page.audio.clone();
+        let audio_log = Rc::clone(&log);
+        audio.log = Some(Rc::new(move |message: String| {
+            let _ = writeln!(audio_log.borrow_mut(), "{message}");
+            eprintln!("{message}");
+        }));
         let mut window = WindowState {
             log,
             storage: None,
@@ -398,7 +405,7 @@ impl<'a> Game<'a> {
             size,
             ratio: page.ratio,
             screen: page.screen,
-            audio: page.audio.clone(),
+            recording: Rc::new(Recording::new(audio)),
             limits: adapter.map(|(limits, _)| limits.clone()),
             features: adapter.map(|(_, features)| features),
             display_interval: None,
@@ -476,15 +483,9 @@ impl<'a> Game<'a> {
         if let Some(navigation) = navigation {
             js.op_state().borrow_mut().put(ToJsBuffer::from(navigation));
         }
-        let mut audio = window.audio.clone();
-        let audio_log = Rc::clone(&window.log);
-        audio.log = Some(Rc::new(move |message: String| {
-            let _ = writeln!(audio_log.borrow_mut(), "{message}");
-            eprintln!("{message}");
-        }));
         js.op_state()
             .borrow_mut()
-            .put(threejsc_host::audio::Audio::new(audio));
+            .put(Audio::with_recording(Rc::clone(&window.recording)));
         js.op_state().borrow_mut().put(State {
             commands: None,
             carried: None,
@@ -1821,6 +1822,12 @@ mod tests {
         let log = Rc::new(RefCell::new(File::create(&log_path)?));
         let page = Page {
             storage: Some(dir.join("localStorage.json")),
+            audio: threejsc_host::audio::Options {
+                device: Some("none".into()),
+                out: Some(dir.join("audio.wav")),
+                csv: dir.join("audio.csv"),
+                ..Default::default()
+            },
             ..Page::default()
         };
         let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/navigation.js");
@@ -1839,6 +1846,14 @@ mod tests {
         }
         assert_eq!(game.generation(), 5);
         drop(game);
+        let audio = std::fs::read_to_string(&page.audio.csv)?;
+        for (context, wav) in [("1,", "audio.wav"), ("2,", "audio-2.wav")] {
+            assert!(
+                audio.lines().any(|line| line.starts_with(context)),
+                "{audio}"
+            );
+            assert!(std::fs::metadata(dir.join(wav))?.len() > 44);
+        }
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

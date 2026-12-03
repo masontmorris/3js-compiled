@@ -2,6 +2,14 @@ function check(condition, message) {
   if (!condition) throw new Error(message);
 }
 
+async function recordAudio() {
+  const context = new AudioContext();
+  const tone = context.createOscillator();
+  tone.connect(context.destination);
+  tone.start();
+  while (context.currentTime === 0) await new Promise(requestAnimationFrame);
+}
+
 const track = new URLSearchParams(location.search).get('track');
 if (track === null && !sessionStorage.started) {
   sessionStorage.started = 'yes';
@@ -21,6 +29,7 @@ if (track === null && !sessionStorage.started) {
   const hash = await traversed;
   check(hash instanceof HashChangeEvent && hash.oldURL.endsWith('#next') &&
     hash.newURL.endsWith('#start') && order.join() === '1', 'popstate must precede hashchange on window');
+  await recordAudio();
   location.assign('?track=2');
 } else if (track === '2') {
   check(!globalThis.oldDocument && !document.querySelector('canvas'), 'assign did not create a fresh document');
@@ -34,6 +43,7 @@ if (track === null && !sessionStorage.started) {
     check(error instanceof TypeError && location.search === '?track=2', 'invalid navigation changed the active URL');
   }
   check(innerWidth === 1024 && devicePixelRatio === 2, 'navigation lost the window dimensions or scale');
+  await recordAudio();
   location.pathname = location.pathname.replace(/navigation\.js$/, 'navigation-next.js');
 } else if (track === '3' && !history.state) {
   check(history.length === 3, 'Location.replace added a history entry');
