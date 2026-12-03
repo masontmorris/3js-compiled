@@ -4,7 +4,7 @@ import { DOM_METHODS, EVENT_HANDLERS, CSS_PROPERTIES } from './dom-methods.js';
 import { DOMRect } from './geometry.js';
 import { platformError } from './errors.js';
 import { queueAttribute, queueCharacterData, queueChildList } from './observers.js';
-import { CanvasRenderingContext2D, CONTEXT_2D, FontFaceSet, RESIZE } from './canvas2d.js';
+import { CanvasRenderingContext2D, CONTEXT_2D, CONTEXT_GPU, FontFaceSet, RESIZE, webgpuContext } from './canvas2d.js';
 import { parseMarkup, VOID } from './dom-markup.js';
 import { layoutOverlay, overlayHit, viewport } from './overlay-layout.js';
 
@@ -706,7 +706,8 @@ const reflectSize = (name, fallback) => ({
 const TRANSPARENT_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABpfZFQAAAAABJRU5ErkJggg==';
 export class HTMLCanvasElement extends HTMLElement {
   getContext(type) {
-    if (type === '2d') return this[CONTEXT_2D] ??= new CanvasRenderingContext2D(this, this.ownerDocument?.fonts);
+    if (type === '2d') return this[CONTEXT_GPU] ? null : (this[CONTEXT_2D] ??= new CanvasRenderingContext2D(this, this.ownerDocument?.fonts));
+    if (type === 'webgpu') return webgpuContext(this);
     logOnce(`DOM stand-in: HTMLCanvasElement.getContext('${type}') is not implemented and returns null`);
     return null;
   }
