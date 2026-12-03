@@ -11,6 +11,8 @@ fn unchanged_clear_example_runs_in_both_v8_profiles() {
             "--headless",
             "3",
             "--print-v8-flags",
+            "--log",
+            "host.log",
         ]);
         if jitless {
             host.arg("--jitless");

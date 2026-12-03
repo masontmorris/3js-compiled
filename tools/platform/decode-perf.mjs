@@ -77,7 +77,7 @@ async function native(run) {
   await mkdir(dir, { recursive: true });
   const script = join(dir, 'steps.json');
   await writeFile(script, JSON.stringify([{ type: 'wait', frames: 1500 }, { type: 'close' }]));
-  const child = spawn(host, ['--entry', join(page, 'decode.js'), '--script', script, '--storage', join(dir, 'storage.json')], { cwd: dir, stdio: 'ignore' });
+  const child = spawn(host, ['--entry', join(page, 'decode.js'), '--script', script, '--storage', join(dir, 'storage.json'), '--log', 'host.log'], { cwd: dir, stdio: 'ignore' });
   const timer = setTimeout(() => child.kill(), 300_000);
   const code = await new Promise(done => child.on('exit', done));
   clearTimeout(timer);

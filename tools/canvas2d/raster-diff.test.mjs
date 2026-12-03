@@ -19,7 +19,7 @@ test('the raster diff rejects an Edge reference of another size', { skip: !hostP
     const png = new PNG({ width: 1, height: 1 });
     mkdirSync(refs);
     writeFileSync(join(refs, `${FOLIO_CANVASES[0].name}.png`), PNG.sync.write(png));
-    const run = spawnSync(hostPath, ['--headless', '1', '--entry', join(root, 'tools/canvas2d/raster-diff.js'), '--hash', `refs=${pathToFileURL(refs).href}/`], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
+    const run = spawnSync(hostPath, ['--headless', '1', '--log', 'host.log', '--entry', join(root, 'tools/canvas2d/raster-diff.js'), '--hash', `refs=${pathToFileURL(refs).href}/`], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
     const log = existsSync(join(dir, 'host.log')) ? readFileSync(join(dir, 'host.log'), 'utf8') : '';
     assert.doesNotMatch(log, /^D /m, 'no canvas is compared');
     assert.match(run.stderr + log, new RegExp(`${FOLIO_CANVASES[0].name}\\.png is 1x1, not \\d+x\\d+`));

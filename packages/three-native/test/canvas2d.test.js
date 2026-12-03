@@ -405,7 +405,7 @@ const hostPath = process.env.THREEJSC_HOST ? resolve(root, process.env.THREEJSC_
 test('measureText matches Edge for folio\'s fonts, Windows fonts and every alignment and baseline', { skip: !hostPath && 'no host executable; set THREEJSC_HOST' }, () => {
   const dir = mkdtempSync(join(tmpdir(), 'threejsc-canvas2d-'));
   try {
-    const run = spawnSync(hostPath, ['--headless', '3', '--entry', fileURLToPath(new URL('./canvas2d-measure.js', import.meta.url))], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
+    const run = spawnSync(hostPath, ['--headless', '3', '--log', 'host.log', '--entry', fileURLToPath(new URL('./canvas2d-measure.js', import.meta.url))], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
     assert.equal(run.status, 0, run.stderr);
     const ours = readFileSync(join(dir, 'host.log'), 'utf8').split(/\r?\n/).filter(line => line.startsWith('M ')).map(line => JSON.parse(line.slice(2)));
     assert.equal(ours.length, edge.lines.length);
@@ -462,7 +462,7 @@ test('the pixel check fails records that lack a size, coverage or mean', () => {
 test('canvases match Edge\'s pixels: folio\'s labels, scripts no requested font covers, named Windows fonts', { skip: !hostPath && 'no host executable; set THREEJSC_HOST' }, () => {
   const dir = mkdtempSync(join(tmpdir(), 'threejsc-canvas2d-'));
   try {
-    const run = spawnSync(hostPath, ['--headless', '1', '--entry', fileURLToPath(new URL('./canvas2d-pixels.js', import.meta.url))], { cwd: dir, encoding: 'utf8', timeout: 120_000 });
+    const run = spawnSync(hostPath, ['--headless', '1', '--log', 'host.log', '--entry', fileURLToPath(new URL('./canvas2d-pixels.js', import.meta.url))], { cwd: dir, encoding: 'utf8', timeout: 120_000 });
     assert.equal(run.status, 0, run.stderr);
     const lines = readFileSync(join(dir, 'host.log'), 'utf8').split(/\r?\n/).filter(line => line.startsWith('P ')).map(line => JSON.parse(line.slice(2)));
     assert.equal(lines.length, 25);

@@ -13,7 +13,7 @@ const hostPath = process.env.THREEJSC_HOST ? resolve(root, process.env.THREEJSC_
 test('a headless page can submit a command stream on every frame', { skip: !hostPath && 'no host executable; set THREEJSC_HOST' }, () => {
   const dir = mkdtempSync(join(tmpdir(), 'threejsc-headless-'));
   try {
-    const run = spawnSync(hostPath, ['--headless', '3', '--entry', fileURLToPath(new URL('./headless-submit.js', import.meta.url))], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
+    const run = spawnSync(hostPath, ['--headless', '3', '--log', 'host.log', '--entry', fileURLToPath(new URL('./headless-submit.js', import.meta.url))], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
     assert.equal(run.status, 0, run.stderr);
     const log = readFileSync(join(dir, 'host.log'), 'utf8');
     assert.match(log, /H submitted 3/);
@@ -26,7 +26,7 @@ test('a headless page can submit a command stream on every frame', { skip: !host
 test('a page that submits at its top level can submit again on its first headless frame', { skip: !hostPath && 'no host executable; set THREEJSC_HOST' }, () => {
   const dir = mkdtempSync(join(tmpdir(), 'threejsc-headless-'));
   try {
-    const run = spawnSync(hostPath, ['--headless', '1', '--entry', fileURLToPath(new URL('./headless-startup-submit.js', import.meta.url))], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
+    const run = spawnSync(hostPath, ['--headless', '1', '--log', 'host.log', '--entry', fileURLToPath(new URL('./headless-startup-submit.js', import.meta.url))], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
     assert.equal(run.status, 0, run.stderr);
     const log = readFileSync(join(dir, 'host.log'), 'utf8');
     assert.match(log, /H submitted 2/);

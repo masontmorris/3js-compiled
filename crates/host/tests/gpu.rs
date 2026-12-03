@@ -35,7 +35,14 @@ fn host(
         .current_dir(dir)
         .arg("--entry")
         .arg(entry)
-        .args(["--script", "steps.json"])
+        .args([
+            "--script",
+            "steps.json",
+            "--log",
+            "host.log",
+            "--frames-csv",
+            "frames.csv",
+        ])
         .args(args)
         .spawn()
         .unwrap();
@@ -612,6 +619,7 @@ fn closing_the_window_joins_every_thread() {
         .current_dir(&dir)
         .arg("--entry")
         .arg(test_entry("counter.js"))
+        .args(["--log", "host.log", "--frames-csv", "frames.csv"])
         .spawn()
         .unwrap();
     std::thread::sleep(Duration::from_secs(3));
