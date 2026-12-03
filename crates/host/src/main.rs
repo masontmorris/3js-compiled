@@ -599,8 +599,8 @@ fn run_mode(
             bail!("record directory must be empty: {}", dir.display());
         }
     }
-    let log_file = open_log(options.log.as_deref())?;
     if let Some(frames) = options.headless {
+        let log_file = open_log(options.log.as_deref())?;
         return headless(options, frames, &log_file, runtime, gpu_frame_limits).inspect_err(
             |error| {
                 let _ = log(&log_file, &format!("host failed: {error:#}"));
@@ -614,6 +614,7 @@ fn run_mode(
     } else {
         Vec::new()
     };
+    let log_file = open_log(options.log.as_deref())?;
     run(options, &steps, &log_file, runtime, gpu_frame_limits).inspect_err(|error| {
         let _ = log(&log_file, &format!("host failed: {error:#}"));
     })
