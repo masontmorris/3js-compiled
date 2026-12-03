@@ -1,22 +1,17 @@
 import { isStylesheetLink } from './dom.js';
 import { applyDocumentMarkup } from './dom-markup.js';
 import { Event, trusted } from './events.js';
-import { URL, fetch } from './images.js';
+import { fetch, HTMLImageElement, resolveContentUrl } from './images.js';
 import { MutationObserver } from './observers.js';
 
 export function resolveHtmlAssetUrl(value, base, contentRoot) {
-  const path = value.trim();
-  const driveQualified = /^file:\/\/\/[a-z]:\//i.test(base) && /^\/[a-z]:(?:[/\\]|$)/i.test(path);
-  const url = contentRoot && !driveQualified && /^\/(?![/\\])/.test(path)
-    ? new URL(`./${path.slice(1)}`, contentRoot)
-    : new URL(path, base);
+  const url = resolveContentUrl(value, base, contentRoot);
   if (url.protocol !== 'file:') throw new TypeError(`Expected a local file URL: ${url.href}`);
   return url.href;
 }
 
-export function createHtmlLoader(document, registerInline, log) {
+export function createHtmlLoader(document, contentRoot, registerInline, log) {
   const pending = new WeakMap();
-  let contentRoot;
   const active = link => link.isConnected && isStylesheetLink(link);
   function loadStylesheet(link, base = document.URL) {
     const href = active(link) && link.getAttribute('href')?.trim();
@@ -67,8 +62,7 @@ export function createHtmlLoader(document, registerInline, log) {
     for (const link of links) loadStylesheet(link);
   }).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['rel', 'href'] });
 
-  return async (markup, url, root) => {
-    contentRoot = root;
+  return async (markup, url) => {
     document.readyState = 'loading';
     applyDocumentMarkup(document, markup);
     const scripts = document.querySelectorAll('script');
@@ -86,6 +80,9 @@ export function createHtmlLoader(document, registerInline, log) {
     }
     document.readyState = 'interactive';
     document.dispatchEvent(trusted(new Event('DOMContentLoaded', { bubbles: true })));
+    const pendingImages = document.querySelectorAll('img')
+      .filter(image => image instanceof HTMLImageElement && image.loading !== 'lazy' && !image.complete);
+    if (pendingImages.length) await Promise.allSettled(pendingImages.map(image => image.decode()));
     document.readyState = 'complete';
     document.defaultView.dispatchEvent(trusted(new Event('load')));
   };

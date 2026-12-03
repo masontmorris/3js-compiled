@@ -1,4 +1,4 @@
-import { URL } from './images.js';
+import { URL, resolveContentUrl } from './images.js';
 import { Event, trusted } from './events.js';
 import { platformError } from './errors.js';
 
@@ -18,7 +18,7 @@ const required = (name, actual, count) => {
   if (actual < count) throw new TypeError(`${name} requires ${count} argument(s)`);
 };
 
-export function createNavigation({ href, saved, serialize, deserialize, navigate, dispatch, enqueue }) {
+export function createNavigation({ href, contentRoot, saved, serialize, deserialize, navigate, dispatch, enqueue }) {
   let { entries, index, nextDocument } = saved ?? {
     entries: [{ href, source: withoutFragment(href), document: 0, data: null, scrollRestoration: 'auto' }],
     index: 0,
@@ -27,6 +27,7 @@ export function createNavigation({ href, saved, serialize, deserialize, navigate
   const current = () => entries[index];
   const read = () => current().data === null ? null : deserialize(current().data);
   let url = new URL(current().href);
+  const resolve = value => resolveContentUrl(value, url, contentRoot);
   let state = read();
   const update = old => {
     url = new URL(current().href);
@@ -55,8 +56,10 @@ export function createNavigation({ href, saved, serialize, deserialize, navigate
     }
   };
   const writeState = (data, value, replace) => {
-    const target = value == null || value === '' ? url : new URL(value, url);
     const file = url.protocol === 'file:';
+    const reference = value == null || value === '' ? null : String(value).trim();
+    const samePath = file && reference?.split(/[?#]/, 1)[0] === url.pathname;
+    const target = reference === null ? url : samePath ? new URL(reference, url) : resolve(reference);
     if (target.protocol !== url.protocol || target.host !== url.host || target.origin !== url.origin ||
         (file && target.pathname !== url.pathname)) {
       throw platformError('History cannot rewrite this URL', 'SecurityError');
@@ -96,7 +99,7 @@ export function createNavigation({ href, saved, serialize, deserialize, navigate
 
   const location = {
     get href() { return url.href; },
-    set href(value) { changeLocation(new URL(value, url), false); },
+    set href(value) { changeLocation(resolve(value), false); },
     get protocol() { return url.protocol; },
     get host() { return url.host; },
     get hostname() { return url.hostname; },
@@ -109,7 +112,7 @@ export function createNavigation({ href, saved, serialize, deserialize, navigate
     get hash() { return url.hash; },
     set hash(value) { setPart('hash', value); },
     assign(value) { required('Location.assign', arguments.length, 1); this.href = value; },
-    replace(value) { required('Location.replace', arguments.length, 1); changeLocation(new URL(value, url), true); },
+    replace(value) { required('Location.replace', arguments.length, 1); changeLocation(resolve(value), true); },
     reload,
     toString() { return url.href; },
     get [Symbol.toStringTag]() { return 'Location'; },

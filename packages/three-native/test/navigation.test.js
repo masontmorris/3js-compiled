@@ -3,12 +3,12 @@ import assert from 'node:assert/strict';
 import { serialize, deserialize } from 'node:v8';
 import { createNavigation, HashChangeEvent, PopStateEvent } from '../src/platform/navigation.js';
 
-function session(href = 'file:///C:/game/page.js') {
+function session(href = 'file:///C:/game/page.js', contentRoot) {
   const tasks = [];
   const events = [];
   const requests = [];
   const config = {
-    href, serialize, deserialize,
+    href, contentRoot, serialize, deserialize,
     enqueue: task => tasks.push(task),
     dispatch: event => events.push(event),
     navigate: (entry, saved) => requests.push({ entry, saved }),
@@ -118,4 +118,32 @@ test('cross-document Location requests preserve the stack and distinguish reload
   ({ saved } = start.requests.pop());
   assert.equal(saved.traverse, true);
   assert.deepEqual(start.restore(saved).history.state, { first: true });
+});
+
+test('Location and History resolve root-relative URLs from the content root', () => {
+  for (const root of ['file:///game/', 'file:///C:/game/']) {
+    const { location, history, requests } = session(`${root}nested/page.js`, root);
+    history.pushState('saved', '', '/nested/page.js?mode=2');
+    history.replaceState('updated', '', '/nested/page.js?mode=2#saved');
+    assert.equal(history.state, 'updated');
+    assert.equal(location.href, `${root}nested/page.js?mode=2#saved`);
+    assert.throws(() => history.pushState(null, '', '/other.js'), { name: 'SecurityError' });
+    location.assign('/next.js?mode=3');
+    assert.equal(requests.pop().entry.source, `${root}next.js?mode=3`);
+    location.replace('/next.js#replaced');
+    assert.equal(requests.pop().entry.href, `${root}next.js#replaced`);
+  }
+});
+
+test('History accepts the current file pathname without rebasing it twice', () => {
+  const { location, history } = session('file:///my%20game/nested/page.js', 'file:///my%20game/');
+  history.replaceState('updated', '', location.pathname + '?mode=2');
+  assert.equal(history.state, 'updated');
+  assert.equal(location.href, 'file:///my%20game/nested/page.js?mode=2');
+});
+
+test('Location rebases origin-relative URLs even when they begin with the content directory', () => {
+  const { location, requests } = session('file:///app/main.js', 'file:///app/');
+  location.assign('/app/main.js');
+  assert.equal(requests.pop().entry.href, 'file:///app/app/main.js');
 });

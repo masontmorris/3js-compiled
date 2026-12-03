@@ -196,6 +196,79 @@ fn headless_reports_no_webgpu_adapter() -> anyhow::Result<()> {
 }
 
 #[test]
+fn root_relative_urls_resolve_inside_the_content_root() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("content");
+    let assets = root.join("assets");
+    fs::create_dir_all(&assets)?;
+    fs::create_dir(root.join("nested"))?;
+    fs::write(assets.join("message.txt"), "content root")?;
+    let image = include_bytes!("fixtures/alpha.png");
+    fs::write(assets.join("image.png"), image)?;
+    fs::write(dir.path().join("outside.png"), image)?;
+    fs::write(dir.path().join("outside.js"), "throw new Error('escaped');")?;
+    let entry = root.join("nested/index.html");
+    fs::write(
+        &entry,
+        r#"
+        <img id="markup" src="/assets/image.png">
+        <script type="module">
+          const response = await fetch('/assets/message.txt');
+          if (await response.text() !== 'content root')
+            throw new Error(`root-relative fetch failed: ${response.url}`);
+          const image = new Image();
+          image.src = '/assets/image.png';
+          await image.decode();
+          const markup = document.querySelector('#markup');
+          await markup.decode();
+          if (image.naturalWidth === 0 || image.currentSrc !== markup.currentSrc ||
+              !image.currentSrc.endsWith('/content/assets/image.png'))
+            throw new Error('root-relative images were not loaded');
+          for (const url of ['/../outside.png', new URL('../../outside.png', location.href).href]) {
+            await fetch(url).then(
+              () => { throw new Error(`outside fetch worked: ${url}`); },
+              error => { if (!String(error).includes('outside the content root')) throw error; },
+            );
+            image.src = url;
+            await image.decode().then(
+              () => { throw new Error(`outside image loaded: ${url}`); },
+              error => { if (error.name !== 'EncodingError') throw error; },
+            );
+          }
+          history.pushState('saved', '', '/nested/index.html?retained=1');
+          history.replaceState('replaced', '', '/nested/index.html?retained=2');
+          if (history.state !== 'replaced' || location.search !== '?retained=2')
+            throw new Error('root-relative History URL was not applied');
+          for (const url of ['/../outside.js', new URL('../../outside.js', location.href).href]) {
+            let denied = false;
+            try { location.assign(url); }
+            catch (error) { denied = String(error).includes('outside the content root'); }
+            if (!denied) throw new Error(`outside navigation was accepted: ${url}`);
+          }
+          window.location = '/next.js?arrival=1';
+        </script>
+        "#,
+    )?;
+    fs::write(
+        root.join("next.js"),
+        r#"
+        if (location.search !== '?arrival=1' || history.length !== 3 ||
+            await (await fetch('/assets/message.txt')).text() !== 'content root')
+          throw new Error('content root or history was lost on navigation');
+        console.log('root-relative navigation landed');
+        "#,
+    )?;
+    assert_success(run_content(
+        dir.path(),
+        &entry,
+        &["--content-root", "content"],
+    )?);
+    let log = fs::read_to_string(dir.path().join("host.log"))?;
+    assert!(log.contains("root-relative navigation landed"), "{log}");
+    Ok(())
+}
+
+#[test]
 fn content_root_confines_fetch_import_and_navigation() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("content");

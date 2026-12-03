@@ -60,7 +60,8 @@ target/debug/host --entry examples/clear.js --headless 4 --capture frame.png --c
 ```
 
 - `--entry <path>` is required. The content root defaults to the entry directory, not the working directory. For shared imports/assets, pass `--content-root <dir>` with the narrowest directory containing the entry and dependencies; traversal and symlinks cannot escape it.
-- For Vite apps deployed under a sub-path, rebuild with `--base=./` for native use, or set a content root whose directory layout matches the root-relative script and stylesheet URLs in the HTML entry.
+- Root-relative URLs such as `/assets/icon.png` start at the content root for HTML entry scripts and stylesheets, `fetch()`, images, and Location and History URL arguments. Relative URLs still start at the page directory. Explicit `file:` URLs and Windows drive-qualified paths are not rebased. History also accepts the exact current `location.pathname` with a new query or fragment. None can escape the content root.
+- For Vite apps deployed under a sub-path, rebuild with `--base=./` for native use, or set a content root whose directory layout matches the app's root-relative URLs.
 - Plain `--headless <frames>` opens neither a window nor a GPU device. `navigator.gpu` exists but `requestAdapter()` returns `null`; stock three.js may then try WebGL2, which the host does not provide. Add `--capture <file>` (one PNG) or `--record <dir>` (all frames) to enable offscreen GPU execution. `--capture-frame <index>` is zero-based and defaults to the last requested frame. `--startup-timeout <ms>` controls the headless startup budget (default 30 seconds); uncaught JS errors or a stalled entry without activity produce a nonzero exit.
 - Add `--log <file>` for host diagnostics and `--frames-csv <file>` for windowed timing. Neither file is created by default.
 

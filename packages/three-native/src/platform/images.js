@@ -3,7 +3,7 @@
 // the main thread. A decoded image keeps straight-alpha RGBA8 rows, top row first, under a registered symbol, so
 // every copy of NativeBackend in a bundle can upload it.
 import { Event } from './events.js';
-import { HTMLElement, ELEMENT_CLASSES, logOnce } from './dom.js';
+import { ATTRIBUTE_CHANGED, HTMLElement, ELEMENT_CLASSES, logOnce } from './dom.js';
 import { platformError } from './errors.js';
 
 export const PIXELS = Symbol.for('threejsc.pixels');
@@ -320,10 +320,18 @@ export class Headers {
   [Symbol.iterator]() { return this.entries(); }
 }
 
+export function resolveContentUrl(value, base, contentRoot) {
+  const path = String(value).trim();
+  const driveQualified = /^file:\/\/\/[a-z]:\//i.test(base) && /^\/[a-z]:(?:[/\\?#]|$)/i.test(path);
+  return contentRoot && !driveQualified && /^\/(?![/\\])/.test(path)
+    ? new URL(`./${path.slice(1)}`, contentRoot)
+    : new URL(path, base);
+}
+
 export class Request {
   constructor(input, init = {}) {
     const source = input instanceof Request ? input : null;
-    this.url = source ? source.url : new URL(String(input), globalThis.location?.href).href;
+    this.url = source ? source.url : resolveContentUrl(input, globalThis.location?.href, host.contentRoot).href;
     this.method = (init.method ?? source?.method ?? 'GET').toUpperCase();
     this.headers = new Headers(init.headers ?? source?.headers);
     this.credentials = init.credentials ?? source?.credentials ?? 'same-origin';
@@ -482,14 +490,15 @@ export class HTMLImageElement extends HTMLElement {
     this.naturalHeight = 0;
     this.currentSrc = '';
     this.decoding = 'auto';
-    this.loading = 'eager';
     this.generation = 0;
     this.loaded = null;
   }
   get src() { return this.getAttribute('src') ?? ''; }
-  set src(value) {
-    this.setAttribute('src', value);
-    this.load(String(value));
+  set src(value) { this.setAttribute('src', value); }
+  get loading() { return this.getAttribute('loading')?.toLowerCase() === 'lazy' ? 'lazy' : 'eager'; }
+  set loading(value) { this.setAttribute('loading', value); }
+  [ATTRIBUTE_CHANGED](name) {
+    if (name === 'src') this.#load(this.getAttribute('src'));
   }
   get crossOrigin() { return this.getAttribute('crossorigin'); }
   set crossOrigin(value) { if (value === null) this.removeAttribute('crossorigin'); else this.setAttribute('crossorigin', value); }
@@ -498,14 +507,19 @@ export class HTMLImageElement extends HTMLElement {
   get height() { return Number.parseInt(this.getAttribute('height'), 10) || this.naturalHeight; }
   set height(value) { this.setAttribute('height', String(value >>> 0)); }
   // Loads `src` and fires load or error, unless a later src replaced it first.
-  load(src) {
+  #load(src) {
     const generation = ++this.generation;
     this.complete = false;
     this[PIXELS] = undefined;
     this.naturalWidth = this.naturalHeight = 0;
     let url;
-    try { url = src ? new URL(src, globalThis.location?.href).href : null; } catch { url = null; }
+    try { url = src ? resolveContentUrl(src, globalThis.location?.href, host.contentRoot).href : null; } catch { url = null; }
     this.currentSrc = url ?? '';
+    if (src === null) {
+      this.complete = true;
+      this.loaded = null;
+      return;
+    }
     this.loaded = (async () => {
       if (!url) throw new Error('empty or invalid src');
       return decodeURL(url);

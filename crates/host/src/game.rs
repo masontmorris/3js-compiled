@@ -693,8 +693,11 @@ impl<'a> Game<'a> {
         let limits = serde_json::to_string(&window.limits)?;
         let features = serde_json::to_string(&window.features.map(threejsc_gpu::webgpu_features))?;
         let (width, height) = window.size;
+        let content_root = ModuleSpecifier::from_directory_path(window.content_root.directory())
+            .map_err(|()| anyhow::anyhow!("Invalid content root URL"))?;
         let config = serde_json::json!({
             "href": href.as_str(),
+            "contentRoot": content_root.as_str(),
             "storage": storage,
             "cookies": cookies,
             "ratio": window.ratio,
@@ -746,15 +749,12 @@ impl<'a> Game<'a> {
                     let html = std::fs::read_to_string(&checked)
                         .with_context(|| format!("read HTML entry {}", checked.display()))?;
                     let markup = serde_json::to_string(html.trim_start_matches('\u{feff}'))?;
-                    let content_root = ModuleSpecifier::from_directory_path(window.content_root.directory())
-                        .map_err(|()| anyhow::anyhow!("Invalid content root URL"))?;
-                    let root_url = serde_json::to_string(content_root.as_str())?;
                     js.op_state().borrow_mut().put(platform::HtmlEntry {
                         source: source.clone(),
                         loader,
                     });
                     let code = format!(
-                        "import {{ loadHtml }} from '{}'; await loadHtml({markup}, import.meta.url, {root_url});",
+                        "import {{ loadHtml }} from '{}'; await loadHtml({markup}, import.meta.url);",
                         platform::ENTRY
                     );
                     js.load_main_es_module_from_code(source, code).await?
