@@ -8,7 +8,7 @@
 // An IntersectionObserver checks its targets after each frame's callbacks (the platform calls
 // updateIntersections()), against the viewport or an element root, and calls back in a task before the next frame.
 // A target's rect is its getBoundingClientRect(); scroll and clipping by ancestors are not tracked.
-import { Node, Element, createStyleResolver } from './dom.js';
+import { Node, Element, createStyleResolver, invalidateOverlay } from './dom.js';
 import { DOMRectReadOnly } from './geometry.js';
 import { platformError } from './errors.js';
 
@@ -68,6 +68,7 @@ function notify() {
 
 // DOM's "queue a mutation record".
 function queue(type, target, fields, oldValue = null) {
+  if (type === 'childList' || type === 'attributes' || target.data !== oldValue) invalidateOverlay(target);
   if (!made) return;
   const interested = new Map();
   for (let node = target; node; node = node.parentNode) {

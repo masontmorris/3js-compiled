@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { Document, getComputedStyle } from '../src/platform/dom.js';
 import { applyDocumentMarkup } from '../src/platform/dom-markup.js';
-import { InputRouter, addEventListener, dispatchEvent } from '../src/platform/events.js';
+import { InputRouter, OVERLAY_HIT, addEventListener, dispatchEvent } from '../src/platform/events.js';
 
 function page() {
   const window = { addEventListener, dispatchEvent, innerWidth: 200, innerHeight: 120 };
@@ -15,6 +17,161 @@ const bounds = element => {
   const { x, y, width, height } = element.getBoundingClientRect();
   return [x, y, width, height];
 };
+
+test('overflow clips hit targets even when the scroll offset is zero', () => {
+  const { document } = page();
+  document.body.innerHTML = '<section style="width:50px;max-height:30px;overflow:auto">'
+    + '<div style="height:20px"></div><button style="height:20px"></button></section>';
+  const button = document.querySelector('button');
+  assert.equal(document[OVERLAY_HIT](10, 25), button);
+  assert.notEqual(document[OVERLAY_HIT](10, 35), button);
+});
+
+test('body overflow propagates to the viewport when root overflow is visible', () => {
+  const { document } = page();
+  document.body.style.cssText = 'position:relative;height:30px;overflow:hidden';
+  document.body.innerHTML = '<div style="height:40px"></div><button style="height:20px"></button>';
+  const button = document.querySelector('button');
+  assert.equal(document[OVERLAY_HIT](10, 45), button);
+  document.documentElement.style.overflow = 'hidden';
+  assert.notEqual(document[OVERLAY_HIT](10, 45), button);
+});
+
+test('an absolute box escapes intervening scrollports outside its containing block', () => {
+  const { document } = page();
+  document.body.innerHTML = `<div style="position:fixed;width:100px;height:100px">
+    <section style="width:50px;height:30px;overflow:auto">
+      <div style="height:100px"></div>
+      <div id="escape" style="position:absolute;left:10px;top:60px;width:20px;height:20px">
+        <button style="height:20px"></button>
+      </div>
+    </section>
+  </div>`;
+  const port = document.querySelector('section');
+  const escaping = document.getElementById('escape'), button = document.querySelector('button');
+  assert.deepEqual(bounds(escaping), [10, 60, 20, 20]);
+  port.scrollTop = 20;
+  assert.equal(port.scrollTop, 20);
+  assert.deepEqual(bounds(escaping), [10, 60, 20, 20]);
+  assert.deepEqual(bounds(button), [10, 60, 20, 20]);
+  assert.equal(document[OVERLAY_HIT](15, 65), button);
+});
+
+test('scrollIntoView aligns both axes through nested scrollports and updates hit rectangles', () => {
+  const { document } = page();
+  document.body.innerHTML = `
+    <div id="outer" style="position:fixed;left:20px;top:10px;width:100px;height:80px;overflow:auto">
+      <div id="inner" style="position:absolute;left:40px;top:60px;width:80px;height:60px;overflow:auto">
+        <div style="width:240px;height:230px"></div>
+        <div id="target" style="position:absolute;left:160px;top:120px;width:30px;height:20px"></div>
+      </div>
+      <div style="width:200px;height:180px"></div>
+    </div>`;
+  const outer = document.getElementById('outer'), inner = document.getElementById('inner');
+  const target = document.getElementById('target');
+  assert.equal(inner.scrollWidth, 240);
+  assert.equal(inner.scrollHeight, 230);
+  target.scrollIntoView({ block: 'center', inline: 'end' });
+  assert.deepEqual([inner.scrollLeft, inner.scrollTop], [110, 100]);
+  assert.deepEqual([outer.scrollLeft, outer.scrollTop], [20, 50]);
+  assert.deepEqual(bounds(target), [90, 40, 30, 20]);
+  assert.equal(document[OVERLAY_HIT](110, 45), target);
+  target.scrollIntoView({ block: 'nearest' });
+  assert.deepEqual([inner.scrollLeft, inner.scrollTop, outer.scrollLeft, outer.scrollTop], [110, 100, 20, 50]);
+  inner.scrollLeft = 999;
+  assert.equal(inner.scrollLeft, 160);
+  inner.scrollLeft = 90;
+  outer.scrollLeft = 40;
+  assert.equal(document[OVERLAY_HIT](95, 45), target);
+  assert.notEqual(document[OVERLAY_HIT](105, 45), target);
+  assert.equal(document.scrollingElement.scrollTop, 0);
+});
+
+test('scrollIntoView handles the viewport, boolean defaults, fixed and unboxed elements', () => {
+  const { document } = page();
+  document.body.innerHTML = `
+    <div style="position:relative;left:230px;top:200px;width:40px;height:20px" id="target"></div>
+    <div style="position:relative;left:250px;top:400px;width:15px;height:10px"></div>
+    <div style="position:fixed;left:3px;top:5px;width:10px;height:10px" id="fixed"></div>
+    <div hidden id="hidden"></div>`;
+  const target = document.getElementById('target'), root = document.scrollingElement;
+  target.scrollIntoView(false);
+  assert.deepEqual([root.scrollLeft, root.scrollTop], [70, 100]);
+  assert.deepEqual(bounds(target), [160, 100, 40, 20]);
+  target.scrollIntoView(true);
+  assert.deepEqual([root.scrollLeft, root.scrollTop], [70, 200]);
+  target.scrollIntoView();
+  const fixed = document.getElementById('fixed');
+  fixed.scrollIntoView();
+  document.getElementById('hidden').scrollIntoView();
+  document.createElement('div').scrollIntoView();
+  assert.deepEqual([root.scrollLeft, root.scrollTop], [70, 200]);
+  assert.deepEqual(bounds(fixed), [3, 5, 10, 10]);
+  assert.throws(() => target.scrollIntoView({ block: 'middle' }), TypeError);
+  assert.throws(() => target.scrollIntoView({ inline: null }), TypeError);
+  assert.throws(() => target.scrollIntoView({ behavior: 'fast' }), TypeError);
+});
+
+test('smooth scrollIntoView progresses over animation frames', () => {
+  const { document, window } = page();
+  const pending = [];
+  window.requestAnimationFrame = callback => pending.push(callback);
+  document.body.innerHTML = '<div style="position:fixed;height:30px;width:30px;overflow:auto">'
+    + '<div style="height:120px"></div><div id="target" style="height:30px"></div></div>';
+  const target = document.getElementById('target');
+  const port = target.parentElement;
+  target.scrollIntoView({ behavior: 'smooth' });
+  assert.equal(port.scrollTop, 0);
+  pending.shift()(0);
+  pending.shift()(125);
+  assert.equal(port.scrollTop, 60);
+  pending.shift()(250);
+  assert.equal(port.scrollTop, 120);
+  assert.equal(pending.length, 0);
+});
+
+test('scrollIntoView reaches ordinary children in a max-height scroll container', () => {
+  const { document } = page();
+  document.body.innerHTML = '<section style="width:50px;max-height:30px;overflow-y:auto">'
+    + '<div style="height:100px"></div><button style="height:20px"></button></section>';
+  const target = document.querySelector('button');
+  target.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+  assert.equal(target.parentElement.scrollTop, 90);
+  assert.deepEqual(bounds(target), [0, 10, 50, 20]);
+});
+
+test('overflow-x auto enables vertical scrolling in a max-height scroll container', () => {
+  const { document } = page();
+  document.body.innerHTML = '<section style="width:50px;max-height:30px;overflow-x:auto">'
+    + '<div style="height:100px"></div><button style="height:20px"></button></section>';
+  const target = document.querySelector('button'), port = target.parentElement;
+  assert.equal(port.clientHeight, 30);
+  target.scrollIntoView({ block: 'nearest' });
+  assert.equal(port.scrollTop, 90);
+  assert.deepEqual(bounds(target), [0, 10, 50, 20]);
+});
+
+test('detached scrolled panels can be collected while another scrollport remains', async () => {
+  setFlagsFromString('--expose-gc');
+  const gc = runInNewContext('gc');
+  const { document } = page();
+  document.body.innerHTML = '<section style="height:20px;overflow:auto"><div style="height:60px"></div></section>'.repeat(2);
+  const detached = (() => {
+    const panel = document.querySelector('section');
+    panel.scrollTop = 10;
+    assert.equal(panel.scrollTop, 10);
+    panel.remove();
+    return new WeakRef(panel);
+  })();
+  const remaining = document.querySelector('section');
+  document[OVERLAY_HIT](5, 5);
+  for (let i = 0; i < 5; i++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+    gc();
+  }
+  assert.equal(remaining.isConnected, true);
+  assert.equal(detached.deref(), undefined, 'scroll state must not retain detached panels');
+});
 
 test('multiline CSS functions keep responsive dimensions and explicit grid columns', () => {
   const { document } = page();
@@ -164,6 +321,33 @@ test('matching specificity, importance, shorthand order and sheet order decide t
   assert.deepEqual(values(), ['5px', '', '', 'red']);
   button.className = '';
   assert.deepEqual(values(), ['3px', '', '', '']);
+});
+
+test('selector buckets preserve source order and recheck ancestors and siblings', () => {
+  const { document } = page();
+  document.head.innerHTML = `<style>
+    .active button, button[data-variant] { color: red; }
+    div > .target { color: blue; }
+    .enabled + button { color: green; }
+    #absent, [data-variant] { width: 20px; }
+    button::unsupported { color: black !important; }
+  </style>`;
+  document.body.innerHTML = '<div class="active"><span></span><button class="target"></button></div>';
+  const button = document.querySelector('button');
+  const values = () => {
+    const { color, width } = getComputedStyle(button);
+    return [color, width];
+  };
+  assert.deepEqual(values(), ['blue', '']);
+  button.previousElementSibling.className = 'enabled';
+  assert.deepEqual(values(), ['green', '']);
+  button.previousElementSibling.remove();
+  button.className = '';
+  assert.deepEqual(values(), ['red', '']);
+  button.parentElement.className = '';
+  assert.deepEqual(values(), ['', '']);
+  button.setAttribute('data-variant', '');
+  assert.deepEqual(values(), ['red', '20px']);
 });
 
 test('only connected stylesheet sources apply, and edits show up in the next style and layout pass', () => {

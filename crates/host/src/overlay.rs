@@ -1,12 +1,15 @@
+use std::sync::{Arc, Weak};
+
 use deno_core::{OpState, op2};
 use deno_error::JsErrorBox;
 
 const MAX_DIMENSION: u32 = 8192;
 
+#[derive(Clone)]
 pub struct OverlayFrame {
     width: u32,
     height: u32,
-    pixels: Vec<u8>,
+    pixels: Arc<[u8]>,
 }
 
 impl OverlayFrame {
@@ -22,7 +25,7 @@ impl OverlayFrame {
         Ok(Self {
             width,
             height,
-            pixels: pixels.to_vec(),
+            pixels: Arc::from(pixels),
         })
     }
 
@@ -60,16 +63,22 @@ fn op_overlay_frame(
     Ok(())
 }
 
-deno_core::extension!(extension, ops = [op_overlay_frame]);
+#[op2(fast)]
+fn op_overlay_clear(state: &mut OpState) {
+    state.try_take::<OverlayFrame>();
+}
 
-pub fn take(state: &mut OpState) -> Option<OverlayFrame> {
-    state.try_take()
+deno_core::extension!(extension, ops = [op_overlay_frame, op_overlay_clear]);
+
+pub fn current(state: &OpState) -> Option<OverlayFrame> {
+    state.try_borrow::<OverlayFrame>().cloned()
 }
 
 pub struct Compositor {
     pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     image: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    uploaded: Option<Weak<[u8]>>,
 }
 
 impl Compositor {
@@ -109,6 +118,7 @@ impl Compositor {
             pipeline,
             sampler,
             image: None,
+            uploaded: None,
         }
     }
 
@@ -155,16 +165,24 @@ impl Compositor {
             self.image = Some((image, group));
         }
         let (image, group) = self.image.as_ref().expect("overlay image matches frame");
-        queue.write_texture(
-            image.as_image_copy(),
-            &frame.pixels,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(frame.width * 4),
-                rows_per_image: None,
-            },
-            size,
-        );
+        let pixels = Arc::downgrade(&frame.pixels);
+        if !self
+            .uploaded
+            .as_ref()
+            .is_some_and(|uploaded| uploaded.ptr_eq(&pixels))
+        {
+            queue.write_texture(
+                image.as_image_copy(),
+                &frame.pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(frame.width * 4),
+                    rows_per_image: None,
+                },
+                size,
+            );
+            self.uploaded = Some(pixels);
+        }
         for target in targets {
             // Canvas2D supplies premultiplied sRGB bytes. Blend against the stored bytes, even
             // when the game pass used an sRGB view, so captures agree across surface formats.

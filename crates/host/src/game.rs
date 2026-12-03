@@ -860,7 +860,6 @@ impl<'a> Game<'a> {
         self.check_gpu_failure()?;
         self.navigate()?;
         self.check_gpu_failure()?;
-        let _ = self.take_overlay();
         let result = self.js.execute_script("host:frame", "__hostFrame()");
         self.check_gpu_failure()?;
         result?;
@@ -868,7 +867,7 @@ impl<'a> Game<'a> {
         Ok(self.clear_color())
     }
     pub fn take_overlay(&mut self) -> Option<overlay::OverlayFrame> {
-        overlay::take(&mut self.js.op_state().borrow_mut())
+        overlay::current(&self.js.op_state().borrow())
     }
     pub fn prepare_overlay_capture(&mut self, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;

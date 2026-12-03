@@ -7,6 +7,7 @@ import { queueAttribute, queueCharacterData, queueChildList } from './observers.
 import { CanvasRenderingContext2D, CONTEXT_2D, CONTEXT_GPU, FontFaceSet, RESIZE, encodeCanvasPNG, parseColor, parseFont, webgpuContext } from './canvas2d.js';
 import { parseMarkup, VOID } from './dom-markup.js';
 import { layoutOverlay, overlayHit, viewport } from './overlay-layout.js';
+import { clampOverlayScroll, hasScrollOffset, scrollDelta, setOverlayScroll } from './overlay-scroll.js';
 import { evaluateMedia } from './media.js';
 import { cssDelimiters, cssImageURL, splitCssList } from './css-values.js';
 
@@ -23,6 +24,7 @@ const WRITE_STYLE = Symbol('writeStyle');
 export const ATTRIBUTE_CHANGED = Symbol('attributeChanged');
 const RESET_SELECTION = Symbol('resetSelection');
 const SELECTED = Symbol('selected');
+const smoothScrolls = new WeakMap();
 const HTML_NAMESPACE = 'http://www.w3.org/1999/xhtml';
 const SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
 const XLINK_NAMESPACE = 'http://www.w3.org/1999/xlink';
@@ -197,6 +199,7 @@ function invalidSelector(selector) {
 }
 function parseCompound(text, selector) {
   const tests = [];
+  let key;
   let specificity = [0, 0, 0, 0];
   const pattern = /^(?:(\*|[a-zA-Z][\w-]*)|#([\w-]+)|\.([\w-]+)|\[\s*([\w:-]+)\s*(?:([~|^$*]?=)\s*(?:"([^"]*)"|'([^']*)'|([\w-]+))\s*(i)?\s*)?\]|:(not|is|where)\(([^()]*)\)|:([\w-]+))/;
   let rest = text;
@@ -208,12 +211,15 @@ function parseCompound(text, selector) {
     if (tag) {
       if (rest.length + match[0].length !== text.length) throw invalidSelector(selector);
       if (tag === '*') continue;
+      key ??= `t:${tag.toLowerCase()}`;
       specificity[3]++;
       tests.push(element => element[NAMESPACE] === HTML_NAMESPACE ? element.localName.toLowerCase() === tag.toLowerCase() : element.localName === tag);
     } else if (id) {
+      key = `#${id}`;
       specificity[1]++;
       tests.push(element => element.id === id);
     } else if (className) {
+      if (!key || key.startsWith('t:')) key = `.${className}`;
       specificity[2]++;
       tests.push(element => element.classList.contains(className));
     } else if (attribute) {
@@ -257,7 +263,7 @@ function parseCompound(text, selector) {
       tests.push(test);
     }
   }
-  return { test: element => tests.every(test => test(element)), specificity };
+  return { test: element => tests.every(test => test(element)), specificity, key };
 }
 function compileComplex(text, selector) {
   const parts = [];
@@ -271,11 +277,13 @@ function compileComplex(text, selector) {
   if (!parts.length || parts.some((part, i) => isCombinator(part)
     && (i === 0 || i === parts.length - 1 || isCombinator(parts[i - 1])))) throw invalidSelector(selector);
   const steps = [];
+  let key;
   let specificity = [0, 0, 0, 0];
   for (let i = parts.length - 1; i >= 0; i--) {
     if (isCombinator(parts[i])) continue;
     const combinator = i > 0 && isCombinator(parts[i - 1]) ? parts[i - 1] : ' ';
     const compound = parseCompound(parts[i], selector);
+    if (!steps.length) key = compound.key;
     specificity = addSpecificity(specificity, compound.specificity);
     steps.push({ test: compound.test, combinator });
   }
@@ -292,7 +300,7 @@ function compileComplex(text, selector) {
     for (let ancestor = element.parentElement; ancestor; ancestor = ancestor.parentElement) if (match(ancestor, index + 1)) return true;
     return false;
   };
-  return { test: element => match(element, 0), specificity };
+  return { test: element => match(element, 0), specificity, key };
 }
 function compile(selector) {
   selector = String(selector);
@@ -308,6 +316,7 @@ function compile(selector) {
     compiled = {
       test: element => alternatives.some(({ test }) => test(element)),
       matchingSpecificity: element => alternatives.find(({ test }) => test(element))?.specificity,
+      keys: alternatives.some(({ key }) => !key) ? [] : [...new Set(alternatives.map(({ key }) => key))],
       specificity: alternatives[0].specificity,
     };
     if (selectorCache.size > 1000) selectorCache.clear();
@@ -323,6 +332,12 @@ function* descendants(root) {
 }
 
 const LINKED_SHEETS = Symbol('linkedSheets');
+const overlayRevisions = new WeakMap();
+export const overlayRevision = document => overlayRevisions.get(document) ?? 0;
+export function invalidateOverlay(node) {
+  const document = node.getRootNode();
+  if (document.nodeType === 9) overlayRevisions.set(document, overlayRevision(document) + 1);
+}
 const parsedSheets = new WeakMap();
 const INLINE_SPECIFICITY = [1, 0, 0, 0];
 const INHERITED = new Set(['color', 'font', 'line-height', 'visibility', 'pointer-events', 'text-align', 'white-space', 'letter-spacing', 'cursor']);
@@ -344,10 +359,10 @@ function parseStylesheet(text, media = []) {
         if (query) {
           for (const rule of parseStylesheet(contents, [...media, query])) rules.push(rule);
         } else if (selector && !selector.startsWith('@')) {
-          let matchingSpecificity;
-          try { ({ matchingSpecificity } = compile(selector)); }
+          let compiled;
+          try { compiled = compile(selector); }
           catch (error) { if (error.name !== 'SyntaxError') throw error; }
-          if (matchingSpecificity) rules.push({ matchingSpecificity, media, declarations: [...expandedDeclarations(declarationList(contents))] });
+          if (compiled) rules.push({ compiled, media, declarations: [...expandedDeclarations(declarationList(contents))] });
         }
       }
       if (depth === 0) start = end + 1;
@@ -469,8 +484,31 @@ function substituteVariables(value, custom) {
   return (result + value.slice(end)).trim();
 }
 
-export function createStyleResolver(document) {
+function indexStyleRules(document) {
   const rules = document ? [...styleRules(document)] : [];
+  const unindexed = [];
+  const buckets = new Map();
+  for (const [index, { compiled: { keys } }] of rules.entries()) {
+    if (!keys.length) unindexed.push(index);
+    for (const key of keys) {
+      if (!buckets.has(key)) buckets.set(key, []);
+      buckets.get(key).push(index);
+    }
+  }
+  return function* candidates(element) {
+    const indices = new Set(unindexed);
+    function add(key) {
+      for (const index of buckets.get(key) ?? []) indices.add(index);
+    }
+    add(`t:${element.localName.toLowerCase()}`);
+    if (element.id) add(`#${element.id}`);
+    for (const name of element.classList) add(`.${name}`);
+    for (const index of [...indices].sort((a, b) => a - b)) yield rules[index];
+  };
+}
+
+export function createStyleResolver(document) {
+  const candidates = indexStyleRules(document);
   const styles = new Map();
   function resolve(element) {
     if (styles.has(element)) return styles.get(element);
@@ -484,8 +522,8 @@ export function createStyleResolver(document) {
         winners.set(name, { ...declaration, specificity, base });
       }
     }
-    if (element.isConnected) for (const rule of rules) {
-      const specificity = rule.matchingSpecificity(element);
+    if (element.isConnected) for (const rule of candidates(element)) {
+      const specificity = rule.compiled.matchingSpecificity(element);
       if (specificity) apply(rule.declarations, specificity, rule.base);
     }
     if (element[STYLE]) apply(expandedDeclarations(element[STYLE][DECLARATIONS]), INLINE_SPECIFICITY);
@@ -752,6 +790,44 @@ const FOCUSABLE = new Set(['a', 'button', 'input', 'select', 'textarea', 'iframe
 // Attributes as Edge keeps them: one per namespace and local name, with the prefix and qualified name it was given.
 // getAttribute() and setAttribute() lower-case only on HTML elements, and getAttribute compares qualified names.
 const attributeKey = (namespace, localName) => `${namespace ?? ''}\n${localName}`;
+
+function updateScroll(port, point, behavior) {
+  const { element, style, position } = port;
+  const view = element.ownerDocument.defaultView;
+  const value = clampOverlayScroll(port, point);
+  smoothScrolls.delete(element);
+  const update = next => {
+    if (setOverlayScroll(element, next)) invalidateOverlay(element);
+  };
+  if ((behavior === 'smooth' || (behavior === 'auto' && style.scrollBehavior === 'smooth'))
+      && typeof view?.requestAnimationFrame === 'function' && (value.x !== position.x || value.y !== position.y)) {
+    const animation = {};
+    smoothScrolls.set(element, animation);
+    let start;
+    const frame = time => {
+      if (smoothScrolls.get(element) !== animation) return;
+      if (!element.isConnected) { smoothScrolls.delete(element); return; }
+      start ??= time;
+      const progress = Math.min(1, Math.max(0, (time - start) / 250));
+      const eased = progress * progress * (3 - 2 * progress);
+      update({ x: position.x + (value.x - position.x) * eased, y: position.y + (value.y - position.y) * eased });
+      if (progress < 1) view.requestAnimationFrame(frame);
+      else smoothScrolls.delete(element);
+    };
+    view.requestAnimationFrame(frame);
+  } else update(value);
+  return value;
+}
+
+const alignments = ['start', 'center', 'end', 'nearest'];
+const scrollBehaviors = ['auto', 'instant', 'smooth'];
+function scrollOption(options, name, values, fallback) {
+  const raw = options?.[name];
+  if (raw === undefined) return fallback;
+  const value = String(raw);
+  if (!values.includes(value)) throw new TypeError(`Invalid scrollIntoView ${name}: ${value}`);
+  return value;
+}
 function setAttributeValue(element, namespace, prefix, localName, qualifiedName, value, parseStyle = true) {
   const key = attributeKey(namespace, localName);
   const attributes = element[ATTRIBUTES];
@@ -951,12 +1027,48 @@ export class Element extends Node {
   get offsetLeft() { return 0; }
   get offsetTop() { return 0; }
   get offsetParent() { return null; }
-  get scrollWidth() { return this.clientWidth; }
-  get scrollHeight() { return this.clientHeight; }
-  get scrollLeft() { return 0; }
-  set scrollLeft(_) {}
-  get scrollTop() { return 0; }
-  set scrollTop(_) {}
+  #scrollLayout() {
+    return this.isConnected ? layoutOverlay(this.ownerDocument, createStyleResolver(this.ownerDocument), true) : null;
+  }
+  #scrollPort() { return this.#scrollLayout()?.scrollports.get(this); }
+  get scrollWidth() {
+    const port = this.#scrollPort();
+    return port ? Math.round(port.rect.width + port.max.x) : this.clientWidth;
+  }
+  get scrollHeight() {
+    const port = this.#scrollPort();
+    return port ? Math.round(port.rect.height + port.max.y) : this.clientHeight;
+  }
+  get scrollLeft() { return hasScrollOffset(this) ? this.#scrollPort()?.position.x ?? 0 : 0; }
+  set scrollLeft(value) { this.#setScroll('x', value); }
+  get scrollTop() { return hasScrollOffset(this) ? this.#scrollPort()?.position.y ?? 0 : 0; }
+  set scrollTop(value) { this.#setScroll('y', value); }
+  #setScroll(axis, value) {
+    value = +value;
+    const port = this.#scrollPort();
+    if (port) updateScroll(port, { ...port.position, [axis]: Number.isFinite(value) ? value : 0 }, 'auto');
+  }
+  scrollIntoView(arg) {
+    const dictionary = arg == null || typeof arg === 'object' || typeof arg === 'function';
+    const options = dictionary ? arg : null;
+    const behavior = scrollOption(options, 'behavior', scrollBehaviors, 'auto');
+    const block = scrollOption(options, 'block', alignments, dictionary || arg ? 'start' : 'end');
+    const inline = scrollOption(options, 'inline', alignments, 'nearest');
+    const layout = this.#scrollLayout();
+    const entry = layout?.paintOrder.find(({ element }) => element === this);
+    if (!entry) return;
+    const { width, height } = entry.rect;
+    let { x, y } = entry.rect;
+    for (const port of entry.scrollports) {
+      const { rect, position } = port;
+      const next = updateScroll(port, {
+        x: position.x + scrollDelta(x, x + width, rect.x, rect.x + rect.width, inline),
+        y: position.y + scrollDelta(y, y + height, rect.y, rect.y + rect.height, block),
+      }, behavior);
+      x += position.x - next.x;
+      y += position.y - next.y;
+    }
+  }
   get tabIndex() {
     const value = Number.parseInt(this.getAttribute('tabindex'), 10);
     if (Number.isInteger(value)) return value;
@@ -1083,6 +1195,7 @@ export class HTMLOptionElement extends DisableableElement {
     else if (name === 'selected' || name === 'disabled') optionContext(this.parentElement)?.select[RESET_SELECTION]();
   }
   #updateSelected(value) {
+    invalidateOverlay(this);
     this[SELECTED] = value;
     const select = optionContext(this.parentElement)?.select;
     if (select && value && !select.multiple) {
@@ -1198,6 +1311,7 @@ export class HTMLSelectElement extends DisableableElement {
     this.#choose(options => options.find(option => option.value === value));
   }
   #choose(find) {
+    invalidateOverlay(this);
     const options = listOptions(this);
     const selected = find(options);
     for (const option of options) option[SELECTED] = false;
@@ -1340,9 +1454,11 @@ export class Document extends Node {
     if (link.ownerDocument !== this || link.localName !== 'link') throw new TypeError('Expected a link element owned by this document.');
     if (text === null) this[LINKED_SHEETS].delete(link);
     else this[LINKED_SHEETS].set(link, { href: link.getAttribute('href'), text: String(text), base });
+    invalidateOverlay(link);
   }
   get nodeName() { return '#document'; }
   get documentElement() { return this.firstElementChild; }
+  get scrollingElement() { return this.documentElement; }
   get head() { return this.documentElement?.children.find(child => child.localName === 'head') ?? null; }
   get body() { return this.documentElement?.children.find(child => child.localName === 'body') ?? null; }
   get activeElement() { return this.activeNode?.isConnected ? this.activeNode : this.body; }
@@ -1388,6 +1504,7 @@ export class Document extends Node {
     const next = element ?? this.body;
     if (old === next) return;
     this.activeNode = element;
+    invalidateOverlay(this);
     if (old && old !== this.body) {
       old.dispatchEvent(trusted(new FocusEvent('blur', { view: this.defaultView, relatedTarget: null, composed: true })));
       old.dispatchEvent(trusted(new FocusEvent('focusout', { bubbles: true, view: this.defaultView, relatedTarget: null, composed: true })));

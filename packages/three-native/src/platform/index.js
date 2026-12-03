@@ -277,7 +277,7 @@ Object.assign(window, {
   devicePixelRatio: config.ratio,
   outerWidth: window.innerWidth,
   outerHeight: window.innerHeight,
-  scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, screenX: 0, screenY: 0, screenLeft: 0, screenTop: 0,
+  screenX: 0, screenY: 0, screenLeft: 0, screenTop: 0,
   frames: window, parent: window, top: window, opener: null, closed: false, name: '', length: 0,
   focus() {},
   blur() {},
@@ -289,11 +289,17 @@ Object.assign(window, {
   confirm(message) { ops.op_log(`confirm: ${message}`); return false; },
   prompt(message) { ops.op_log(`prompt: ${message}`); return null; },
 });
+Object.defineProperties(window, {
+  scrollX: { configurable: true, enumerable: true, get: () => document.scrollingElement?.scrollLeft ?? 0 },
+  scrollY: { configurable: true, enumerable: true, get: () => document.scrollingElement?.scrollTop ?? 0 },
+  pageXOffset: { configurable: true, enumerable: true, get: () => window.scrollX },
+  pageYOffset: { configurable: true, enumerable: true, get: () => window.scrollY },
+});
 
 // HTML's update-the-rendering step: IntersectionObserver checks its targets after each frame's callbacks and delivers
 // an entry in a task before the next frame.
 const hostFrame = globalThis.__hostFrame;
-const paintOverlay = createOverlayPainter(document, (width, height, bytes) => ops.op_overlay_frame(width, height, bytes));
+const paintOverlay = createOverlayPainter(document, ops.op_overlay_frame, ops.op_overlay_clear);
 let pendingOverlayImages;
 globalThis.__hostPaintOverlay = () => { pendingOverlayImages = paintOverlay(); };
 globalThis.__hostWaitForOverlayImages = () => pendingOverlayImages?.size ? Promise.allSettled(pendingOverlayImages) : null;
