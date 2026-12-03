@@ -563,6 +563,47 @@ impl Painter {
                 return;
             }
         }
+        if style.clips.is_empty()
+            && style.alpha >= 1.0
+            && matches!(style.paint, Paint::Color { .. })
+            && let [sx, 0.0, 0.0, sy, _, _] = style.transform
+            && sx > 0.0
+            && sy > 0.0
+        {
+            let device = affine(style.transform).transform_rect_bbox(rect);
+            if device.is_finite() {
+                let Some((_, y, _, height)) = device_box(
+                    Affine::IDENTITY.as_coeffs(),
+                    device,
+                    surface.width,
+                    surface.height,
+                ) else {
+                    return;
+                };
+                // Keep vello's four-pixel strips aligned and round to its f32 grid before rebasing.
+                let top = y / 4 * 4;
+                let bottom = y + height;
+                let stride = usize::from(surface.width) * 4;
+                let mut rows = Surface {
+                    data: &mut surface.data
+                        [usize::from(top) * stride..usize::from(bottom) * stride],
+                    width: surface.width,
+                    height: bottom - top,
+                };
+                let origin = f64::from(top);
+                let local = Rect::new(
+                    device.x0,
+                    f64::from(device.y0 as f32) - origin,
+                    device.x1,
+                    f64::from(device.y1 as f32) - origin,
+                );
+                self.begin(rows.width, rows.height);
+                self.set_paint(&style.paint);
+                self.context.fill_rect(&local);
+                self.finish(&mut rows);
+                return;
+            }
+        }
         self.begin_draw(surface, style);
         self.set_paint(&style.paint);
         self.context.fill_rect(&rect);
@@ -1091,6 +1132,62 @@ mod tests {
         }
     }
     const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+    #[test]
+    fn cropped_rectangles_match_the_full_rasterizer() {
+        fn check_sequence(width: u16, height: u16, count: usize, seed: &mut u32) {
+            let mut actual = Painter::default();
+            let mut reference = Painter::default();
+            let mut next = || {
+                *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                f64::from(*seed >> 16) / 65536.0
+            };
+            let mut cropped = vec![64; usize::from(width) * usize::from(height) * 4];
+            let mut full = cropped.clone();
+            for i in 0..count {
+                let (x, y) = (
+                    next() * (f64::from(width) + 240.0) - 120.0,
+                    next() * (f64::from(height) + 240.0) - 120.0,
+                );
+                let rect = if i % 11 == 0 {
+                    Rect::new(x, y, x, y)
+                } else {
+                    Rect::new(x, y, x + next() * 28.0, y + next() * 25.0)
+                };
+                let dpr = match i % 3 {
+                    0 => 1.0,
+                    1 => 1.25,
+                    _ => 1.5,
+                };
+                let style = Style {
+                    paint: Paint::Color {
+                        rgba: [next() as f32, next() as f32, next() as f32, next() as f32],
+                    },
+                    alpha: 1.0,
+                    transform: [
+                        dpr * (0.25 + next() * 2.0),
+                        0.0,
+                        0.0,
+                        dpr * (0.25 + next() * 2.0),
+                        next() * 8.0 - 4.0,
+                        next() * 12.0 - 6.0,
+                    ],
+                    clips: vec![],
+                };
+                actual.fill_rect(&mut surface(&mut cropped, width, height), &style, rect);
+                let mut target = surface(&mut full, width, height);
+                reference.begin_draw(&target, &style);
+                reference.set_paint(&style.paint);
+                reference.context.fill_rect(&rect);
+                reference.finish_draw(&mut target, &style);
+                assert_eq!(cropped, full, "{width}x{height} iteration {i}: {rect:?}");
+            }
+        }
+
+        check_sequence(37, 31, 300, &mut 649);
+        check_sequence(640, 360, 48, &mut 1_440);
+        check_sequence(2560, 1440, 24, &mut 2_560);
+    }
 
     #[test]
     fn the_mask_gamma_keeps_its_ends_and_lifts_white_text_edges() {
