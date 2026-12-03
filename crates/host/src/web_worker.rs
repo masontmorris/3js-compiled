@@ -121,26 +121,40 @@ struct Script {
     name: String,
 }
 
+#[derive(Serialize)]
+struct ObjectUrl<B> {
+    bytes: B,
+    mime: String,
+}
+
+type ObjectUrls = Arc<Mutex<HashMap<String, Arc<ObjectUrl<Vec<u8>>>>>>;
+
 pub struct Workers {
     next: u32,
     threads: HashMap<u32, Worker>,
     events: mpsc::UnboundedSender<Event>,
     inbox: Inbox<Event>,
+    object_urls: ObjectUrls,
 }
 
 impl Default for Workers {
     fn default() -> Self {
+        Self::new(ObjectUrls::default())
+    }
+}
+
+impl Workers {
+    fn new(object_urls: ObjectUrls) -> Self {
         let (events, inbox) = mpsc::unbounded();
         Self {
             next: 0,
             threads: HashMap::new(),
             events,
             inbox: Rc::new(AsyncMutex::new(inbox)),
+            object_urls,
         }
     }
-}
 
-impl Workers {
     fn spawn(&mut self, script: Script) -> Result<u32> {
         let id = self.next.checked_add(1).context("too many workers")?;
         let (messages, inbox) = mpsc::unbounded();
@@ -150,6 +164,7 @@ impl Workers {
             isolate: None,
         }));
         let worker_stop = Arc::clone(&stop);
+        let object_urls = Arc::clone(&self.object_urls);
         let outbox = Outbox {
             id,
             events: self.events.clone(),
@@ -157,9 +172,14 @@ impl Workers {
         let thread = thread::Builder::new()
             .name("web worker".into())
             .spawn(move || {
-                if let Err(error) =
-                    run(&script, inbox, stopped, worker_stop.clone(), outbox.clone())
-                    && worker_stop.lock().unwrap().sender.is_some()
+                if let Err(error) = run(
+                    &script,
+                    inbox,
+                    stopped,
+                    worker_stop.clone(),
+                    outbox.clone(),
+                    object_urls,
+                ) && worker_stop.lock().unwrap().sender.is_some()
                 {
                     outbox.error(WorkerError::new(&error, &script.url));
                 }
@@ -255,13 +275,61 @@ async fn op_worker_next(state: Rc<RefCell<OpState>>) -> Option<Event> {
     event
 }
 
+#[op2(fast)]
+fn op_object_url_put(
+    state: &mut OpState,
+    #[string] url: String,
+    #[buffer] bytes: &[u8],
+    #[string] mime: String,
+) {
+    let blob = Arc::new(ObjectUrl {
+        bytes: bytes.to_vec(),
+        mime,
+    });
+    state
+        .borrow::<Workers>()
+        .object_urls
+        .lock()
+        .unwrap()
+        .insert(url, blob);
+}
+
+#[op2]
+#[serde]
+fn op_object_url_get(state: &mut OpState, #[string] url: &str) -> Option<ObjectUrl<ToJsBuffer>> {
+    let blob = state
+        .borrow::<Workers>()
+        .object_urls
+        .lock()
+        .unwrap()
+        .get(url)
+        .cloned()?;
+    Some(ObjectUrl {
+        bytes: blob.bytes.clone().into(),
+        mime: blob.mime.clone(),
+    })
+}
+
+#[op2(fast)]
+fn op_object_url_revoke(state: &mut OpState, #[string] url: &str) {
+    state
+        .borrow::<Workers>()
+        .object_urls
+        .lock()
+        .unwrap()
+        .remove(url);
+}
+
 extension!(
     main_ext,
     ops = [
         op_worker_spawn,
         op_worker_terminate,
         op_worker_post,
-        op_worker_next
+        op_worker_next,
+        op_object_url_put,
+        op_object_url_get,
+        op_object_url_revoke
     ]
 );
 
@@ -345,6 +413,7 @@ fn run(
     stopped: oneshot::Receiver<()>,
     stop: Arc<Mutex<Stop>>,
     outbox: Outbox,
+    object_urls: ObjectUrls,
 ) -> Result<()> {
     let Script {
         url,
@@ -361,7 +430,7 @@ fn run(
     runtime.block_on(async {
         let mut js = JsRuntime::new(RuntimeOptions {
             module_loader: Some(Rc::new(platform::Loader::new())),
-            extensions: vec![scope_ext::init()],
+            extensions: vec![scope_ext::init(), main_ext::init()],
             ..Default::default()
         });
         {
@@ -377,6 +446,7 @@ fn run(
             outbox: outbox.clone(),
             start: Instant::now(),
         });
+        js.op_state().borrow_mut().put(Workers::new(object_urls));
         let worker = async {
             let config = serde_json::json!({"href": url.as_str(), "name": name, "module": module});
             js.execute_script(
@@ -419,10 +489,15 @@ fn run(
             js.run_event_loop(Default::default()).await?;
             Ok(())
         };
-        match select(stopped, pin!(worker)).await {
+        let result = match select(stopped, pin!(worker)).await {
             futures_util::future::Either::Left(_) => Ok(()),
             futures_util::future::Either::Right((result, _)) => result,
-        }
+        };
+        js.op_state()
+            .borrow_mut()
+            .borrow_mut::<Workers>()
+            .shutdown();
+        result
     })
 }
 

@@ -78,7 +78,9 @@ A promise rejected with no handler fires a trusted, cancelable `unhandledrejecti
 
 `postMessage()` makes a structured clone in either direction, including cyclic objects, maps, sets, dates and typed arrays. Receive messages with `onmessage` or `addEventListener('message', ...)`. The host delivers replies and uncaught worker errors on the game thread during its event loop. `terminate()` discards pending replies; `self.close()` discards queued incoming work but preserves replies already sent. The host interrupts workers at shutdown and bounds the time it waits for them to exit.
 
-Transfer lists, shared memory, nested workers, `SharedWorker`, service workers and network scripts are not supported.
+Workers can start nested workers. Blob URLs are shared across the page and its workers until revoked, and a classic worker can pass them to `importScripts()`.
+
+Transfer lists, shared memory, `SharedWorker`, service workers and network scripts are not supported.
 
 ## Known differences from Edge 157
 

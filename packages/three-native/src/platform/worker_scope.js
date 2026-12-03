@@ -1,6 +1,6 @@
 import * as events from './events.js';
 import { Blob, File, URL, URLSearchParams, objectURLText } from './images.js';
-import { dispatchMessage, serializeMessage } from './workers.js';
+import { dispatchMessage, installWorkers, serializeMessage } from './workers.js';
 
 const core = Deno.core;
 const ops = core.ops;
@@ -43,7 +43,7 @@ Object.assign(scope, {
   Event: events.Event, EventTarget: events.EventTarget, ErrorEvent: events.ErrorEvent, MessageEvent: events.MessageEvent,
   DOMException: class DOMException extends Error {
     constructor(message = '', name = 'Error') { super(message); this.name = String(name); }
-    get code() { return { NetworkError: 19, DataCloneError: 25 }[this.name] ?? 0; }
+    get code() { return { SecurityError: 18, NetworkError: 19, DataCloneError: 25 }[this.name] ?? 0; }
   },
   TextEncoder: class TextEncoder {
     get encoding() { return 'utf-8'; }
@@ -88,6 +88,7 @@ Object.assign(scope, {
   reportError: report,
 });
 events.defineHandlers(scope, ['message', 'messageerror']);
+installWorkers();
 core.setUnhandledPromiseRejectionHandler((_promise, reason) => { if (!closing) report(reason); return true; });
 scope.__workerStart = () => {
   delete scope.__workerStart;

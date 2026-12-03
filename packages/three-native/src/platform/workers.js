@@ -1,5 +1,5 @@
 import { asHost, defineHandlers, ErrorEvent, EventTarget, MessageEvent, trusted } from './events.js';
-import { objectURLText, registerBlobClones } from './images.js';
+import { objectURLText, registerBlobClones, shareObjectURLs } from './images.js';
 
 const core = Deno.core;
 const ops = core.ops;
@@ -26,6 +26,7 @@ export function dispatchMessage(target, bytes) {
 }
 
 export function installWorkers() {
+  shareObjectURLs(ops);
   const workers = new Map();
   class Worker extends EventTarget {
     #id;

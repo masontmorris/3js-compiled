@@ -82,6 +82,39 @@ const afterStartupError = receive(bad);
 bad.postMessage('still listening');
 check((await afterStartupError).data === 'still listening', 'classic worker stopped after a top-level error');
 
+const sharedUrl = URL.createObjectURL(new Blob([`
+  globalThis.importedValue = 21;
+  if (name === 'nested') postMessage(importedValue);
+`], { type: 'text/javascript' }));
+const outerUrl = URL.createObjectURL(new Blob([`
+  onmessage = ({ data: { url, revoked } }) => {
+    if (revoked) {
+      const fails = action => {
+        try { action(); } catch (error) { return error.name === 'NetworkError'; }
+        return false;
+      };
+      postMessage(fails(() => importScripts(url)) && fails(() => new Worker(url)));
+      close();
+      return;
+    }
+    importScripts(url);
+    const nested = new Worker(url, { name: 'nested' });
+    nested.onmessage = event => {
+      postMessage(importedValue + event.data);
+      nested.terminate();
+    };
+  };
+`]));
+const outer = new Worker(outerUrl);
+URL.revokeObjectURL(outerUrl);
+const sharedAnswer = receive(outer);
+outer.postMessage({ url: sharedUrl });
+check((await sharedAnswer).data === 42, 'page blob URL was not shared with importScripts or nested Worker');
+URL.revokeObjectURL(sharedUrl);
+const revokedAnswer = receive(outer);
+outer.postMessage({ url: sharedUrl, revoked: true });
+check((await revokedAnswer).data, 'workers could still load a revoked blob URL');
+
 const loopUrl = URL.createObjectURL(new Blob(['onmessage = () => { postMessage("running"); postMessage("drop"); for (;;) {} };']));
 const loop = new Worker(loopUrl);
 URL.revokeObjectURL(loopUrl);
