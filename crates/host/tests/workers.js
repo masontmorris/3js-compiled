@@ -82,6 +82,16 @@ const afterStartupError = receive(bad);
 bad.postMessage('still listening');
 check((await afterStartupError).data === 'still listening', 'classic worker stopped after a top-level error');
 
+const invalidUrl = URL.createObjectURL(new Blob(['// Invalid worker\n  const = 1;']));
+const invalid = new Worker(invalidUrl);
+URL.revokeObjectURL(invalidUrl);
+invalid.addEventListener('error', event => event.preventDefault());
+const syntaxError = await receive(invalid, 'error');
+check(syntaxError.message.includes('SyntaxError') &&
+  syntaxError.filename === invalidUrl && syntaxError.lineno === 2 && syntaxError.colno === 9,
+  `classic worker syntax error location: ${syntaxError.filename}:${syntaxError.lineno}:${syntaxError.colno}`);
+invalid.terminate();
+
 const startupErrorUrl = URL.createObjectURL(new Blob([`
   self.onerror = (message, filename, line, column, error) =>
     name === 'handler' && error instanceof Error && message.includes(error.message);

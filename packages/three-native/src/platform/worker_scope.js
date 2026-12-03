@@ -32,9 +32,9 @@ function reportToOwner(details, thrown = null) {
   }
 }
 
-function report(error) {
+function report(error, location) {
   const { exceptionMessage: message, frames } = core.destructureError(error);
-  const { fileName: filename = config.href, lineNumber: lineno = 0, columnNumber: colno = 0 } = frames[0] ?? {};
+  const { fileName: filename = config.href, lineNumber: lineno = 0, columnNumber: colno = 0 } = location ?? frames[0] ?? {};
   reportToOwner({ message, filename: filename ?? config.href, lineno: lineno ?? 0, colno: colno ?? 0 }, error);
 }
 
@@ -118,8 +118,11 @@ core.setUnhandledPromiseRejectionHandler((_promise, reason) => { if (!closing) r
 scope.__workerStart = source => {
   delete scope.__workerStart;
   if (source !== undefined) {
-    const [, error] = core.evalContext(source, config.href);
-    if (error) report(error.thrown);
+    const failure = ops.op_worker_run_classic(source, config.href);
+    if (failure) {
+      const [thrown, fileName, lineNumber, columnNumber] = failure;
+      report(thrown, failure.length > 1 ? { fileName, lineNumber, columnNumber } : undefined);
+    }
   }
   (async () => {
     while (!closing) {

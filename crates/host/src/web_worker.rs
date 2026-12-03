@@ -441,6 +441,48 @@ fn op_worker_error(state: &mut OpState, #[serde] error: WorkerError) {
     state.borrow::<Scope>().outbox.error(error);
 }
 
+#[op2(reentrant)]
+fn op_worker_run_classic<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    source: v8::Local<'s, v8::String>,
+    url: v8::Local<'s, v8::String>,
+) -> Option<v8::Local<'s, v8::Array>> {
+    v8::tc_scope!(let scope, scope);
+    let origin = v8::ScriptOrigin::new(
+        scope,
+        url.into(),
+        0,
+        0,
+        false,
+        0,
+        None,
+        false,
+        false,
+        false,
+        None,
+    );
+    let script = v8::Script::compile(scope, source, Some(&origin));
+    if let Some(script) = script {
+        return if script.run(scope).is_some() {
+            None
+        } else {
+            let thrown = scope.exception()?;
+            Some(v8::Array::new_with_elements(scope, &[thrown]))
+        };
+    }
+    let thrown = scope.exception()?;
+    let message = scope.message()?;
+    let filename = message
+        .get_script_resource_name(scope)
+        .unwrap_or(url.into());
+    let lineno = v8::Number::new(scope, message.get_line_number(scope).unwrap_or(0) as f64);
+    let colno = v8::Number::new(scope, message.get_start_column() as f64 + 1.0);
+    Some(v8::Array::new_with_elements(
+        scope,
+        &[thrown, filename, lineno.into(), colno.into()],
+    ))
+}
+
 fn read_script(url: &ModuleSpecifier) -> Result<String> {
     let path = url
         .to_file_path()
@@ -474,6 +516,7 @@ extension!(
         op_worker_send,
         op_worker_close,
         op_worker_error,
+        op_worker_run_classic,
         op_worker_import,
         op_worker_now,
         op_worker_log
