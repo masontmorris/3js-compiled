@@ -3,7 +3,7 @@
 import * as events from './events.js';
 import { Document, DocumentFragment, Element, HTMLElement, HTMLCanvasElement, HTMLInputElement, HTMLTextAreaElement, Node, Text, DOMTokenList, CSSStyleDeclaration, setLog, logOnce } from './dom.js';
 import { Gamepad, GamepadButton, GamepadEvent, GamepadHapticActuator, Gamepads } from './gamepad.js';
-import { Storage } from './storage.js';
+import { Storage, storageEntries } from './storage.js';
 import { URL, URLSearchParams, Blob, File, Headers, Request, Response, fetch, HTMLImageElement, ImageBitmap, createImageBitmap, imageConstructor, setHost } from './images.js';
 import { AbortController, AbortSignal } from './abort.js';
 import { EVENT_HANDLERS } from './dom-methods.js';
@@ -34,7 +34,7 @@ events.defineHandlers(window, EVENT_HANDLERS.window.filter(type => type !== 'err
 
 const document = new Document(window);
 const savedPage = ops.op_navigation_data();
-const restored = savedPage && Deno.core.deserialize(savedPage);
+const restored = savedPage && Deno.core.deserialize(savedPage.storage);
 const cookies = new CookieJar(restored?.cookies ?? config.cookies, new URL(config.href).pathname, () => Date.now(), saved => ops.op_cookies_save(JSON.stringify(saved)));
 Object.defineProperty(document, 'cookie', { get: () => cookies.get(), set: value => cookies.set(value), configurable: true, enumerable: true });
 const router = new events.InputRouter(window, document);
@@ -45,18 +45,18 @@ const localStorage = new Storage(restored?.storage ?? config.storage, {
   clear: () => ops.op_storage_clear(),
 });
 const sessionStorage = new Storage(restored?.sessionStorage);
-const storageEntries = storage => Array.from({ length: storage.length }, (_, i) => {
-  const key = storage.key(i);
-  return [key, storage.getItem(key)];
+Object.defineProperty(window, '__hostNavigationStorage', {
+  value: () => Deno.core.serialize({
+    storage: storageEntries(localStorage), sessionStorage: storageEntries(sessionStorage), cookies: cookies.cookies,
+  }),
 });
+const savedHistory = savedPage && Deno.core.deserialize(savedPage.history);
 const navigation = createNavigation({
   href: config.href,
-  saved: restored?.navigation,
+  saved: savedHistory,
   serialize: value => Deno.core.serialize(value, { forStorage: true }),
   deserialize: value => Deno.core.deserialize(value, { forStorage: true }),
-  navigate: (entry, navigation) => ops.op_navigate(entry.source, entry.href, Deno.core.serialize({
-    navigation, storage: storageEntries(localStorage), sessionStorage: storageEntries(sessionStorage), cookies: cookies.cookies,
-  })),
+  navigate: (entry, navigation) => ops.op_navigate(entry.source, entry.href, Deno.core.serialize(navigation)),
   dispatch: window.dispatchEvent,
   enqueue: task => setTimeout(task, 0),
 });
@@ -64,7 +64,7 @@ Object.defineProperties(window, {
   location: { get: () => navigation.location, set: value => { navigation.location.href = value; }, enumerable: true },
   history: { get: () => navigation.history, enumerable: true },
 });
-if (restored?.navigation.traverse) globalThis.__hostNavigationPopState = navigation.popState;
+if (savedHistory?.traverse) globalThis.__hostNavigationPopState = navigation.popState;
 setHost({
   readFile: async path => {
     const bytes = await ops.op_read_file(path);

@@ -1,5 +1,8 @@
 use anyhow::{Context, Result};
-use deno_core::{JsRuntime, ModuleSpecifier, OpState, RuntimeOptions, ToJsBuffer, extension, op2};
+use deno_core::{
+    JsBuffer, JsRuntime, ModuleSpecifier, OpState, RuntimeOptions, ToJsBuffer, extension, op2,
+    serde_v8, v8,
+};
 use deno_error::JsErrorBox;
 use std::{
     cell::RefCell,
@@ -39,6 +42,12 @@ struct Navigation {
     data: Box<[u8]>,
 }
 
+#[derive(serde::Serialize)]
+struct NavigationData {
+    history: ToJsBuffer,
+    storage: ToJsBuffer,
+}
+
 #[op2(fast)]
 fn op_navigate(
     state: &mut OpState,
@@ -67,8 +76,8 @@ fn op_navigate(
 
 #[op2]
 #[serde]
-fn op_navigation_data(state: &mut OpState) -> Option<ToJsBuffer> {
-    state.try_take::<ToJsBuffer>()
+fn op_navigation_data(state: &mut OpState) -> Option<NavigationData> {
+    state.try_take::<NavigationData>()
 }
 
 /// How many frames the game thread has handed to the render thread, and how many it has
@@ -458,7 +467,7 @@ impl<'a> Game<'a> {
         href: &ModuleSpecifier,
         storage: Vec<(String, String)>,
         cookies: serde_json::Value,
-        navigation: Option<Box<[u8]>>,
+        navigation: Option<NavigationData>,
     ) -> Result<(JsRuntime, Evaluation)> {
         let _entered = runtime.enter();
         let mut js = JsRuntime::new(RuntimeOptions {
@@ -481,7 +490,7 @@ impl<'a> Game<'a> {
                 .put(platform::Cookies(Rc::clone(store)));
         }
         if let Some(navigation) = navigation {
-            js.op_state().borrow_mut().put(ToJsBuffer::from(navigation));
+            js.op_state().borrow_mut().put(navigation);
         }
         js.op_state()
             .borrow_mut()
@@ -685,15 +694,21 @@ impl<'a> Game<'a> {
         let Some(Navigation { source, href, data }) = pending else {
             return;
         };
-        match Self::start_document(
-            self.runtime,
-            &self.window,
-            &source,
-            &href,
-            Vec::new(),
-            serde_json::json!([]),
-            Some(data),
-        ) {
+        let destination = self.navigation_storage().and_then(|storage| {
+            Self::start_document(
+                self.runtime,
+                &self.window,
+                &source,
+                &href,
+                Vec::new(),
+                serde_json::json!([]),
+                Some(NavigationData {
+                    history: data.into(),
+                    storage,
+                }),
+            )
+        });
+        match destination {
             Ok((mut js, evaluation)) => {
                 // Both runtimes are on this thread. Leave the new isolate with no open scopes
                 // so the old one is current while dropping it; then reenter the new one.
@@ -710,6 +725,15 @@ impl<'a> Game<'a> {
                 eprintln!("{message}");
             }
         }
+    }
+    fn navigation_storage(&mut self) -> Result<ToJsBuffer> {
+        let data = self
+            .js
+            .execute_script("host:navigation-storage", "__hostNavigationStorage()")?;
+        deno_core::scope!(scope, &mut self.js);
+        let data = v8::Local::new(scope, data);
+        let storage: JsBuffer = serde_v8::from_v8(scope, data)?;
+        Ok(storage.to_vec().into())
     }
     fn tick(&mut self) -> Result<()> {
         let evaluating = self.evaluation.is_some();

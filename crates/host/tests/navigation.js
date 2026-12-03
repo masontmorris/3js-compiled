@@ -12,9 +12,9 @@ async function recordAudio() {
 
 const track = new URLSearchParams(location.search).get('track');
 if (track === null && !sessionStorage.started) {
-  sessionStorage.started = 'yes';
-  localStorage.route = 'start';
-  document.cookie = 'route=start';
+  sessionStorage.started = 'before';
+  localStorage.route = 'before';
+  document.cookie = 'route=before';
   document.body.append(document.createElement('canvas'));
   globalThis.oldDocument = true;
   const data = { bytes: new Uint8Array([1, 2]) };
@@ -31,6 +31,9 @@ if (track === null && !sessionStorage.started) {
     hash.newURL.endsWith('#start') && order.join() === '1', 'popstate must precede hashchange on window');
   await recordAudio();
   location.assign('?track=2');
+  sessionStorage.started = 'yes';
+  localStorage.route = 'start';
+  document.cookie = 'route=start';
 } else if (track === '2') {
   check(!globalThis.oldDocument && !document.querySelector('canvas'), 'assign did not create a fresh document');
   check(location.hash === '' && history.length === 2 && history.state === null, 'assign did not replace the forward branch');

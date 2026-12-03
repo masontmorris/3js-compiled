@@ -11,6 +11,8 @@ const USED = Symbol('used');
 // Edge's quota per origin: 5,242,880 UTF-16 code units, counted over keys and values.
 export const STORAGE_QUOTA = 5 * 1024 * 1024;
 
+export function storageEntries(storage) { return [...storage[ENTRIES]]; }
+
 export class Storage {
   constructor(entries = [], sink = null, quota = STORAGE_QUOTA) {
     this[ENTRIES] = new Map(entries.map(([key, value]) => [String(key), String(value)]));
