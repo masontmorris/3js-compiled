@@ -79,6 +79,15 @@ The DOM overlay paints PNG, JPEG, and WebP images from the content root, data UR
 
 Overlay reuse and selector indexing reduced median host-thread CPU time per frame from 40.5 to 6.1 ms in the menu and from 37.9 to 29.7 ms in the race on Linux lavapipe; laptop DX12 performance is unverified. Remaining race hotspots include selector matching and computed style, JavaScript (~14 ms), and overlay paint (~6 ms). Separately, cross-document navigation via `location.assign` took about 3.4 s to the first rendered race frame, with 46 render pipelines recreated.
 
+Cross-document navigation replaces the JS realm and its WebGPU objects. The native executor is rebuilt on the existing native device and queue. A release, headless lavapipe baseline at `4b3dba2` measured the following wall-clock medians over three runs per route. The same-track route also used `location.assign`, not an in-document transition. “Other” is the remainder of assignment-to-render time after timed shader and pipeline creations, calculated per run.
+
+| Route | Click → render (ms) | Assign → render (ms) | Shader creates (count / ms) | Render pipeline creates (count / ms) | Compute pipeline creates (count / ms) | Other (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Crossover → Tower | 4092 | 3740 | 52 / 65 | 46 / 365 | 0 / 0 | 3279 |
+| Crossover → Crossover | 3325 | 2883 | 50 / 63 | 44 / 354 | 0 / 0 | 2468 |
+
+An out-of-tree shader/render pipeline cache prototype hit 45 shaders and 9 render pipelines on Tower and 44 shaders and 19 render pipelines on Crossover. In three interleaved control/candidate runs per route, assignment-to-render medians were **3623 → 3539 ms** on Tower and **3001 → 2820 ms** on Crossover. The ranges overlapped and each route had a slower candidate run than its paired control, so the cache was not kept. These software Vulkan measurements do not establish DX12 compilation cost or a laptop speedup. wgpu 30's built-in `PipelineCache` is Vulkan-only and cannot bound the size of an individual cache; it does not address the DX12 case. For a hardware follow-up, time the same routes with native creation counts and times on DX12 before choosing a cache design.
+
 Round 2 used a fresh merged-main reference and measured host-thread CPU time, excluding GPU wait. Each p50/p95 pair below is the median of three release runs on Linux lavapipe (111 warm menu frames or 107 warm Crossover race frames per run, no driving input or ghosts, low quality, bloom off, DPR 0.5). The initial baseline and the start of the later interleaved row-copy trial are separate measurements, not interchangeable references.
 
 | Build / comparison | Race p50/p95 (ms) | Menu p50/p95 (ms) |
