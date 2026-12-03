@@ -14,6 +14,7 @@ export const CONTEXT_2D = Symbol('threejsc.context2d');
 export const CONTEXT_GPU = Symbol('threejsc.contextWebgpu');
 export const RESIZE = Symbol('threejsc.resize');
 export const DRAW_IMAGE_PATTERN = Symbol('threejsc.drawImagePattern');
+export const OVERLAY_TEXT_WIDTH = Symbol('threejsc.overlayTextWidth');
 
 let CanvasWebGPUContext;
 export function setCanvasWebGPU(Context) { CanvasWebGPUContext = Context; }
@@ -815,6 +816,25 @@ export class CanvasRenderingContext2D {
   measureText(text) {
     const metrics = host.measure({ text: String(text).replace(/[\t\n\f\r]/g, ' '), font: this.#fontSpec(String(text)), align: this.#state.textAlign, baseline: this.#state.textBaseline });
     return new TextMetrics(metrics);
+  }
+
+  [OVERLAY_TEXT_WIDTH](font, text, cache) {
+    const key = font.length + text.length <= 4096 ? `${font.length}:${font}${text}` : null;
+    const cached = key === null ? undefined : cache.get(key);
+    if (cached) {
+      this.#state.font = cached.font;
+      cache.delete(key);
+      cache.set(key, cached);
+      return cached.width;
+    }
+    const parsed = parseFont(font);
+    if (parsed) this.#state.font = parsed;
+    const { width } = this.measureText(text);
+    if (parsed && key !== null) {
+      if (cache.size >= 256) cache.delete(cache.keys().next().value);
+      cache.set(key, { font: parsed, width });
+    }
+    return width;
   }
 
   drawImage(image, ...args) {

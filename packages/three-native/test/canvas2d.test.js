@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CanvasGradient, FontFace, FontFaceSet, FontFaceSetLoadEvent, ImageData, OffscreenCanvas, Path2D, parseColor, parseFont, serializeColor, serializeFont, setCanvasHost } from '../src/platform/canvas2d.js';
+import { CanvasGradient, FontFace, FontFaceSet, FontFaceSetLoadEvent, ImageData, OffscreenCanvas, OVERLAY_TEXT_WIDTH, Path2D, parseColor, parseFont, serializeColor, serializeFont, setCanvasHost } from '../src/platform/canvas2d.js';
 import { Document } from '../src/platform/dom.js';
 import { DOMMatrix } from '../src/platform/geometry.js';
 import { createOverlayPainter } from '../src/platform/overlay-paint.js';
@@ -43,6 +43,48 @@ const canvasHost = {
 setCanvasHost(canvasHost);
 const context = () => new Document({}).createElement('canvas').getContext('2d');
 const lastDraw = () => calls.at(-1)[1];
+
+test('overlay layout reuses text widths until font inputs change', () => {
+  const document = new Document({ innerWidth: 32, innerHeight: 24 });
+  const requests = [];
+  setCanvasHost({ ...canvasHost, measure: request => { requests.push(request.text); return canvasHost.measure(request); } });
+  try {
+    document.body.innerHTML = '<span style="position:fixed;left:0;top:0">speed</span>';
+    const label = document.body.firstElementChild;
+    const render = createOverlayPainter(document, () => {});
+    render();
+    label.textContent = 'lap';
+    render();
+    label.textContent = 'speed';
+    render();
+    assert.deepEqual(requests, ['speed', 'lap']);
+    label.textContent = ' ';
+    render();
+    assert.equal(requests.length, 2);
+    label.textContent = 'speed';
+    label.style.fontSize = '20px';
+    render();
+    document.fonts.add(new FontFace('Overlay Face', new Uint8Array(4)));
+    render();
+    assert.deepEqual(requests, ['speed', 'lap', 'speed', 'speed']);
+  } finally {
+    setCanvasHost(canvasHost);
+  }
+});
+
+test('overlay measurement bounds its cache and does not cache invalid fonts', () => {
+  const ctx = context(), cache = new Map();
+  const measure = (font, text) => ctx[OVERLAY_TEXT_WIDTH](font, text, cache);
+  assert.equal(measure('invalid font', 'fallback'), 8);
+  assert.equal(cache.size, 0);
+  for (let i = 0; i <= 256; i++) {
+    const label = String(i);
+    assert.equal(measure('12px sans-serif', label), label.length);
+  }
+  assert.equal(cache.size, 256);
+  assert.equal(cache.has('15:12px sans-serif0'), false);
+  assert.equal(cache.has('15:12px sans-serif256'), true);
+});
 
 test('the overlay painter submits identical pixels for stylesheet and inline boxes', () => {
   function render(sheet, markup) {

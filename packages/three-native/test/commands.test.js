@@ -13,6 +13,22 @@ test('each opcode survives one frame in order and owns its payload bytes', () =>
   assert.deepEqual(decodeCommands(encoder.finish()), []);
 });
 
+test('recorder-owned writes still snapshot caller bytes and validate opcodes', () => {
+  const encoder = new CommandEncoder();
+  const bytes = new Uint8Array([9, 1, 2, 8]).subarray(1, 3);
+  const texture = { mip: 0, x: 0, y: 0, layer: 0, bytesPerRow: 2, rowsPerImage: 1, width: 1, height: 1, layers: 1 };
+  assert.throws(() => encoder.words(-1, []), { message: 'Unknown GPU opcode' });
+  assert.throws(() => encoder.append(Opcode.DRAW, []), { message: 'Payload must be a Uint8Array' });
+  assert.equal(encoder.empty, true);
+  encoder.writeBuffer(1, 0, bytes);
+  encoder.writeTexture(2, texture, bytes);
+  encoder.writeBuffer(1, 0, new Uint8Array());
+  bytes.fill(0);
+  assert.deepEqual(decodeCommands(encoder.finish()).map(({ opcode, payload }) =>
+    [opcode, [...payload.subarray(opcode === Opcode.WRITE_TEXTURE ? 40 : 12)]]),
+  [[Opcode.WRITE_BUFFER, [1, 2]], [Opcode.WRITE_TEXTURE, [1, 2]], [Opcode.WRITE_BUFFER, []]]);
+});
+
 test('the decoder rejects corrupted and truncated streams', () => {
   const encoder = new CommandEncoder();
   encoder.append(Opcode.DRAW, new Uint8Array([1, 2, 3]));

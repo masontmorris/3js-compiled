@@ -119,11 +119,15 @@ export class CommandEncoder {
   }
 
   append(opcode, payload = new Uint8Array()) {
+    this.#append(opcode, payload, true);
+  }
+
+  #append(opcode, payload, snapshot = false) {
     if (!validOpcodes.has(opcode)) throw new RangeError('Unknown GPU opcode');
-    if (!(payload instanceof Uint8Array)) throw new TypeError('Payload must be a Uint8Array');
+    if (snapshot && !(payload instanceof Uint8Array)) throw new TypeError('Payload must be a Uint8Array');
     const size = this.#size + RECORD_SIZE + payload.byteLength;
     if (size > 0xffffffff) throw new RangeError('Command stream is too large');
-    this.#records.push({ opcode, payload: payload.slice() });
+    this.#records.push({ opcode, payload: snapshot ? payload.slice() : payload });
     this.#size = size;
   }
 
@@ -139,7 +143,7 @@ export class CommandEncoder {
     view.setUint32(12, u32(request, 'request'), true);
     payload.set(name, 16);
     payload.set(source, 16 + name.length);
-    this.append(Opcode.CREATE_SHADER, payload);
+    this.#append(Opcode.CREATE_SHADER, payload);
   }
 
   createTexture(handle, descriptor) {
@@ -152,7 +156,7 @@ export class CommandEncoder {
     values.forEach((value, index) => view.setUint32(index * 4, u32(value, 'texture field'), true));
     for (let i = 0; i < format.length; i++) payload[36 + i] = format.charCodeAt(i);
     payload.set(label, 36 + format.length);
-    this.append(Opcode.CREATE_TEXTURE, payload);
+    this.#append(Opcode.CREATE_TEXTURE, payload);
   }
 
   createSampler(handle, descriptor) {
@@ -165,7 +169,7 @@ export class CommandEncoder {
     view.setFloat32(32, descriptor.lodMax, true);
     view.setUint32(36, u32(descriptor.compare, 'sampler compare'), true);
     view.setUint32(40, u32(descriptor.anisotropy, 'sampler anisotropy'), true);
-    this.append(Opcode.CREATE_SAMPLER, payload);
+    this.#append(Opcode.CREATE_SAMPLER, payload);
   }
 
   createBindGroupLayout(handle, entries) {
@@ -179,7 +183,7 @@ export class CommandEncoder {
         view.setUint32(offset + i * 4, u32(value, 'layout entry'), true));
       view.setBigUint64(offset + 24, u64(entry.minSize, 'minimum binding size'), true);
     });
-    this.append(Opcode.CREATE_BIND_GROUP_LAYOUT, payload);
+    this.#append(Opcode.CREATE_BIND_GROUP_LAYOUT, payload);
   }
 
   createBindGroup(handle, layout, entries) {
@@ -196,7 +200,7 @@ export class CommandEncoder {
       view.setBigUint64(offset + 12, u64(entry.offset, 'buffer offset'), true);
       view.setBigUint64(offset + 20, u64(entry.size, 'buffer size'), true);
     });
-    this.append(Opcode.CREATE_BIND_GROUP, payload);
+    this.#append(Opcode.CREATE_BIND_GROUP, payload);
   }
 
   createPipelineLayout(handle, layouts) {
@@ -205,7 +209,7 @@ export class CommandEncoder {
     view.setUint32(0, u32(handle, 'handle', true), true);
     view.setUint32(4, u32(layouts.length, 'layout count'), true);
     layouts.forEach((layout, index) => view.setUint32(8 + index * 4, u32(layout, 'layout handle', true), true));
-    this.append(Opcode.CREATE_PIPELINE_LAYOUT, payload);
+    this.#append(Opcode.CREATE_PIPELINE_LAYOUT, payload);
   }
 
   copyBufferToBuffer(source, sourceOffset, destination, destinationOffset, size) {
@@ -216,7 +220,7 @@ export class CommandEncoder {
     view.setUint32(12, u32(destination, 'buffer handle', true), true);
     view.setBigUint64(16, u64(destinationOffset, 'buffer offset'), true);
     view.setBigUint64(24, u64(size, 'copy size'), true);
-    this.append(Opcode.COPY_BUFFER_TO_BUFFER, payload);
+    this.#append(Opcode.COPY_BUFFER_TO_BUFFER, payload);
   }
 
   clearBuffer(handle, offset, size) {
@@ -225,7 +229,7 @@ export class CommandEncoder {
     view.setUint32(0, u32(handle, 'buffer handle', true), true);
     view.setBigUint64(4, u64(offset, 'buffer offset'), true);
     view.setBigUint64(12, u64(size, 'clear size'), true);
-    this.append(Opcode.CLEAR_BUFFER, payload);
+    this.#append(Opcode.CLEAR_BUFFER, payload);
   }
 
   // A copy between a buffer and a texture, as COPY_BUFFER_TO_TEXTURE or COPY_TEXTURE_TO_BUFFER.
@@ -236,7 +240,7 @@ export class CommandEncoder {
       texture.aspect, extent.width, extent.height, extent.layers]
       .forEach((value, index) => view.setUint32(index * 4, u32(value, 'copy field'), true));
     view.setBigUint64(48, u64(buffer.offset, 'buffer offset'), true);
-    this.append(opcode, payload);
+    this.#append(opcode, payload);
   }
 
   copyTextureToTexture(source, destination, extent) {
@@ -245,11 +249,11 @@ export class CommandEncoder {
   }
 
   debug(opcode, label = '') {
-    this.append(opcode, encodeUtf8(label));
+    this.#append(opcode, encodeUtf8(label));
   }
 
   requestDevice(descriptor) {
-    this.append(Opcode.REQUEST_DEVICE, encodeUtf8(JSON.stringify(descriptor)));
+    this.#append(Opcode.REQUEST_DEVICE, encodeUtf8(JSON.stringify(descriptor)));
   }
 
   createRenderPipeline(handle, descriptor) {
@@ -257,7 +261,7 @@ export class CommandEncoder {
     const payload = new Uint8Array(4 + bytes.length);
     new DataView(payload.buffer).setUint32(0, u32(handle, 'handle', true), true);
     payload.set(bytes, 4);
-    this.append(Opcode.CREATE_RENDER_PIPELINE, payload);
+    this.#append(Opcode.CREATE_RENDER_PIPELINE, payload);
   }
 
   // `timestamps` is a pass's timestampWrites as { querySet, begin, end } handles and indexes, or null.
@@ -292,13 +296,13 @@ export class CommandEncoder {
       view.setUint32(offset + 28, u32(depth.stencilClear, 'stencil clear'), true);
     }
     timestampWrites(view, 4 + colors.length * 52 + 32, timestamps);
-    this.append(Opcode.BEGIN_RENDER_PASS, payload);
+    this.#append(Opcode.BEGIN_RENDER_PASS, payload);
   }
 
   beginComputePass(timestamps = null) {
     const payload = new Uint8Array(12);
     timestampWrites(new DataView(payload.buffer), 0, timestamps);
-    this.append(Opcode.BEGIN_COMPUTE_PASS, payload);
+    this.#append(Opcode.BEGIN_COMPUTE_PASS, payload);
   }
 
   createComputePipeline(handle, descriptor) {
@@ -310,7 +314,7 @@ export class CommandEncoder {
       .forEach((value, index) => view.setUint32(index * 4, value, true));
     payload.set(label, 20);
     payload.set(entry, 20 + label.length);
-    this.append(Opcode.CREATE_COMPUTE_PIPELINE, payload);
+    this.#append(Opcode.CREATE_COMPUTE_PIPELINE, payload);
   }
 
   dispatchIndirect(buffer, offset) {
@@ -318,7 +322,7 @@ export class CommandEncoder {
     const view = new DataView(payload.buffer);
     view.setUint32(0, u32(buffer, 'buffer handle', true), true);
     view.setBigUint64(4, u64(offset, 'indirect offset'), true);
-    this.append(Opcode.DISPATCH_INDIRECT, payload);
+    this.#append(Opcode.DISPATCH_INDIRECT, payload);
   }
 
   createQuerySet(handle, type, count, label = '') {
@@ -327,7 +331,7 @@ export class CommandEncoder {
     const view = new DataView(payload.buffer);
     [u32(handle, 'handle', true), u32(type, 'query type'), u32(count, 'query count'), name.length].forEach((value, index) => view.setUint32(index * 4, value, true));
     payload.set(name, 16);
-    this.append(Opcode.CREATE_QUERY_SET, payload);
+    this.#append(Opcode.CREATE_QUERY_SET, payload);
   }
 
   resolveQuerySet(querySet, first, count, buffer, offset) {
@@ -336,7 +340,7 @@ export class CommandEncoder {
     [u32(querySet, 'query set handle', true), u32(first, 'first query'), u32(count, 'query count'), u32(buffer, 'buffer handle', true)]
       .forEach((value, index) => view.setUint32(index * 4, value, true));
     view.setBigUint64(16, u64(offset, 'buffer offset'), true);
-    this.append(Opcode.RESOLVE_QUERY_SET, payload);
+    this.#append(Opcode.RESOLVE_QUERY_SET, payload);
   }
 
   mapBuffer(request, handle, mode, offset, size) {
@@ -345,7 +349,7 @@ export class CommandEncoder {
     [u32(request, 'request', true), u32(handle, 'handle', true), u32(mode, 'map mode')].forEach((value, index) => view.setUint32(index * 4, value, true));
     view.setBigUint64(12, u64(offset, 'map offset'), true);
     view.setBigUint64(20, u64(size, 'map size'), true);
-    this.append(Opcode.MAP_BUFFER, payload);
+    this.#append(Opcode.MAP_BUFFER, payload);
   }
 
   copyTo(destination) {
@@ -362,7 +366,7 @@ export class CommandEncoder {
     const payload = new Uint8Array(values.length * 4);
     const view = new DataView(payload.buffer);
     values.forEach((value, index) => view.setUint32(index * 4, u32(value, 'command field'), true));
-    this.append(opcode, payload);
+    this.#append(opcode, payload);
   }
 
   floats(opcode, values, size) {
@@ -373,7 +377,7 @@ export class CommandEncoder {
       if (size === 4) view.setFloat32(index * size, value, true);
       else view.setFloat64(index * size, value, true);
     });
-    this.append(opcode, payload);
+    this.#append(opcode, payload);
   }
 
   bufferRange(opcode, first, handle, offset, size) {
@@ -383,7 +387,7 @@ export class CommandEncoder {
     view.setUint32(4, u32(handle, 'buffer handle', true), true);
     view.setBigUint64(8, u64(offset, 'buffer offset'), true);
     view.setBigUint64(16, u64(size, 'buffer size'), true);
-    this.append(opcode, payload);
+    this.#append(opcode, payload);
   }
 
   createTextureView(handle, texture, descriptor) {
@@ -391,7 +395,7 @@ export class CommandEncoder {
     const view = new DataView(payload.buffer);
     const values = [u32(handle, 'handle', true), u32(texture, 'texture', true), descriptor.baseMip, descriptor.mips, descriptor.baseLayer, descriptor.layers, descriptor.dimension, descriptor.aspect, descriptor.usage];
     values.forEach((value, index) => view.setUint32(index * 4, u32(value, 'view field'), true));
-    this.append(Opcode.CREATE_TEXTURE_VIEW, payload);
+    this.#append(Opcode.CREATE_TEXTURE_VIEW, payload);
   }
 
   writeTexture(handle, descriptor, data) {
@@ -401,7 +405,7 @@ export class CommandEncoder {
     const values = [u32(handle, 'handle', true), descriptor.mip, descriptor.x, descriptor.y, descriptor.layer, descriptor.bytesPerRow, descriptor.rowsPerImage, descriptor.width, descriptor.height, descriptor.layers];
     values.forEach((value, index) => view.setUint32(index * 4, u32(value, 'texture field'), true));
     payload.set(data, 40);
-    this.append(Opcode.WRITE_TEXTURE, payload);
+    this.#append(Opcode.WRITE_TEXTURE, payload);
   }
 
   readTexture(request, handle, descriptor) {
@@ -409,13 +413,13 @@ export class CommandEncoder {
     const view = new DataView(payload.buffer);
     const values = [u32(request, 'request', true), u32(handle, 'handle', true), descriptor.mip, descriptor.x, descriptor.y, descriptor.layer, descriptor.width, descriptor.height];
     values.forEach((value, index) => view.setUint32(index * 4, u32(value, 'texture field'), true));
-    this.append(Opcode.READ_TEXTURE, payload);
+    this.#append(Opcode.READ_TEXTURE, payload);
   }
 
   destroyTexture(handle) {
     const payload = new Uint8Array(4);
     new DataView(payload.buffer).setUint32(0, u32(handle, 'handle', true), true);
-    this.append(Opcode.DESTROY_TEXTURE, payload);
+    this.#append(Opcode.DESTROY_TEXTURE, payload);
   }
 
   createBuffer(handle, size, usage, label = '') {
@@ -427,7 +431,7 @@ export class CommandEncoder {
     view.setUint32(12, u32(usage, 'usage'), true);
     view.setUint32(16, name.length, true);
     payload.set(name, 20);
-    this.append(Opcode.CREATE_BUFFER, payload);
+    this.#append(Opcode.CREATE_BUFFER, payload);
   }
 
   writeBuffer(handle, offset, data) {
@@ -437,7 +441,7 @@ export class CommandEncoder {
     view.setUint32(0, u32(handle, 'handle', true), true);
     view.setBigUint64(4, u64(offset, 'offset'), true);
     payload.set(data, 12);
-    this.append(Opcode.WRITE_BUFFER, payload);
+    this.#append(Opcode.WRITE_BUFFER, payload);
   }
 
   // An unmap, with the data written to the mapped range from `offset` on, which a range mapped for reading has none of.
@@ -448,7 +452,7 @@ export class CommandEncoder {
     view.setUint32(0, u32(handle, 'handle', true), true);
     view.setBigUint64(4, u64(offset, 'unmap offset'), true);
     payload.set(data, 12);
-    this.append(Opcode.UNMAP_BUFFER, payload);
+    this.#append(Opcode.UNMAP_BUFFER, payload);
   }
 
   readBuffer(request, handle, offset, size) {
@@ -458,19 +462,19 @@ export class CommandEncoder {
     view.setUint32(4, u32(handle, 'handle', true), true);
     view.setBigUint64(8, u64(offset, 'offset'), true);
     view.setBigUint64(16, u64(size, 'size'), true);
-    this.append(Opcode.READ_BUFFER, payload);
+    this.#append(Opcode.READ_BUFFER, payload);
   }
 
   destroyResource(handle) {
     const payload = new Uint8Array(4);
     new DataView(payload.buffer).setUint32(0, u32(handle, 'handle', true), true);
-    this.append(Opcode.DESTROY_RESOURCE, payload);
+    this.#append(Opcode.DESTROY_RESOURCE, payload);
   }
 
   destroyBuffer(handle) {
     const payload = new Uint8Array(4);
     new DataView(payload.buffer).setUint32(0, u32(handle, 'handle', true), true);
-    this.append(Opcode.DESTROY_BUFFER, payload);
+    this.#append(Opcode.DESTROY_BUFFER, payload);
   }
 
   finish(frame = 0) {

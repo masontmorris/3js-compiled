@@ -68,7 +68,17 @@ function notify() {
 
 // DOM's "queue a mutation record".
 function queue(type, target, fields, oldValue = null) {
-  if (type === 'childList' || type === 'attributes' || target.data !== oldValue) invalidateOverlay(target);
+  if (type === 'childList' || type === 'attributes' || target.data !== oldValue) {
+    const textReplacement = type === 'childList' && fields.added.length && fields.removed.length
+      && fields.added.every(node => node.nodeType === 3) && fields.removed.every(node => node.nodeType === 3);
+    let stylesChanged = type === 'attributes' || (type === 'childList' && !textReplacement);
+    if (!stylesChanged) {
+      for (let node = target; node; node = node.parentNode) {
+        if (node.localName === 'style') { stylesChanged = true; break; }
+      }
+    }
+    invalidateOverlay(target, stylesChanged);
+  }
   if (!made) return;
   const interested = new Map();
   for (let node = target; node; node = node.parentNode) {
