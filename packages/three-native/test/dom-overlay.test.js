@@ -120,3 +120,13 @@ test('host clicks do not focus or activate disabled HUD buttons', () => {
   assert.deepEqual(seen, [true]);
   assert.equal(document.activeElement, button);
 });
+
+test('an absolute HUD control uses its non-flex relative wrapper as the containing block', () => {
+  const { document } = page();
+  document.body.innerHTML = `<section style="position:relative;left:40px;top:25px;width:80px;height:40px;padding:3px;border:2px solid black">
+    <div><button style="position:absolute;right:5px;bottom:4px;width:20px;height:10px">Go</button></div>
+    <span style="position:fixed;right:0;top:0;width:8px;height:8px"></span></section>`;
+  assert.deepEqual(bounds(document.querySelector('button')), [103, 59, 20, 10]);
+  assert.deepEqual(bounds(document.querySelector('section')), [40, 25, 90, 50]);
+  assert.deepEqual(bounds(document.querySelector('span')), [192, 0, 8, 8]);
+});

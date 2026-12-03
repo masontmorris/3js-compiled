@@ -5,6 +5,7 @@ const SKIP = new Set(['head', 'link', 'meta', 'script', 'style', 'template', 'ti
 const INITIAL_TEXT = { fontSize: 16, fontFamily: 'sans-serif', fontStyle: 'normal', fontWeight: 'normal', color: 'black' };
 const rect = (x, y, width, height) => ({ x, y, width, height });
 const positioned = style => style.position === 'absolute' || style.position === 'fixed';
+const relative = style => style.position === 'relative';
 const flex = style => style.display === 'flex' || style.display === 'inline-flex';
 const nonnegative = value => Math.max(0, value ?? 0);
 
@@ -111,11 +112,13 @@ export function layoutOverlay(document) {
     const { style, padding, borders } = computedStyle;
     const [top, right, bottom, left] = padding.map((value, i) => value + borders[i]);
     const horizontal = left + right, vertical = top + bottom;
-    const [t, r, b, l] = positioned(style)
-      ? sides(style.inset, style.top, style.right, style.bottom, style.left) : [];
+    const [t, r, b, l] = sides(style.inset, style.top, style.right, style.bottom, style.left);
     const borderBox = style.boxSizing === 'border-box';
-    const x = axis(l, r, style.width, basis.width, horizontal, view, borderBox);
-    const y = axis(t, b, style.height, basis.height, vertical, view, borderBox);
+    const outOfFlow = positioned(style);
+    const x = axis(outOfFlow ? l : null, outOfFlow ? r : null, style.width, basis.width, horizontal, view, borderBox);
+    const y = axis(outOfFlow ? t : null, outOfFlow ? b : null, style.height, basis.height, vertical, view, borderBox);
+    const shiftX = relative(style) ? length(l, basis.width, view) ?? -(length(r, basis.width, view) ?? 0) : 0;
+    const shiftY = relative(style) ? length(t, basis.height, view) ?? -(length(b, basis.height, view) ?? 0) : 0;
     const width = x.extent ?? (fill ? nonnegative(basis.width - horizontal) : null);
     const available = rect(0, 0, width ?? nonnegative(basis.width - horizontal), y.extent ?? 0);
     const isFlex = flex(style);
@@ -152,16 +155,16 @@ export function layoutOverlay(document) {
     }
     const outerWidth = contentWidth + horizontal, outerHeight = contentHeight + vertical;
     return { element, computed: computedStyle, rect: rect(x.offset(outerWidth), y.offset(outerHeight), outerWidth, outerHeight),
-      children, floating, containing: rect(borders[3], borders[0], outerWidth - borders[1] - borders[3], outerHeight - borders[0] - borders[2]) };
+      children, floating, shiftX, shiftY, containing: rect(borders[3], borders[0], outerWidth - borders[1] - borders[3], outerHeight - borders[0] - borders[2]) };
   }
 
   function place(box, origin, containing) {
-    box.rect.x += origin.x;
-    box.rect.y += origin.y;
+    box.rect.x += origin.x + box.shiftX;
+    box.rect.y += origin.y + box.shiftY;
     boxes.set(box.element, box.rect);
     paintOrder.push(box);
     const style = box.computed.style;
-    if (positioned(style) || style.position === 'relative') {
+    if (positioned(style) || relative(style)) {
       const { x, y, width, height } = box.containing;
       containing = rect(box.rect.x + x, box.rect.y + y, width, height);
     }
@@ -184,8 +187,8 @@ export function layoutOverlay(document) {
   const roots = [];
   function discover(element, parent) {
     if (!element || skip(element)) return;
-    if (positioned(element.style) || flex(element.style)) {
-      roots.push(size(element, parent, view, !positioned(element.style) && element.style.display === 'flex'));
+    if (positioned(element.style) || relative(element.style) || flex(element.style)) {
+      roots.push(size(element, parent, view, !positioned(element.style) && element.style.display !== 'inline-flex'));
       return;
     }
     const style = computed(element, parent, view, view);
