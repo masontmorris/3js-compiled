@@ -126,6 +126,22 @@ fn headless_writes_log_only_when_flag_is_passed() -> anyhow::Result<()> {
         custom_log.contains("opt-in log line"),
         "expected log line in custom.log, got: {custom_log}"
     );
+    let summary = custom_log.split_once("frame stats: ").expect(&custom_log).1;
+    assert!(summary.contains("frames,") && summary.contains("wall ms p50/p95/max"));
+    for stage in [
+        "js_callbacks",
+        "overlay_style_layout",
+        "overlay_paint",
+        "overlay_bridge_upload",
+        "gpu_decode_encode_submit",
+        "surface_acquire",
+        "present",
+        "gpu_wait_readback",
+        "frame",
+        "frame_interval",
+    ] {
+        assert!(summary.contains(&format!("\n  {stage}: ")), "{summary}");
+    }
     anyhow::ensure!(!default_log_exists, "host.log should not be created");
     anyhow::ensure!(!frames_csv_exists, "frames.csv should not be created");
     Ok(())

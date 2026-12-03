@@ -303,6 +303,20 @@ const paintOverlay = createOverlayPainter(document, ops.op_overlay_frame, ops.op
 let pendingOverlayImages;
 globalThis.__hostPaintOverlay = () => { pendingOverlayImages = paintOverlay(); };
 globalThis.__hostWaitForOverlayImages = () => pendingOverlayImages?.size ? Promise.allSettled(pendingOverlayImages) : null;
+if (config.frameStats) {
+  let paintAt, bridgeAt;
+  const mark = () => {
+    if (paintAt === undefined) paintAt = ops.op_now();
+    else bridgeAt = ops.op_now();
+  };
+  globalThis.__hostPaintOverlay = () => {
+    paintAt = bridgeAt = undefined;
+    const start = ops.op_now();
+    pendingOverlayImages = paintOverlay(mark);
+    const end = ops.op_now();
+    ops.op_frame_overlay_times((paintAt ?? end) - start, (bridgeAt ?? end) - (paintAt ?? end), end - (bridgeAt ?? end));
+  };
+}
 globalThis.__hostFrame = () => { hostFrame(); updateIntersections(); globalThis.__hostPaintOverlay(); };
 installWorkers();
 

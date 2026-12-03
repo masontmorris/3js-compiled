@@ -1,3 +1,4 @@
+use crate::frame_stats::GameTimes;
 use anyhow::{Context, Result};
 use deno_core::{
     JsBuffer, JsRuntime, ModuleSpecifier, OpState, RuntimeOptions, ToJsBuffer, extension, op2,
@@ -38,6 +39,7 @@ struct State {
     readbacks: HashMap<u32, Vec<u8>>,
     start: Instant,
     log: Log,
+    frame_times: Option<(GameTimes, Duration)>,
     render: Option<Arc<RenderProgress>>,
     navigation: Option<Navigation>,
     raf_pending: bool,
@@ -297,7 +299,18 @@ fn op_refreshed(state: &mut OpState) -> f64 {
 /// unit tests, returns false at once.
 #[op2(fast)]
 fn op_wait(state: &mut OpState, until: f64, render: bool) -> bool {
-    let state = state.borrow::<State>();
+    let state = state.borrow_mut::<State>();
+    let started = state.frame_times.is_some().then(Instant::now);
+    let waited = wait(state, until, render);
+    if let Some(started) = started
+        && let Some((_, wait)) = &mut state.frame_times
+    {
+        *wait += started.elapsed();
+    }
+    waited
+}
+
+fn wait(state: &State, until: f64, render: bool) -> bool {
     let Some(progress) = state.render.as_ref() else {
         return false;
     };
@@ -419,6 +432,15 @@ fn op_now(state: &mut OpState) -> f64 {
     state.borrow::<State>().start.elapsed().as_secs_f64() * 1000.0
 }
 #[op2(fast)]
+fn op_frame_overlay_times(state: &mut OpState, layout: f64, paint: f64, bridge: f64) {
+    if let Some((times, _)) = &mut state.borrow_mut::<State>().frame_times {
+        let duration = |ms| Duration::try_from_secs_f64(ms / 1000.0).unwrap_or_default();
+        times.layout = duration(layout);
+        times.paint = duration(paint);
+        times.bridge = duration(bridge);
+    }
+}
+#[op2(fast)]
 fn op_log(state: &mut OpState, #[string] message: &str) {
     let state = state.borrow::<State>();
     if let Some(file) = state.log.borrow_mut().as_mut() {
@@ -451,6 +473,7 @@ extension!(
         op_host_alive,
         op_gpu_readback,
         op_now,
+        op_frame_overlay_times,
         op_log,
         op_navigate,
         op_navigation_data,
@@ -473,6 +496,7 @@ pub struct Game<'a> {
 struct WindowState {
     content_root: ContentRoot,
     log: Log,
+    frame_stats: bool,
     storage: Option<Rc<platform::storage::Store>>,
     cookies: Option<Rc<platform::storage::Store>>,
     scene: Option<String>,
@@ -497,6 +521,7 @@ pub struct Page {
     pub ratio: f64,
     pub screen: (u32, u32),
     pub gpu_frame_limits: FrameLimits,
+    pub frame_stats: bool,
     pub audio: threejsc_host::audio::Options,
 }
 impl Default for Page {
@@ -508,6 +533,7 @@ impl Default for Page {
             ratio: 1.0,
             screen: (1920, 1080),
             gpu_frame_limits: FrameLimits::default(),
+            frame_stats: false,
             // Tests render audio with no device, so they never play through the machine's speakers.
             audio: threejsc_host::audio::Options {
                 device: Some("none".into()),
@@ -567,6 +593,7 @@ impl<'a> Game<'a> {
         }));
         let mut window = WindowState {
             content_root,
+            frame_stats: page.frame_stats,
             log,
             storage: None,
             cookies: None,
@@ -677,6 +704,7 @@ impl<'a> Game<'a> {
             readbacks: HashMap::new(),
             start: Instant::now(),
             log: Rc::clone(&window.log),
+            frame_times: None,
             render: window.render.clone(),
             navigation: None,
             raf_pending: false,
@@ -702,6 +730,7 @@ impl<'a> Game<'a> {
             "cookies": cookies,
             "ratio": window.ratio,
             "screen": [window.screen.0, window.screen.1],
+            "frameStats": window.frame_stats,
             "cores": std::thread::available_parallelism().map_or(4, std::num::NonZero::get),
         });
         js.execute_script(
@@ -860,11 +889,44 @@ impl<'a> Game<'a> {
         self.check_gpu_failure()?;
         self.navigate()?;
         self.check_gpu_failure()?;
+        let started = self.window.frame_stats.then(|| {
+            self.js
+                .op_state()
+                .borrow_mut()
+                .borrow_mut::<State>()
+                .frame_times = Some((GameTimes::default(), Duration::ZERO));
+            Instant::now()
+        });
         let result = self.js.execute_script("host:frame", "__hostFrame()");
         self.check_gpu_failure()?;
         result?;
         self.tick()?;
+        if let Some(started) = started
+            && let Some((times, wait)) = &mut self
+                .js
+                .op_state()
+                .borrow_mut()
+                .borrow_mut::<State>()
+                .frame_times
+        {
+            times.js = started
+                .elapsed()
+                .saturating_sub(*wait + times.layout + times.paint + times.bridge);
+            *wait = Duration::ZERO;
+        }
         Ok(self.clear_color())
+    }
+    pub fn take_frame_times(&mut self) -> Option<GameTimes> {
+        if !self.window.frame_stats {
+            return None;
+        }
+        self.js
+            .op_state()
+            .borrow_mut()
+            .borrow_mut::<State>()
+            .frame_times
+            .take()
+            .map(|(times, _)| times)
     }
     pub fn take_overlay(&mut self) -> Option<overlay::OverlayFrame> {
         overlay::current(&self.js.op_state().borrow())
@@ -936,13 +998,25 @@ impl<'a> Game<'a> {
     /// after it takes a frame's commands and before it hands the frame to the render thread.
     pub fn idle(&mut self, timeout: Duration) -> Result<()> {
         self.check_gpu_failure()?;
+        let started = self.window.frame_stats.then(Instant::now);
         let result = self.js.execute_script(
             "host:idle",
             format!("__hostIdle({})", timeout.as_secs_f64() * 1_000.0),
         );
         self.check_gpu_failure()?;
         result?;
-        self.tick()
+        self.tick()?;
+        if let Some(started) = started
+            && let Some((times, wait)) = &mut self
+                .js
+                .op_state()
+                .borrow_mut()
+                .borrow_mut::<State>()
+                .frame_times
+        {
+            times.js += started.elapsed().saturating_sub(*wait);
+        }
+        Ok(())
     }
 
     pub fn close(mut self) -> Result<()> {

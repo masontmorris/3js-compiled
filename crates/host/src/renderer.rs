@@ -1,3 +1,4 @@
+use crate::frame_stats::{RenderTimes, measure};
 use anyhow::{Context, Result, bail};
 use sdl3::video::Window;
 use std::{
@@ -23,6 +24,7 @@ pub struct Frame {
     pub commands: Vec<Vec<u8>>,
     pub captures: Vec<PathBuf>,
     pub overlay: Option<OverlayFrame>,
+    pub measure: bool,
 }
 pub struct Rendered {
     pub index: u64,
@@ -37,6 +39,7 @@ pub struct Rendered {
     pub refresh: Option<Instant>,
     /// When acquiring the presented texture began and ended; equal on a skipped frame.
     pub acquire: (Instant, Instant),
+    pub times: Option<RenderTimes>,
 }
 
 /// The window's raw handles, from which the render thread makes a surface for a new device.
@@ -586,6 +589,7 @@ impl Renderer {
     /// frame's last submission when the executor can take them.
     pub fn frame(&mut self, frame: Frame) -> Result<Rendered> {
         let started = Instant::now();
+        let mut times = frame.measure.then(RenderTimes::default);
         self.window.health.check()?;
         if frame.generation != self.generation {
             self.executor = threejsc_gpu::Executor::with_adapter(
@@ -598,7 +602,7 @@ impl Renderer {
         }
         let drawable = frame.size.0 != 0 && frame.size.1 != 0;
         if drawable {
-            self.window.resize(frame.size)?;
+            self.window.resize(frame.size, times.as_mut())?;
         }
         let mut acquired = None;
         let mut trailer_error = None;
@@ -610,10 +614,14 @@ impl Renderer {
                 if !drawable {
                     return None;
                 }
-                let shown = acquired.insert(window.acquire()).as_mut().ok()?.as_mut()?;
+                let shown = acquired
+                    .insert(window.acquire(times.as_mut()))
+                    .as_mut()
+                    .ok()?
+                    .as_mut()?;
                 let device = window.device.clone();
                 match checked_surface(&device, || {
-                    window.encode(shown, canvas, drawn || used, queue, &frame)
+                    window.encode(shown, canvas, drawn || used, queue, &frame, times.as_mut())
                 }) {
                     Ok((commands, buffer)) => {
                         shown.capture = buffer;
@@ -625,35 +633,46 @@ impl Renderer {
                     }
                 }
             };
-            self.executor.replay_then_with_limits(
+            self.executor.measure_maps(frame.measure);
+            let result = self.executor.replay_then_with_limits(
                 &streams,
                 Some(&mut self.game),
                 Some(&mut trailer),
                 self.gpu_frame_limits,
-            )
+            );
+            if let Some(times) = &mut times {
+                times.wait += self.executor.map_time();
+            }
+            result
         });
         self.window.health.check()?;
         if let Some(error) = trailer_error {
             return Err(error).context("encode the host frame");
         }
         if replay.is_some() && self.executor.took_device() {
-            self.window.adopt(self.executor.device())?;
+            self.window.adopt(self.executor.device(), times.as_mut())?;
             self.queue = self.executor.queue().clone();
         }
         self.drawn |= matches!(replay, Some(Ok(_))) && self.executor.surface_used();
         let acquired_in_replay = acquired.is_some();
         let shown = match acquired {
             Some(shown) => shown?,
-            None if drawable => self.window.acquire()?,
+            None if drawable => self.window.acquire(times.as_mut())?,
             None => None,
         };
+        let mut capture_io = Duration::ZERO;
         let (refresh, acquire, acquire_wait) = if let Some(mut shown) = shown {
             if !(acquired_in_replay && self.executor.trailed()) {
                 let device = self.window.device.clone();
                 let submitted = checked_surface(&device, || {
-                    let (commands, buffer) =
-                        self.window
-                            .encode(&shown, &self.game, self.drawn, &self.queue, &frame);
+                    let (commands, buffer) = self.window.encode(
+                        &shown,
+                        &self.game,
+                        self.drawn,
+                        &self.queue,
+                        &frame,
+                        times.as_mut(),
+                    );
                     self.queue.submit([commands]);
                     buffer
                 });
@@ -662,15 +681,22 @@ impl Renderer {
             }
             if let Some(buffer) = &shown.capture {
                 let captures: Vec<_> = frame.captures.iter().map(PathBuf::as_path).collect();
-                let saved = self.window.save(buffer, &captures);
+                let saved = self.window.save(
+                    buffer,
+                    &captures,
+                    times
+                        .as_mut()
+                        .map(|times| (&mut times.wait, &mut capture_io)),
+                );
                 self.window.health.check()?;
                 saved?;
             }
             match shown.target {
                 ShownTexture::Surface(surface) => {
                     // wgpu exposes transient surface statuses on acquire, not on Queue::present.
-                    let presented =
-                        checked_surface(&self.window.device, || self.queue.present(surface));
+                    let presented = measure(times.as_mut().map(|times| &mut times.present), || {
+                        checked_surface(&self.window.device, || self.queue.present(surface))
+                    });
                     self.window.health.check()?;
                     presented.context("present the window surface")?;
                 }
@@ -678,8 +704,10 @@ impl Renderer {
                     // Without a swapchain, wait for each non-captured frame so tight headless
                     // loops cannot queue an unbounded backlog on software adapters like WARP.
                     if shown.capture.is_none() {
-                        wait_for_gpu(&self.window.device, Instant::now() + GPU_TIMEOUT)
-                            .context("finish the offscreen frame")?;
+                        measure(times.as_mut().map(|times| &mut times.wait), || {
+                            wait_for_gpu(&self.window.device, Instant::now() + GPU_TIMEOUT)
+                        })
+                        .context("finish the offscreen frame")?;
                     }
                 }
             }
@@ -692,14 +720,21 @@ impl Renderer {
             let now = Instant::now();
             (None, (now, now), Duration::ZERO)
         };
+        let elapsed = started.elapsed();
+        if let Some(times) = &mut times {
+            times.gpu = elapsed.saturating_sub(
+                times.acquire + times.present + times.upload + times.wait + capture_io,
+            );
+        }
         Ok(Rendered {
             index: frame.index,
             generation: frame.generation,
             replay,
-            cpu: started.elapsed() - acquire_wait,
+            cpu: elapsed - acquire_wait,
             latency: frame.started.elapsed(),
             refresh,
             acquire,
+            times,
         })
     }
 
@@ -707,7 +742,7 @@ impl Renderer {
         let deadline = Instant::now() + GPU_TIMEOUT;
         let window = self
             .window
-            .drain(deadline)
+            .drain(deadline, None)
             .context("drain the window device");
         if self.executor.device() == &self.window.device {
             return window;
@@ -744,9 +779,12 @@ impl Presenter {
     /// queue, so the new device gets a new surface. DXGI allows one swap chain per window, and the
     /// old surface's lasts while the old device's finished submissions hold its textures, which
     /// only a poll of that device frees, so the old device finishes its work first.
-    fn adopt(&mut self, device: &wgpu::Device) -> Result<()> {
-        self.drain(Instant::now() + GPU_TIMEOUT)
-            .context("drain the previous device before adoption")?;
+    fn adopt(&mut self, device: &wgpu::Device, mut times: Option<&mut RenderTimes>) -> Result<()> {
+        self.drain(
+            Instant::now() + GPU_TIMEOUT,
+            times.as_deref_mut().map(|times| &mut times.wait),
+        )
+        .context("drain the previous device before adoption")?;
         if let TargetOutput::Window {
             surface,
             instance,
@@ -769,7 +807,9 @@ impl Presenter {
         self.scaled = None;
         self.overlay = None;
         match &mut self.output {
-            TargetOutput::Window { .. } => self.configure().context("adopt the new window device"),
+            TargetOutput::Window { .. } => self
+                .configure(times.map(|times| &mut times.wait))
+                .context("adopt the new window device"),
             TargetOutput::Offscreen {
                 texture,
                 format,
@@ -785,8 +825,8 @@ impl Presenter {
         }
     }
 
-    fn replace_surface(&mut self) -> Result<()> {
-        self.drain(Instant::now() + GPU_TIMEOUT)
+    fn replace_surface(&mut self, wait: Option<&mut Duration>) -> Result<()> {
+        self.drain(Instant::now() + GPU_TIMEOUT, wait)
             .context("drain the previous window surface")?;
         if let TargetOutput::Window {
             surface,
@@ -804,34 +844,39 @@ impl Presenter {
         Ok(())
     }
 
-    fn drain(&self, deadline: Instant) -> Result<()> {
+    fn drain(&self, deadline: Instant, wait: Option<&mut Duration>) -> Result<()> {
         self.health.check()?;
-        let drained = wait_for_gpu(&self.device, deadline);
+        let drained = measure(wait, || wait_for_gpu(&self.device, deadline));
         self.health.check()?;
         Ok(drained?)
     }
 
-    fn configure(&self) -> Result<()> {
+    fn configure(&self, wait: Option<&mut Duration>) -> Result<()> {
         let TargetOutput::Window {
             surface, config, ..
         } = &self.output
         else {
             return Ok(());
         };
-        self.drain(Instant::now() + GPU_TIMEOUT)
+        self.drain(Instant::now() + GPU_TIMEOUT, wait)
             .context("drain the window before configuring its surface")?;
         let configured = checked_surface(&self.device, || surface.configure(&self.device, config));
         self.health.check()?;
         configured.context("configure the window surface")
     }
 
-    fn resize(&mut self, (width, height): (u32, u32)) -> Result<()> {
+    fn resize(
+        &mut self,
+        (width, height): (u32, u32),
+        times: Option<&mut RenderTimes>,
+    ) -> Result<()> {
         match &mut self.output {
             TargetOutput::Window { config, .. } => {
                 if width != config.width || height != config.height {
                     config.width = width;
                     config.height = height;
-                    self.configure().context("resize the window surface")?;
+                    self.configure(times.map(|times| &mut times.wait))
+                        .context("resize the window surface")?;
                 }
             }
             TargetOutput::Offscreen {
@@ -852,7 +897,7 @@ impl Presenter {
         Ok(())
     }
 
-    fn acquire(&mut self) -> Result<Option<Shown>> {
+    fn acquire(&mut self, times: Option<&mut RenderTimes>) -> Result<Option<Shown>> {
         if let TargetOutput::Offscreen { texture, .. } = &self.output {
             return Ok(Some(Shown {
                 target: ShownTexture::Offscreen(texture.clone()),
@@ -861,6 +906,10 @@ impl Presenter {
                 capture: None,
             }));
         }
+        let (mut acquire, mut wait) = match times {
+            Some(times) => (Some(&mut times.acquire), Some(&mut times.wait)),
+            None => (None, None),
+        };
         acquire_with_recovery(
             self,
             |window| {
@@ -868,7 +917,9 @@ impl Presenter {
                     unreachable!("offscreen targets return before recovery")
                 };
                 let started = Instant::now();
-                let texture = checked_surface(&window.device, || surface.get_current_texture());
+                let texture = measure(acquire.as_deref_mut(), || {
+                    checked_surface(&window.device, || surface.get_current_texture())
+                });
                 window.health.check()?;
                 surface_attempt(
                     texture.context("acquire the window surface texture")?,
@@ -877,9 +928,9 @@ impl Presenter {
             },
             |window, recovery| {
                 if recovery == SurfaceRecovery::Recreate {
-                    window.replace_surface()?;
+                    window.replace_surface(wait.as_deref_mut())?;
                 }
-                window.configure()
+                window.configure(wait.as_deref_mut())
             },
         )
     }
@@ -892,6 +943,7 @@ impl Presenter {
         drawn: bool,
         queue: &wgpu::Queue,
         frame: &Frame,
+        times: Option<&mut RenderTimes>,
     ) -> (wgpu::CommandBuffer, Option<wgpu::Buffer>) {
         let target = shown.texture();
         let (width, height) = self.size();
@@ -963,7 +1015,14 @@ impl Presenter {
         if let Some(overlay) = &frame.overlay {
             self.overlay
                 .get_or_insert_with(|| Compositor::new(&self.device, format))
-                .encode(&self.device, queue, &mut encoder, destinations, overlay);
+                .encode(
+                    &self.device,
+                    queue,
+                    &mut encoder,
+                    destinations,
+                    overlay,
+                    times.map(|times| &mut times.upload),
+                );
         }
         let capture = capture.then(|| {
             let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -999,7 +1058,13 @@ impl Presenter {
             * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
     }
     /// Writes the captured image in `buffer`, which a submission has filled, to each capture path.
-    fn save(&self, buffer: &wgpu::Buffer, captures: &[&Path]) -> Result<()> {
+    fn save(
+        &self,
+        buffer: &wgpu::Buffer,
+        captures: &[&Path],
+        times: Option<(&mut Duration, &mut Duration)>,
+    ) -> Result<()> {
+        let started = times.is_some().then(Instant::now);
         let (width, height) = self.size();
         let stride = self.stride();
         let slice = buffer.slice(..);
@@ -1024,11 +1089,21 @@ impl Presenter {
         }
         drop(data);
         buffer.unmap();
+        let io_started = if let Some(started) = started {
+            let now = Instant::now();
+            Some((now, now.duration_since(started)))
+        } else {
+            None
+        };
         for path in captures {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)?;
             }
             image::save_buffer(path, &rgba, width, height, image::ColorType::Rgba8)?;
+        }
+        if let Some(((wait, io), (started, readback))) = times.zip(io_started) {
+            *wait += readback;
+            *io += started.elapsed();
         }
         Ok(())
     }

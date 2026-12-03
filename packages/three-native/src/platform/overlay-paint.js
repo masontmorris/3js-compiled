@@ -81,7 +81,7 @@ export function createOverlayPainter(document, submit, clear = () => {}) {
   };
   const measureWidth = (font, text) => drawingContext()[OVERLAY_TEXT_WIDTH](font, text, textWidths);
 
-  return () => {
+  return (mark) => {
     const view = viewport(document);
     const ratio = document.defaultView?.devicePixelRatio || 1;
     const fonts = [...document.fonts].map(face => JSON.stringify([face.family, face.style, face.weightRange, face.unicodeRange, face.status, face.faceId]));
@@ -135,6 +135,7 @@ export function createOverlayPainter(document, submit, clear = () => {}) {
     const previousBackgrounds = backgrounds;
     backgrounds = new Map();
     if (!visible.length) { clear(); previous = { ...current, pending }; return pending; }
+    mark?.();
 
     function backgroundPixels(computed) {
       if (!computed.backgroundImage) return null;
@@ -200,6 +201,7 @@ export function createOverlayPainter(document, submit, clear = () => {}) {
       }
       if (clipped) ctx.restore();
     }
+    mark?.();
     submit(width, height, ctx.premultipliedPixels().data);
     previous = { ...current, pending };
     return pending;

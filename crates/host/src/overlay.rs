@@ -1,4 +1,5 @@
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use deno_core::{OpState, op2};
 use deno_error::JsErrorBox;
@@ -129,6 +130,7 @@ impl Compositor {
         encoder: &mut wgpu::CommandEncoder,
         targets: impl IntoIterator<Item = &'a wgpu::Texture>,
         frame: &OverlayFrame,
+        upload_time: Option<&mut Duration>,
     ) {
         let size = frame.extent();
         if self
@@ -171,6 +173,7 @@ impl Compositor {
             .as_ref()
             .is_some_and(|uploaded| uploaded.ptr_eq(&pixels))
         {
+            let started = upload_time.is_some().then(Instant::now);
             queue.write_texture(
                 image.as_image_copy(),
                 &frame.pixels,
@@ -181,6 +184,9 @@ impl Compositor {
                 },
                 size,
             );
+            if let Some((time, started)) = upload_time.zip(started) {
+                *time += started.elapsed();
+            }
             self.uploaded = Some(pixels);
         }
         for target in targets {
@@ -282,7 +288,7 @@ mod tests {
                     target
                 })
                 .collect();
-            compositor.encode(&device, &queue, &mut encoder, &targets, &overlay);
+            compositor.encode(&device, &queue, &mut encoder, &targets, &overlay, None);
             for target in targets {
                 encoder.copy_texture_to_buffer(
                     target.as_image_copy(),
