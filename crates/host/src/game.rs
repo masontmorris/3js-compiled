@@ -556,7 +556,12 @@ impl<'a> Game<'a> {
         let evaluation = runtime
             .block_on(async {
                 let id = js.load_main_es_module(source).await?;
-                Ok::<_, anyhow::Error>(js.mod_evaluate(id))
+                let evaluation = js.mod_evaluate(id);
+                js.execute_script(
+                    "host:navigation",
+                    "if (globalThis.__hostNavigationPopState) { setTimeout(globalThis.__hostNavigationPopState, 0); delete globalThis.__hostNavigationPopState; }",
+                )?;
+                Ok::<_, anyhow::Error>(evaluation)
             })
             .context("load entry module")?;
         Ok((js, Box::pin(evaluation)))
@@ -736,7 +741,6 @@ impl<'a> Game<'a> {
         Ok(storage.to_vec().into())
     }
     fn tick(&mut self) -> Result<()> {
-        let evaluating = self.evaluation.is_some();
         self.runtime.block_on(async {
             tokio::task::yield_now().await;
             std::future::poll_fn(|cx| {
@@ -756,14 +760,7 @@ impl<'a> Game<'a> {
                 std::task::Poll::Ready(Ok(()))
             })
             .await
-        })?;
-        if evaluating && self.evaluation.is_none() {
-            self.js.execute_script(
-                "host:navigation",
-                "if (globalThis.__hostNavigationPopState) { setTimeout(globalThis.__hostNavigationPopState, 0); delete globalThis.__hostNavigationPopState; }",
-            )?;
-        }
-        Ok(())
+        })
     }
 }
 

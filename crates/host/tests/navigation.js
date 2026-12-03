@@ -57,12 +57,11 @@ if (track === null && !sessionStorage.started) {
   check(!globalThis.beforeReload && history.state.reloaded && location.hash === '#reload', 'reload did not preserve the entry');
   history.go(-2);
 } else if (track === null) {
-  addEventListener('popstate', event => {
-    check(event instanceof PopStateEvent && event.isTrusted && event.state === history.state &&
-      event.state.self === event.state && event.state.bytes[1] === 2 && location.hash === '#start',
-    'cross-document traversal did not restore structured state and dispatch popstate');
-    requestAnimationFrame(() => setClearColor(0, 1, 0, 1));
-  });
+  const event = await new Promise(resolve => addEventListener('popstate', resolve, { once: true }));
+  check(event instanceof PopStateEvent && event.isTrusted && event.state === history.state &&
+    event.state.self === event.state && event.state.bytes[1] === 2 && location.hash === '#start',
+  'cross-document traversal did not restore structured state and dispatch popstate');
+  requestAnimationFrame(() => setClearColor(0, 1, 0, 1));
 } else {
   throw new Error(`unexpected location ${location.href}`);
 }
