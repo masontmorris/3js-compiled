@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { setImmediate } from 'node:timers/promises';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { decodeCommands, Opcode } from '../src/commands.js';
 import { OffscreenCanvas, setCanvasWebGPU } from '../src/platform/canvas2d.js';
 import { Document } from '../src/platform/dom.js';
@@ -90,6 +93,61 @@ test('WebGPU canvases acquire one texture per frame and submit recorded work', a
     assert.ok(frames[1].some(record => record.opcode === Opcode.UNCONFIGURE_SURFACE));
     globalThis.__gpuFrameEnd();
     assert.equal(frames.length, 2);
+  } finally {
+    device.destroy();
+    delete globalThis.submitGpuCommands;
+  }
+});
+
+test('WebGPU releases unreachable resources after their queued commands can use them', async () => {
+  setFlagsFromString('--expose-gc');
+  const gc = runInNewContext('gc');
+  const device = await (await createGPU({}).requestAdapter()).requestDevice();
+  const records = [];
+  globalThis.submitGpuCommands = bytes => records.push(...decodeCommands(bytes));
+  const released = opcode => new Set(records.filter(record => record.opcode === opcode)
+    .map(record => new DataView(record.payload.buffer).getUint32(0, true)));
+  async function collectUntil(predicate) {
+    for (let i = 0; i < 20 && !predicate(); i++) {
+      await setImmediate();
+      gc();
+      await setImmediate();
+      globalThis.__gpuFrameEnd();
+    }
+    assert.ok(predicate(), 'unreachable resources were not released');
+  }
+  function encode() {
+    const module = device.createShaderModule({ code: '@compute @workgroup_size(1) fn main() {}' });
+    const layout = device.createBindGroupLayout({ entries: [] });
+    const group = device.createBindGroup({ layout, entries: [] });
+    const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });
+    const pipeline = device.createComputePipeline({ layout: pipelineLayout, compute: { module, entryPoint: 'main' } });
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, group);
+    pass.dispatchWorkgroups(1);
+    pass.end();
+    return encoder.finish();
+  }
+  try {
+    const command = encode();
+    globalThis.__gpuFrameEnd();
+    const [shader] = released(Opcode.CREATE_SHADER);
+    const [pipeline] = released(Opcode.CREATE_COMPUTE_PIPELINE);
+    const [group] = released(Opcode.CREATE_BIND_GROUP);
+    await collectUntil(() => released(Opcode.DESTROY_RESOURCE).has(shader));
+    assert.ok(!released(Opcode.DESTROY_RESOURCE).has(pipeline));
+    assert.ok(!released(Opcode.DESTROY_RESOURCE).has(group));
+    device.queue.submit([command]);
+    globalThis.__gpuFrameEnd();
+    await collectUntil(() => [pipeline, group].every(handle => released(Opcode.DESTROY_RESOURCE).has(handle)));
+    const submit = records.findIndex(record => record.opcode === Opcode.SUBMIT);
+    for (const handle of [pipeline, group]) {
+      const release = records.findIndex(record => record.opcode === Opcode.DESTROY_RESOURCE &&
+        new DataView(record.payload.buffer).getUint32(0, true) === handle);
+      assert.ok(release > submit);
+    }
   } finally {
     device.destroy();
     delete globalThis.submitGpuCommands;

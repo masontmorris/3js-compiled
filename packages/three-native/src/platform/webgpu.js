@@ -274,23 +274,22 @@ function debugCommands(commands, record) {
   };
 }
 
-// `uses` collects the handles of the objects the commands set.
-function drawCommands(device, commands, record, uses = new Set()) {
+function drawCommands(device, commands, record, uses) {
   const bufferHandle = buffer => {
     if (!(buffer instanceof RecordingBuffer) || buffer.device !== device) throw new Error('Invalid render buffer');
-    uses.add(buffer.handle);
+    uses.add(buffer);
     return buffer.handle;
   };
   return {
     setPipeline: pipeline => {
       if (!device.renderPipelines.has(pipeline)) throw new Error('Invalid render pipeline');
       record(() => commands.words(Opcode.SET_PIPELINE, [pipeline.handle]));
-      uses.add(pipeline.handle);
+      uses.add(pipeline);
     },
     setBindGroup: (index, group, offsets = []) => {
       if (!device.bindGroups.has(group)) throw new Error('Invalid bind group');
       record(() => commands.words(Opcode.SET_BIND_GROUP, [index, group.handle, offsets.length, ...offsets]));
-      uses.add(group.handle);
+      uses.add(group);
     },
     setVertexBuffer: (slot, buffer, offset = 0, size = 0) => {
       record(() => commands.bufferRange(Opcode.SET_VERTEX_BUFFER, slot, bufferHandle(buffer), offset, size));
@@ -326,8 +325,8 @@ class RecordingRenderBundleEncoder extends GPURenderBundleEncoder {
   finish() {
     if (this.finished) throw new Error('Render bundle is finished');
     this.finished = true;
-    const bundle = { device: this.device, commands: this.commands, handle: this.device.handles.allocate() };
-    this.device.commands.words(Opcode.CREATE_RENDER_BUNDLE, [bundle.handle, this.uses.size, ...this.uses]);
+    const bundle = { device: this.device, commands: this.commands, handle: this.device.handles.allocate(), uses: this.uses };
+    this.device.commands.words(Opcode.CREATE_RENDER_BUNDLE, [bundle.handle, this.uses.size, ...Array.from(this.uses, object => object.handle)]);
     this.device.bundles.register(bundle, bundle.handle);
     return bundle;
   }
@@ -337,6 +336,7 @@ class RecordingCommandEncoder {
   constructor(device) {
     this.device = device;
     this.commands = new CommandEncoder();
+    this.uses = new Set();
     this.activePass = null;
     this.finished = false;
   }
@@ -361,10 +361,12 @@ class RecordingCommandEncoder {
       setPipeline: pipeline => {
         if (!this.device.computePipelines.has(pipeline)) throw new TypeError('Invalid compute pipeline');
         record(() => this.commands.words(Opcode.SET_PIPELINE, [pipeline.handle]));
+        this.uses.add(pipeline);
       },
       setBindGroup: (index, group, offsets = []) => {
         if (!this.device.bindGroups.has(group)) throw new Error('Invalid bind group');
         record(() => this.commands.words(Opcode.SET_BIND_GROUP, [index, group.handle, offsets.length, ...offsets]));
+        this.uses.add(group);
       },
       dispatchWorkgroups: (x, y = 1, z = 1) => record(() => this.commands.words(Opcode.DISPATCH, [x, y, z])),
       dispatchWorkgroupsIndirect: (buffer, offset) => record(() => this.commands.dispatchIndirect(copyBuffer(this.device, buffer), offset)),
@@ -431,7 +433,7 @@ class RecordingCommandEncoder {
       write();
     };
     const pass = {
-      ...drawCommands(this.device, this.commands, record),
+      ...drawCommands(this.device, this.commands, record, this.uses),
       ...debugCommands(this.commands, record),
       beginOcclusionQuery: notImplemented('GPURenderPassEncoder.beginOcclusionQuery'),
       endOcclusionQuery: notImplemented('GPURenderPassEncoder.endOcclusionQuery'),
@@ -442,7 +444,10 @@ class RecordingCommandEncoder {
       executeBundles: bundles => record(() => {
         if (bundles.some(bundle => bundle?.device !== this.device)) throw new Error('Invalid render bundle');
         this.commands.words(Opcode.EXECUTE_BUNDLES, [bundles.length, ...bundles.map(bundle => bundle.handle)]);
-        for (const bundle of bundles) bundle.commands.copyTo(this.commands);
+        for (const bundle of bundles) {
+          this.uses.add(bundle);
+          bundle.commands.copyTo(this.commands);
+        }
       }),
       end: () => {
         if (this.activePass !== pass) throw new Error('Render pass has ended');
@@ -497,7 +502,7 @@ class RecordingCommandEncoder {
   finish() {
     if (this.finished || this.activePass) throw new Error('Command encoder is not complete');
     this.finished = true;
-    return { device: this.device, commands: this.commands, submitted: false };
+    return { device: this.device, commands: this.commands, submitted: false, uses: this.uses };
   }
 }
 
@@ -678,10 +683,54 @@ globalThis.__gpuFrameFailed ??= error => {
   host.device?.fail(error);
 };
 
+class ResourceSet {
+  #objects;
+  #handles = new Set();
+  #registry;
+  #commands;
+
+  constructor(commands, automatic) {
+    this.#commands = commands;
+    this.#objects = automatic ? new WeakSet() : new Set();
+    if (automatic) this.#registry = new FinalizationRegistry(handle => this.#release(handle));
+  }
+
+  add(object) {
+    this.#objects.add(object);
+    this.#handles.add(object.handle);
+    this.#registry?.register(object, object.handle, object);
+  }
+
+  has(object) {
+    return this.#objects.has(object);
+  }
+
+  delete(object) {
+    if (!this.#objects.delete(object)) return false;
+    this.#registry?.unregister(object);
+    this.#release(object.handle);
+    return true;
+  }
+
+  clear() {
+    for (const handle of this.#handles) this.#release(handle);
+    this.abandon();
+  }
+
+  abandon() {
+    this.#handles.clear();
+    this.#objects = this.#registry ? new WeakSet() : new Set();
+  }
+
+  #release(handle) {
+    if (this.#handles.delete(handle)) this.#commands.destroyResource(handle);
+  }
+}
+
 // A device has the features its descriptor requires and the limits deviceLimits() gives for them, as a
 // browser's requestDevice() gives. The executor's device gets the same. `supported` holds the adapter's limits.
 export class RecordingDevice {
-  constructor({ features = [], limits = {}, adapterInfo, label = '', queueLabel = '' } = {}, output = stream(), supported = null, supportedFeatures = null) {
+  constructor({ features = [], limits = {}, adapterInfo, label = '', queueLabel = '', automatic = false } = {}, output = stream(), supported = null, supportedFeatures = null) {
     // As requestDevice() does, a request for a feature the adapter lacks throws a TypeError, so a device has exactly
     // the features it reports.
     const missing = supportedFeatures && features.find(feature => !supportedFeatures.includes(feature));
@@ -692,13 +741,14 @@ export class RecordingDevice {
     this.commands = output.commands;
     this.buffers = new Set();
     this.textures = new Set();
-    this.shaders = new Set();
-    this.samplers = new Set();
-    this.bindGroupLayouts = new Set();
-    this.bindGroups = new Set();
-    this.pipelineLayouts = new Set();
-    this.renderPipelines = new Set();
-    this.computePipelines = new Set();
+    const resources = () => new ResourceSet(this.commands, automatic);
+    this.shaders = resources();
+    this.samplers = resources();
+    this.bindGroupLayouts = resources();
+    this.bindGroups = resources();
+    this.pipelineLayouts = resources();
+    this.renderPipelines = resources();
+    this.computePipelines = resources();
     this.querySets = new Set();
     this.surface = null;
     // How many error scopes are open. The executor holds the scopes, because it raises the errors.
@@ -778,6 +828,7 @@ export class RecordingDevice {
         for (const command of commands) {
           command.submitted = true;
           command.commands.drainTo(this.commands);
+          command.uses.clear();
         }
         this.commands.append(Opcode.SUBMIT);
       },
@@ -872,8 +923,7 @@ export class RecordingDevice {
   }
 
   releaseShader(shader) {
-    if (!this.shaders.delete(shader)) return;
-    this.commands.destroyResource(shader.handle);
+    this.shaders.delete(shader);
   }
 
   createSampler(descriptor = {}) {
@@ -940,8 +990,7 @@ export class RecordingDevice {
   }
 
   releaseBindGroupLayout(layout) {
-    if (!this.bindGroupLayouts.delete(layout)) return;
-    this.commands.destroyResource(layout.handle);
+    this.bindGroupLayouts.delete(layout);
   }
 
   createBindGroup(descriptor) {
@@ -964,8 +1013,7 @@ export class RecordingDevice {
   }
 
   releaseBindGroup(group) {
-    if (!this.bindGroups.delete(group)) return;
-    this.commands.destroyResource(group.handle);
+    this.bindGroups.delete(group);
   }
 
   createPipelineLayout(descriptor) {
@@ -978,8 +1026,7 @@ export class RecordingDevice {
   }
 
   releasePipelineLayout(layout) {
-    if (!this.pipelineLayouts.delete(layout)) return;
-    this.commands.destroyResource(layout.handle);
+    this.pipelineLayouts.delete(layout);
   }
 
   createRenderPipeline(descriptor) {
@@ -1119,14 +1166,14 @@ export class RecordingDevice {
   }
 
   releasePipeline(pipeline) {
-    if (!this.renderPipelines.delete(pipeline) && !this.computePipelines.delete(pipeline)) return;
+    const pipelines = this.renderPipelines.has(pipeline) ? this.renderPipelines : this.computePipelines;
+    if (!pipelines.has(pipeline)) return;
     for (const layout of pipeline.autoLayouts.values()) this.releaseBindGroupLayout(layout);
-    this.commands.destroyResource(pipeline.handle);
+    pipelines.delete(pipeline);
   }
 
   releaseSampler(sampler) {
-    if (!this.samplers.delete(sampler)) return;
-    this.commands.destroyResource(sampler.handle);
+    this.samplers.delete(sampler);
   }
 
   createTexture(descriptor) {
@@ -1189,13 +1236,14 @@ export class RecordingDevice {
     if (this.destroyed) return;
     for (const buffer of this.buffers) buffer.destroy();
     for (const texture of this.textures) texture.destroy();
-    for (const sampler of this.samplers) this.releaseSampler(sampler);
-    for (const group of this.bindGroups) this.releaseBindGroup(group);
-    for (const pipeline of [...this.renderPipelines, ...this.computePipelines]) this.releasePipeline(pipeline);
+    this.samplers.clear();
+    this.bindGroups.clear();
+    this.renderPipelines.clear();
+    this.computePipelines.clear();
     for (const querySet of this.querySets) this.releaseQuerySet(querySet);
-    for (const layout of this.pipelineLayouts) this.releasePipelineLayout(layout);
-    for (const layout of this.bindGroupLayouts) this.releaseBindGroupLayout(layout);
-    for (const shader of this.shaders) this.releaseShader(shader);
+    this.pipelineLayouts.clear();
+    this.bindGroupLayouts.clear();
+    this.shaders.clear();
     this.destroyed = true;
     if (host.device === this) host.device = null;
     globalThis.removeEventListener?.('gpu-response', this.onResponse);
@@ -1214,6 +1262,8 @@ export class RecordingDevice {
     if (this.destroyed) return;
     this.failure = error;
     this.destroyed = true;
+    for (const resources of [this.shaders, this.samplers, this.bindGroupLayouts, this.bindGroups,
+      this.pipelineLayouts, this.renderPipelines, this.computePipelines]) resources.abandon();
     globalThis.removeEventListener?.('gpu-response', this.onResponse);
     for (const [request, pending] of this.pending) {
       if ('lost' in pending && !this.awaited.has(request)) pending.resolve(pending.lost);
@@ -1245,7 +1295,7 @@ export function assertSurfaceFree(automatic = false) {
 
 export function acquireRecordingDevice(descriptor, { limits = globalThis.__gpuAdapterLimits, features = globalThis.__gpuAdapterFeatures, automatic = false } = {}) {
   assertSurfaceFree(automatic);
-  const device = new RecordingDevice(descriptor, host, limits, features);
+  const device = new RecordingDevice({ ...descriptor, automatic }, host, limits, features);
   host.device = device;
   host.automatic = automatic;
   return device;
