@@ -115,6 +115,26 @@ const revokedAnswer = receive(outer);
 outer.postMessage({ url: sharedUrl, revoked: true });
 check((await revokedAnswer).data, 'workers could still load a revoked blob URL');
 
+const creatorUrl = URL.createObjectURL(new Blob([`
+  postMessage(URL.createObjectURL(new Blob(['owned by worker'])));
+  onmessage = () => close();
+`]));
+for (const terminate of [true, false]) {
+  const creator = new Worker(creatorUrl);
+  const { data: ownedUrl } = await receive(creator);
+  check(await (await fetch(ownedUrl)).text() === 'owned by worker', 'live worker blob URL was not available');
+  if (terminate) creator.terminate();
+  else creator.postMessage('close');
+  const deadline = performance.now() + 5000;
+  for (;;) {
+    try { await fetch(ownedUrl); } catch { break; }
+    check(!terminate && performance.now() < deadline, 'worker exit did not revoke its blob URL');
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  check((await fetch(creatorUrl)).ok, 'worker exit revoked a page-owned blob URL');
+}
+URL.revokeObjectURL(creatorUrl);
+
 const loopUrl = URL.createObjectURL(new Blob(['onmessage = () => { postMessage("running"); postMessage("drop"); for (;;) {} };']));
 const loop = new Worker(loopUrl);
 URL.revokeObjectURL(loopUrl);

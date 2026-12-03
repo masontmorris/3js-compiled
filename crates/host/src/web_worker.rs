@@ -10,7 +10,7 @@ use futures_util::{StreamExt, future::select, lock::Mutex as AsyncMutex};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     pin::pin,
     rc::Rc,
     sync::{Arc, Mutex},
@@ -112,6 +112,14 @@ struct Worker {
     messages: mpsc::UnboundedSender<Vec<u8>>,
     stop: Arc<Mutex<Stop>>,
     thread: JoinHandle<()>,
+    object_urls: ObjectUrlOwner,
+}
+
+impl Worker {
+    fn terminate(&self) {
+        self.object_urls.close();
+        self.stop.lock().unwrap().terminate();
+    }
 }
 
 struct Script {
@@ -127,24 +135,74 @@ struct ObjectUrl<B> {
     mime: String,
 }
 
-type ObjectUrls = Arc<Mutex<HashMap<String, Arc<ObjectUrl<Vec<u8>>>>>>;
+#[derive(Default)]
+struct ObjectUrlRegistry {
+    next: u64,
+    urls: HashMap<String, (u64, Arc<ObjectUrl<Vec<u8>>>)>,
+    owners: HashMap<u64, HashSet<String>>,
+}
+
+impl ObjectUrlRegistry {
+    fn revoke(&mut self, url: &str) {
+        if let Some((owner, _)) = self.urls.remove(url) {
+            self.owners.get_mut(&owner).unwrap().remove(url);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ObjectUrlOwner {
+    registry: Arc<Mutex<ObjectUrlRegistry>>,
+    id: u64,
+}
+
+impl ObjectUrlOwner {
+    fn new(registry: Arc<Mutex<ObjectUrlRegistry>>) -> Self {
+        let id = {
+            let mut state = registry.lock().unwrap();
+            state.next += 1;
+            let id = state.next;
+            state.owners.insert(id, HashSet::new());
+            id
+        };
+        Self { registry, id }
+    }
+
+    fn put(&self, url: String, blob: Arc<ObjectUrl<Vec<u8>>>) {
+        let mut state = self.registry.lock().unwrap();
+        if state.owners.contains_key(&self.id) {
+            state.revoke(&url);
+            state.owners.get_mut(&self.id).unwrap().insert(url.clone());
+            state.urls.insert(url, (self.id, blob));
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.registry.lock().unwrap();
+        if let Some(urls) = state.owners.remove(&self.id) {
+            for url in urls {
+                state.urls.remove(&url);
+            }
+        }
+    }
+}
 
 pub struct Workers {
     next: u32,
     threads: HashMap<u32, Worker>,
     events: mpsc::UnboundedSender<Event>,
     inbox: Inbox<Event>,
-    object_urls: ObjectUrls,
+    object_urls: ObjectUrlOwner,
 }
 
 impl Default for Workers {
     fn default() -> Self {
-        Self::new(ObjectUrls::default())
+        Self::new(ObjectUrlOwner::new(Default::default()))
     }
 }
 
 impl Workers {
-    fn new(object_urls: ObjectUrls) -> Self {
+    fn new(object_urls: ObjectUrlOwner) -> Self {
         let (events, inbox) = mpsc::unbounded();
         Self {
             next: 0,
@@ -164,7 +222,8 @@ impl Workers {
             isolate: None,
         }));
         let worker_stop = Arc::clone(&stop);
-        let object_urls = Arc::clone(&self.object_urls);
+        let object_urls = ObjectUrlOwner::new(Arc::clone(&self.object_urls.registry));
+        let worker_urls = object_urls.clone();
         let outbox = Outbox {
             id,
             events: self.events.clone(),
@@ -178,13 +237,15 @@ impl Workers {
                     stopped,
                     worker_stop.clone(),
                     outbox.clone(),
-                    object_urls,
+                    worker_urls.clone(),
                 ) && worker_stop.lock().unwrap().sender.is_some()
                 {
                     outbox.error(WorkerError::new(&error, &script.url));
                 }
+                worker_urls.close();
                 outbox.send(Event::Closed { id });
-            })?;
+            })
+            .inspect_err(|_| object_urls.close())?;
         self.next = id;
         self.threads.insert(
             id,
@@ -192,6 +253,7 @@ impl Workers {
                 messages,
                 stop,
                 thread,
+                object_urls,
             },
         );
         Ok(id)
@@ -203,12 +265,14 @@ impl Workers {
             .extract_if(|_, worker| worker.thread.is_finished())
         {
             let _ = worker.thread.join();
+            worker.object_urls.close();
         }
     }
 
     pub fn shutdown(&mut self) {
+        self.object_urls.close();
         for worker in self.threads.values() {
-            worker.stop.lock().unwrap().terminate();
+            worker.terminate();
         }
         let deadline = Instant::now() + SHUTDOWN;
         while !self.threads.is_empty() {
@@ -255,7 +319,7 @@ fn op_worker_spawn(
 #[op2(fast)]
 fn op_worker_terminate(state: &mut OpState, id: u32) {
     if let Some(worker) = state.borrow::<Workers>().threads.get(&id) {
-        worker.stop.lock().unwrap().terminate();
+        worker.terminate();
     }
 }
 
@@ -286,12 +350,7 @@ fn op_object_url_put(
         bytes: bytes.to_vec(),
         mime,
     });
-    state
-        .borrow::<Workers>()
-        .object_urls
-        .lock()
-        .unwrap()
-        .insert(url, blob);
+    state.borrow::<Workers>().object_urls.put(url, blob);
 }
 
 #[op2]
@@ -300,10 +359,12 @@ fn op_object_url_get(state: &mut OpState, #[string] url: &str) -> Option<ObjectU
     let blob = state
         .borrow::<Workers>()
         .object_urls
+        .registry
         .lock()
         .unwrap()
+        .urls
         .get(url)
-        .cloned()?;
+        .map(|(_, blob)| Arc::clone(blob))?;
     Some(ObjectUrl {
         bytes: blob.bytes.clone().into(),
         mime: blob.mime.clone(),
@@ -315,9 +376,10 @@ fn op_object_url_revoke(state: &mut OpState, #[string] url: &str) {
     state
         .borrow::<Workers>()
         .object_urls
+        .registry
         .lock()
         .unwrap()
-        .remove(url);
+        .revoke(url);
 }
 
 extension!(
@@ -413,7 +475,7 @@ fn run(
     stopped: oneshot::Receiver<()>,
     stop: Arc<Mutex<Stop>>,
     outbox: Outbox,
-    object_urls: ObjectUrls,
+    object_urls: ObjectUrlOwner,
 ) -> Result<()> {
     let Script {
         url,
