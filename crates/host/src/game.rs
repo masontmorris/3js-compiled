@@ -741,6 +741,18 @@ impl<'a> Game<'a> {
 
     pub fn close(mut self) -> Result<()> {
         let alarm = self.alarm.take().map_or(Ok(()), |mut alarm| alarm.close());
+        let audio = self
+            .js
+            .op_state()
+            .borrow_mut()
+            .borrow_mut::<Audio>()
+            .close()
+            .context("close the document's audio output");
+        let recording = self
+            .window
+            .recording
+            .close()
+            .context("close the audio recording");
         let storage = self
             .window
             .storage
@@ -751,7 +763,7 @@ impl<'a> Game<'a> {
             .cookies
             .as_deref()
             .map_or(Ok(()), platform::storage::Store::close);
-        alarm.and(storage).and(cookies)
+        alarm.and(audio).and(recording).and(storage).and(cookies)
     }
     /// The streams the page submitted for this frame, in the order it submitted them.
     pub fn take_commands(&mut self) -> Vec<Vec<u8>> {

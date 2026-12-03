@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use rtrb::{Consumer, Producer, RingBuffer};
 use web_audio_api::{RenderObserver, RenderReport};
 
+use crate::shutdown;
+
 /// Seconds of audio a context's ring holds while the writer catches up.
 const RING_SECONDS: usize = 10;
 const MAX_QUANTA_PER_CALLBACK: usize = 64;
@@ -114,14 +116,27 @@ impl Recorder {
     }
 
     pub fn finish(&mut self) -> std::io::Result<Summary> {
+        self.finish_timeout(shutdown::TIMEOUT)
+    }
+
+    /// Requests a final flush and waits at most `timeout` for the writer. On timeout the
+    /// writer is detached and retains its files until it can finish.
+    pub fn finish_timeout(&mut self, timeout: Duration) -> std::io::Result<Summary> {
         self.shared.stop.store(true, Ordering::Release);
         self.writer.take().map_or_else(
             || Ok(Summary::default()),
-            |w| {
-                w.join()
-                    .unwrap_or_else(|_| Err(std::io::Error::other("audio-out writer panicked")))
-            },
+            |writer| shutdown::join(writer, timeout, "audio-out writer")?,
         )
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        if self.writer.is_some()
+            && let Err(error) = self.finish()
+        {
+            eprintln!("{error}");
+        }
     }
 }
 
@@ -137,6 +152,9 @@ struct Observer {
 
 impl RenderObserver for Observer {
     fn rendered(&self, report: &RenderReport<'_>) {
+        if self.shared.stop.load(Ordering::Acquire) {
+            return;
+        }
         let Ok(mut rings) = self.samples.try_lock() else {
             return;
         };
@@ -293,4 +311,64 @@ fn write_loop(
     csv.flush()?;
     summary.dropped = shared.dropped.load(Ordering::Relaxed);
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn finish_signals_and_joins_the_writer() -> std::io::Result<()> {
+        let shared = Arc::new(Shared {
+            streams: Mutex::default(),
+            dropped: AtomicU64::default(),
+            stop: AtomicBool::default(),
+        });
+        let writing = shared.clone();
+        let writer = std::thread::spawn(move || {
+            let started = Instant::now();
+            while !writing.stop.load(Ordering::Acquire) {
+                assert!(started.elapsed() < shutdown::TIMEOUT);
+                std::thread::yield_now();
+            }
+            Ok(Summary {
+                frames: 42,
+                ..Summary::default()
+            })
+        });
+        let mut recorder = Recorder {
+            shared,
+            writer: Some(writer),
+            next_context: 0,
+        };
+        assert_eq!(recorder.finish()?.frames, 42);
+        Ok(())
+    }
+
+    #[test]
+    fn finish_times_out_if_the_writer_is_blocked() {
+        let shared = Arc::new(Shared {
+            streams: Mutex::default(),
+            dropped: AtomicU64::default(),
+            stop: AtomicBool::default(),
+        });
+        let (release, blocked) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            blocked.recv_timeout(shutdown::TIMEOUT).unwrap();
+            done.send(()).unwrap();
+            Ok(Summary::default())
+        });
+        let mut recorder = Recorder {
+            shared,
+            writer: Some(writer),
+            next_context: 0,
+        };
+        let error = recorder.finish_timeout(Duration::ZERO).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(recorder.shared.stop.load(Ordering::Acquire));
+        release.send(()).unwrap();
+        finished.recv_timeout(shutdown::TIMEOUT).unwrap();
+    }
 }
