@@ -1245,4 +1245,39 @@ mod tests {
         assert!(reds.windows(2).all(|pair| pair[0] < pair[1]), "{reds:?}");
         assert!(reds[0] < 16 && reds[15] > 239, "{reds:?}");
     }
+
+    #[test]
+    fn a_radial_gradient_runs_from_its_inner_circle_to_its_outer_circle() {
+        let mut painter = Painter::default();
+        let mut pixels = [0; 17 * 4];
+        let style = Style {
+            paint: Paint::Radial {
+                from: [8.5, 0.5, 0.0],
+                to: [8.5, 0.5, 8.0],
+                stops: vec![
+                    Stop {
+                        offset: 0.0,
+                        rgba: [1.0, 0.0, 0.0, 1.0],
+                    },
+                    Stop {
+                        offset: 1.0,
+                        rgba: [0.0, 0.0, 1.0, 1.0],
+                    },
+                ],
+            },
+            alpha: 1.0,
+            transform: IDENTITY,
+            clips: vec![],
+        };
+        painter.fill_rect(
+            &mut surface(&mut pixels, 17, 1),
+            &style,
+            Rect::new(0.0, 0.0, 17.0, 1.0),
+        );
+        let row = pixels.as_chunks::<4>().0;
+        assert!(row[8][0] > 230 && row[8][2] < 25, "{:?}", row[8]);
+        assert!(row[16][2] > 230 && row[16][0] < 25, "{:?}", row[16]);
+        assert!(row[12][0] > 100 && row[12][2] > 100, "{:?}", row[12]);
+        assert!(row.iter().all(|pixel| pixel[3] == 255));
+    }
 }

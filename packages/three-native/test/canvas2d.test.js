@@ -449,6 +449,29 @@ test('gradients reject offsets outside 0 to 1 and colors that do not parse', () 
   assert.deepEqual(gradient.stops.map(stop => stop.rgba), [[0, 0, 1, 1], [1, 0, 0, 1]]);
 });
 
+test('radial gradients reject negative radii and sort stops without reordering equal offsets', () => {
+  const ctx = context();
+  assert.throws(() => ctx.createRadialGradient(0, 0, -1, 0, 0, 5), { name: 'IndexSizeError' });
+  assert.throws(() => ctx.createRadialGradient(0, 0, 0, 0, 0, -5), { name: 'IndexSizeError' });
+  assert.throws(() => ctx.createRadialGradient(0, 0, 0, 0, 0, Infinity), TypeError);
+  const gradient = ctx.createRadialGradient(2, 3, 0, 5, 6, 8);
+  assert.ok(gradient instanceof CanvasGradient);
+  assert.throws(() => gradient.addColorStop(NaN, 'red'), TypeError);
+  gradient.addColorStop(0.75, 'blue');
+  gradient.addColorStop(0.25, 'red');
+  gradient.addColorStop(0.75, 'white');
+  ctx.strokeStyle = gradient;
+  ctx.strokeRect(0, 0, 10, 10);
+  assert.deepEqual(lastDraw().style.paint, {
+    kind: 'radial', from: [2, 3, 0], to: [5, 6, 8],
+    stops: [
+      { offset: 0.25, rgba: [1, 0, 0, 1] },
+      { offset: 0.75, rgba: [0, 0, 1, 1] },
+      { offset: 0.75, rgba: [1, 1, 1, 1] },
+    ],
+  });
+});
+
 // measureText runs in the host, whose ops shape and measure the text, headless so it needs no GPU. Set
 // THREEJSC_HOST to the host executable; the test is skipped when none is built.
 const root = fileURLToPath(new URL('../../../', import.meta.url));

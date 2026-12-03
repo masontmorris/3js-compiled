@@ -143,6 +143,24 @@ const pixel = x => colors.subarray((6 * size + x) * 4, (6 * size + x) * 4 + 4);
 if (!(pixel(5)[0] > 225 && pixel(22)[2] > 225)) throw new Error('gradient did not use current CTM');
 equal(alpha(3, 6), 0, 'gradient did not move the current path');
 
+ctx.reset();
+const strokeGradient = ctx.createLinearGradient(4, 8, 24, 8);
+ctx.strokeStyle = strokeGradient;
+ctx.lineWidth = 4;
+ctx.moveTo(4, 8);
+ctx.lineTo(24, 8);
+ctx.stroke();
+equal(alpha(5, 8), 0, 'a gradient with no stops is transparent');
+strokeGradient.addColorStop(1, 'blue');
+strokeGradient.addColorStop(0, 'red');
+ctx.stroke();
+const strokePixels = ctx.premultipliedPixels().data;
+if (!(strokePixels[(8 * size + 5) * 4] > 225 && strokePixels[(8 * size + 22) * 4 + 2] > 225)) {
+  throw new Error('stroke did not use the gradient stops');
+}
+equal(alpha(5, 8), 255, 'gradient stroke covers the centerline');
+equal(alpha(5, 5), 0, 'gradient stroke does not paint outside its outline');
+
 const style = { paint: { kind: 'color', rgba: [0, 0, 0, 1] }, alpha: 1, transform: [1, 0, 0, 1, 0, 0] };
 const data = new Uint8Array(4);
 const draw = { path: [], pathTransform: style.transform, fillRule: 'nonzero', style };
