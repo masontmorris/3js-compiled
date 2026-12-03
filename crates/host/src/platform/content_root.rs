@@ -52,11 +52,32 @@ impl ContentRoot {
             .strip_prefix(&self.lexical)
             .or_else(|_| path.strip_prefix(&self.canonical_lexical))
             .map_err(|_| Denied::OutsideRoot)?;
-        let canonical = fs::canonicalize(self.canonical.join(relative)).map_err(Denied::Io)?;
-        if !canonical.starts_with(&self.canonical) {
-            return Err(Denied::OutsideRoot);
+        let candidate = self.canonical.join(relative);
+        match fs::canonicalize(&candidate) {
+            Ok(canonical) => self.inside(canonical),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                for ancestor in candidate.ancestors().skip(1) {
+                    match fs::canonicalize(ancestor) {
+                        Ok(canonical) => {
+                            self.inside(canonical)?;
+                            break;
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(Denied::Io(error)),
+                    }
+                }
+                Err(Denied::Io(error))
+            }
+            Err(error) => Err(Denied::Io(error)),
         }
-        Ok(canonical)
+    }
+
+    fn inside(&self, canonical: PathBuf) -> Result<PathBuf, Denied> {
+        if canonical.starts_with(&self.canonical) {
+            Ok(canonical)
+        } else {
+            Err(Denied::OutsideRoot)
+        }
     }
 }
 
@@ -156,6 +177,29 @@ mod tests {
         }
         assert!(matches!(
             ContentRoot::new(&dir)?.check(&link),
+            Err(Denied::OutsideRoot)
+        ));
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_missing_file_through_an_outside_directory_link_is_denied() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("content");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&dir)?;
+        fs::create_dir(&outside)?;
+        let link = dir.join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link)?;
+        #[cfg(windows)]
+        match std::os::windows::fs::symlink_dir(&outside, &link) {
+            Err(error) if error.raw_os_error() == Some(1314) => return Ok(()),
+            result => result?,
+        }
+        assert!(matches!(
+            ContentRoot::new(&dir)?.check(&link.join("missing/secret.txt")),
             Err(Denied::OutsideRoot)
         ));
         Ok(())
