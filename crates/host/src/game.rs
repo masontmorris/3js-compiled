@@ -1087,7 +1087,7 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let log = Rc::new(RefCell::new(tempfile::tempfile()?));
+        let log = Rc::new(RefCell::new(None));
         let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/dom-overlay.js");
         let mut game = Game::new(entry, log, &runtime, None, (96, 72), None)?;
         let started = Instant::now();
