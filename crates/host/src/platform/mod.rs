@@ -41,7 +41,9 @@ const MODULES: &[(&str, &str)] = modules!(
     "audio.js",
     "xhr.js",
     "canvas2d.js",
-    "canvas-path.js"
+    "canvas-path.js",
+    "workers.js",
+    "worker_scope.js"
 );
 
 /// Loads the platform modules from the host binary and every other module from the file system.

@@ -221,13 +221,28 @@ export class URL {
   static revokeObjectURL(url) { objectURLs.delete(String(url)); }
 }
 
-const objectURLs = new Map();
+let objectURLs = new Map();
+export function shareObjectURLs(ops) {
+  objectURLs = {
+    set(url, blob) { ops.op_object_url_put(url, blob[BYTES], blob.type); },
+    get(url) {
+      const blob = ops.op_object_url_get(url);
+      return blob == null ? undefined : Blob.of(blob.bytes, blob.mime);
+    },
+    delete(url) { ops.op_object_url_revoke(url); },
+  };
+}
 function randomId() {
   const hex = () => Math.floor(Math.random() * 0x10000).toString(16).padStart(4, '0');
   return `${hex()}${hex()}-${hex()}-4${hex().slice(1)}-${((Math.random() * 4) | 8).toString(16)}${hex().slice(1)}-${hex()}${hex()}${hex()}`;
 }
 
 const BYTES = Symbol('bytes');
+function objectURLBlob(url) { return objectURLs.get(url.replace(/#.*/, '')); }
+export function objectURLText(url) {
+  const blob = objectURLBlob(url);
+  return blob && new TextDecoder().decode(blob[BYTES]);
+}
 const utf8 = text => new TextEncoder().encode(text);
 export class Blob {
   constructor(parts = [], { type = '' } = {}) {
@@ -266,6 +281,21 @@ export class File extends Blob {
     this.name = String(name);
     this.lastModified = options.lastModified ?? Date.now();
   }
+}
+
+export function registerBlobClones(core) {
+  const brand = core.hostObjectBrand;
+  Object.defineProperty(Blob.prototype, brand, {
+    value() { return { type: 'Blob', mime: this.type, bytes: this[BYTES] }; },
+  });
+  Object.defineProperty(File.prototype, brand, {
+    value() {
+      return { type: 'File', mime: this.type, bytes: this[BYTES], name: this.name, lastModified: this.lastModified };
+    },
+  });
+  core.registerCloneableResource('Blob', ({ mime, bytes }) => Blob.of(bytes, mime));
+  core.registerCloneableResource('File', ({ mime, bytes, name, lastModified }) =>
+    new File([bytes], name, { type: mime, lastModified }));
 }
 
 export class Headers {
@@ -399,7 +429,7 @@ async function fetchResponse(request) {
     return response;
   };
   if (url.protocol === 'blob:') {
-    const blob = objectURLs.get(url.href.replace(/#.*/, ''));
+    const blob = objectURLBlob(url.href);
     if (!blob || request.method !== 'GET') throw new TypeError('Failed to fetch');
     return respond(blob[BYTES], blob.type);
   }

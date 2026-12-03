@@ -4,7 +4,7 @@ use std::{
     time::Instant,
 };
 
-use crate::{GPU_TIMEOUT, decode, map_buffer};
+use crate::{FrameLimits, GPU_TIMEOUT, decode_frame, map_buffer};
 
 struct Buffer {
     raw: wgpu::Buffer,
@@ -599,14 +599,22 @@ impl Executor {
         &mut self,
         streams: &[&[u8]],
         canvas: Option<&mut wgpu::Texture>,
+        trailer: Option<Trailer<'_>>,
+    ) -> Result<Vec<Response>, crate::DecodeError> {
+        self.replay_then_with_limits(streams, canvas, trailer, FrameLimits::default())
+    }
+
+    /// Replays one frame with explicit limits on its total encoded bytes and records.
+    pub fn replay_then_with_limits(
+        &mut self,
+        streams: &[&[u8]],
+        canvas: Option<&mut wgpu::Texture>,
         mut trailer: Option<Trailer<'_>>,
+        limits: FrameLimits,
     ) -> Result<Vec<Response>, crate::DecodeError> {
         self.trailed = false;
         self.new_device = false;
-        let streams = streams
-            .iter()
-            .map(|stream| decode(stream))
-            .collect::<Result<Vec<_>, _>>()?;
+        let streams = decode_frame(streams, limits)?;
         self.shown = canvas.as_deref().cloned();
         self.surface = None;
         self.next = None;

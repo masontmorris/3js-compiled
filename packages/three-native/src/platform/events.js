@@ -51,6 +51,13 @@ export class CustomEvent extends Event {
 export class ErrorEvent extends Event {
   constructor(type, init = {}) { super(type, init); assign(this, init, { message: '', filename: '', lineno: 0, colno: 0, error: null }); }
 }
+export class MessageEvent extends Event {
+  constructor(type, init = {}) {
+    super(type, init);
+    assign(this, init, { data: null, origin: '', lastEventId: '', source: null, ports: [] });
+    if ('data' in init) this.data = init.data;
+  }
+}
 export class PromiseRejectionEvent extends Event {
   constructor(type, init = {}) { super(type, init); assign(this, init, { promise: undefined, reason: undefined }); }
 }
