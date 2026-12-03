@@ -23,8 +23,20 @@ export function createOverlayPainter(document, submit) {
   return () => {
     const view = viewport(document);
     if (!(view.width > 0 && view.height > 0)) return;
-    const { paintOrder } = layoutOverlay(document, createStyleResolver(document));
-    const visible = paintOrder.filter(({ text, computed, rect }) => computed.visibility === 'visible'
+    const styleFor = createStyleResolver(document);
+    const { paintOrder } = layoutOverlay(document, styleFor);
+    const transparent = new Map();
+    function isTransparent(element) {
+      if (!element) return false;
+      if (!transparent.has(element)) {
+        const opacity = styleFor(element).opacity;
+        transparent.set(element, (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?%?$/i.test(opacity)
+          && Number.parseFloat(opacity) <= 0) || isTransparent(element.parentElement));
+      }
+      return transparent.get(element);
+    }
+    const visible = paintOrder.filter(({ element, parent, text, computed, rect }) => computed.visibility === 'visible'
+      && !isTransparent(element ?? parent)
       && (text || computed.background || (computed.borderColor && computed.borders.some(Boolean)))
       && rect.width > 0 && rect.height > 0 && rect.x < view.width && rect.y < view.height
       && rect.x + rect.width > 0 && rect.y + rect.height > 0);
