@@ -91,10 +91,14 @@ function spacing(mode, free, count) {
 export function layoutOverlay(document) {
   const view = viewport(document);
   const boxes = new Map();
-  const canvases = [];
+  const canvases = new Set();
   const paintOrder = [];
   const initial = { text: INITIAL_TEXT, visibility: 'visible', pointerEvents: 'auto' };
   const skip = element => SKIP.has(element.localName) || element.hidden || element.style.display === 'none';
+  function rememberCanvas(element, parent) {
+    const { visibility, pointerEvents } = element.style;
+    if ((visibility || parent.visibility) === 'visible' && (pointerEvents || parent.pointerEvents) !== 'none') canvases.add(element);
+  }
   const textBox = (node, style) => {
     const text = node.data.replace(/[\t\n\r\f ]+/g, ' ').trim();
     if (!text) return null;
@@ -125,6 +129,7 @@ export function layoutOverlay(document) {
         if (run) children.push(run);
       } else if (child.nodeType === 1 && !skip(child)) {
         if (positioned(child.style)) floating.push(child);
+        else if (child.localName === 'canvas' && !child.style.width && !child.style.height) rememberCanvas(child, computedStyle);
         else children.push(size(child, computedStyle, available, !isFlex && width !== null));
       }
     }
@@ -184,7 +189,7 @@ export function layoutOverlay(document) {
       return;
     }
     const style = computed(element, parent, view, view);
-    if (element.localName === 'canvas' && style.visibility === 'visible' && style.pointerEvents !== 'none') canvases.push(element);
+    if (element.localName === 'canvas') rememberCanvas(element, parent);
     for (const child of element.children) discover(child, style);
   }
   discover(document.documentElement, initial);
@@ -202,5 +207,5 @@ export function overlayHit(document, x, y) {
     if (element && computed.pointerEvents !== 'none' && computed.visibility === 'visible'
         && x >= rect.x && y >= rect.y && x < rect.x + rect.width && y < rect.y + rect.height) return element;
   }
-  return canvases.at(-1) ?? null;
+  return canvases.size ? document.querySelectorAll('canvas').findLast(canvas => canvases.has(canvas)) ?? null : null;
 }

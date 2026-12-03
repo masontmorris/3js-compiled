@@ -85,3 +85,19 @@ test('reverse flex places the first child at the main-axis end and inherits font
   assert.deepEqual(bounds(first), [0, 26, 24, 24]);
   assert.deepEqual(bounds(second), [0, 12, 8, 12]);
 });
+
+test('an unstyled game canvas inside a flex wrapper still fills the viewport and receives clicks', () => {
+  const { document, window } = page();
+  document.body.innerHTML = `<main style="display:flex;width:80px;height:60px"><canvas></canvas>
+    <button style="width:20px;height:20px">HUD</button></main>`;
+  const canvas = document.querySelector('canvas');
+  const router = new InputRouter(window, document);
+  const seen = [];
+  canvas.addEventListener('click', () => seen.push('canvas'));
+  document.querySelector('button').addEventListener('click', () => seen.push('button'));
+  for (const [clientX, clientY] of [[150, 100], [5, 5]]) {
+    for (const type of ['pointerdown', 'pointerup']) router.pointer({ type, clientX, clientY, button: 0 });
+  }
+  assert.deepEqual(seen, ['canvas', 'button']);
+  assert.deepEqual(bounds(canvas), [0, 0, 200, 120]);
+});
