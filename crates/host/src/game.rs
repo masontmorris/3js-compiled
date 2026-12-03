@@ -17,10 +17,12 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    thread::JoinHandle,
+    time::{Duration, Instant},
 };
 use threejsc_clear_probe::{ClearColor, FRAME_CALLBACKS, clear_ext};
 use threejsc_host::audio::{Audio, Recording};
+use threejsc_host::worker::{FRAME_TIMEOUT, SHUTDOWN_TIMEOUT, join_until};
 use threejsc_host::{canvas2d, platform};
 
 pub type Log = Rc<RefCell<File>>;
@@ -100,24 +102,26 @@ pub struct RenderProgress {
 struct Wake {
     deadline: Option<Instant>,
     rung: bool,
+    stopped: bool,
 }
 
 /// Rings the deadline that `op_wait` sets: sleeps until it, as `op_wait` sleeps without a render
 /// thread, and wakes the game thread. A condition variable's own timeout wakes several ms late on
-/// Windows, so the game thread waits for this or for the render thread without one. Ends once
-/// `progress` is gone.
-fn alarm(progress: std::sync::Weak<RenderProgress>) {
-    while let Some(progress) = progress.upgrade() {
+/// Windows, so the game thread normally wakes from this or from the render thread instead.
+fn alarm(progress: &RenderProgress) {
+    loop {
         let deadline = {
             let mut wake = progress.wake();
-            if wake.deadline.is_none() || wake.rung {
+            while !wake.stopped && (wake.deadline.is_none() || wake.rung) {
                 wake = progress
                     .signal
-                    .wait_timeout(wake, std::time::Duration::from_millis(50))
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .0;
+                    .wait(wake)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
-            if wake.rung { None } else { wake.deadline }
+            if wake.stopped {
+                return;
+            }
+            wake.deadline
         };
         let Some(deadline) = deadline else {
             continue;
@@ -141,6 +145,50 @@ fn alarm(progress: std::sync::Weak<RenderProgress>) {
         if wake.deadline == Some(deadline) && Instant::now() >= deadline {
             wake.rung = true;
             progress.signal.notify_all();
+        }
+    }
+}
+
+struct TimerAlarm {
+    progress: Arc<RenderProgress>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl TimerAlarm {
+    fn start(progress: Arc<RenderProgress>) -> Result<Self> {
+        progress.wake().stopped = false;
+        let alarm_progress = progress.clone();
+        let thread = std::thread::Builder::new()
+            .name("timer alarm".into())
+            .spawn(move || alarm(&alarm_progress))
+            .context("start the timer alarm")?;
+        Ok(Self {
+            progress,
+            thread: Some(thread),
+        })
+    }
+
+    fn close(&mut self) -> Result<()> {
+        {
+            let mut wake = self.progress.wake();
+            wake.stopped = true;
+            wake.deadline = None;
+            self.progress.signal.notify_all();
+        }
+        let mut thread = self.thread.take();
+        join_until(
+            &mut thread,
+            Instant::now() + SHUTDOWN_TIMEOUT,
+            "timer alarm",
+        )?;
+        Ok(())
+    }
+}
+
+impl Drop for TimerAlarm {
+    fn drop(&mut self) {
+        if let Err(error) = self.close() {
+            eprintln!("{error:#}");
         }
     }
 }
@@ -230,25 +278,33 @@ fn op_wait(state: &mut OpState, until: f64, render: bool) -> bool {
         // would, or for `alarm` to ring at `until`, rather than polling in sleeps, which wake late
         // on Windows: the game thread then begins the next frame as soon as the render thread is
         // done.
-        let deadline = (until.is_finite() && until > 0.0)
-            .then(|| state.start + std::time::Duration::from_secs_f64(until / 1000.0));
+        let fallback = Instant::now() + FRAME_TIMEOUT;
+        let deadline = Duration::try_from_secs_f64(until / 1000.0)
+            .ok()
+            .and_then(|delay| state.start.checked_add(delay))
+            .unwrap_or(fallback)
+            .min(fallback);
         let mut wake = progress.wake();
-        wake.deadline = deadline;
+        wake.deadline = Some(deadline);
         wake.rung = false;
         progress.signal.notify_all();
-        while !progress.caught_up() && !wake.rung && deadline.is_none_or(|at| Instant::now() < at) {
+        while !progress.caught_up() && !wake.rung && !wake.stopped {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
             wake = progress
                 .signal
-                .wait(wake)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .wait_timeout(wake, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
         }
         wake.deadline = None;
-        return true;
+        return deadline != fallback || progress.caught_up();
     }
+    let until =
+        until.min(state.start.elapsed().as_secs_f64() * 1000.0 + FRAME_TIMEOUT.as_millis() as f64);
     loop {
-        if render && progress.caught_up() {
-            return true;
-        }
         let left = until - state.start.elapsed().as_secs_f64() * 1000.0;
         if left <= 0.0 {
             return true;
@@ -330,6 +386,7 @@ extension!(
 /// The entry module's evaluation, which frames keep polling while its top level awaits.
 type Evaluation = Pin<Box<dyn Future<Output = Result<(), deno_core::error::CoreError>>>>;
 pub struct Game<'a> {
+    alarm: Option<TimerAlarm>,
     evaluation: Option<Evaluation>,
     js: JsRuntime,
     runtime: &'a tokio::runtime::Runtime,
@@ -450,6 +507,7 @@ impl<'a> Game<'a> {
         let (js, evaluation) =
             Self::start_document(runtime, &window, &source, &href, storage, cookies, None)?;
         let mut game = Self {
+            alarm: None,
             js,
             runtime,
             evaluation: Some(evaluation),
@@ -470,7 +528,7 @@ impl<'a> Game<'a> {
         navigation: Option<NavigationData>,
     ) -> Result<(JsRuntime, Evaluation)> {
         let _entered = runtime.enter();
-        let mut js = JsRuntime::new(RuntimeOptions {
+        let mut js = JsRuntime::try_new(RuntimeOptions {
             module_loader: Some(Rc::new(platform::Loader::new())),
             extensions: vec![
                 host_ext::init(),
@@ -480,7 +538,8 @@ impl<'a> Game<'a> {
                 canvas2d::extension::init(),
             ],
             ..Default::default()
-        });
+        })
+        .context("initialize the JavaScript runtime")?;
         if let Some(store) = &window.storage {
             js.op_state().borrow_mut().put(Rc::clone(store));
         }
@@ -582,14 +641,14 @@ impl<'a> Game<'a> {
         Ok(())
     }
     /// Lets the frame's turn of timers end once the render thread has caught up with `render`.
-    pub fn set_render_progress(&mut self, render: Arc<RenderProgress>) {
-        let progress = Arc::downgrade(&render);
-        std::thread::Builder::new()
-            .name("timer alarm".into())
-            .spawn(move || alarm(progress))
-            .expect("the timer alarm thread starts");
+    pub fn set_render_progress(&mut self, render: Arc<RenderProgress>) -> Result<()> {
+        if let Some(mut alarm) = self.alarm.take() {
+            alarm.close()?;
+        }
+        self.alarm = Some(TimerAlarm::start(render.clone())?);
         self.window.render = Some(render.clone());
         self.js.op_state().borrow_mut().borrow_mut::<State>().render = Some(render);
+        Ok(())
     }
     /// Sets the display's refresh interval in ms, which ends a frame's turn of timers when no
     /// frame is rendering. An interval outside 24 to 360 Hz is clamped to that range, and one that
@@ -672,9 +731,27 @@ impl<'a> Game<'a> {
     }
     /// Runs timers as they fall due until the render thread has caught up. The host calls it
     /// after it takes a frame's commands and before it hands the frame to the render thread.
-    pub fn idle(&mut self) -> Result<()> {
-        self.js.execute_script("host:idle", "__hostIdle()")?;
+    pub fn idle(&mut self, timeout: Duration) -> Result<()> {
+        self.js.execute_script(
+            "host:idle",
+            format!("__hostIdle({})", timeout.as_secs_f64() * 1_000.0),
+        )?;
         self.tick()
+    }
+
+    pub fn close(mut self) -> Result<()> {
+        let alarm = self.alarm.take().map_or(Ok(()), |mut alarm| alarm.close());
+        let storage = self
+            .window
+            .storage
+            .as_deref()
+            .map_or(Ok(()), platform::storage::Store::close);
+        let cookies = self
+            .window
+            .cookies
+            .as_deref()
+            .map_or(Ok(()), platform::storage::Store::close);
+        alarm.and(storage).and(cookies)
     }
     /// The streams the page submitted for this frame, in the order it submitted them.
     pub fn take_commands(&mut self) -> Vec<Vec<u8>> {
@@ -767,6 +844,18 @@ impl<'a> Game<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timer_alarm_joins_while_render_progress_is_still_owned() -> Result<()> {
+        let progress = Arc::new(RenderProgress::default());
+        let mut alarm = TimerAlarm::start(progress.clone())?;
+        progress.wake().deadline = Some(Instant::now() + Duration::from_secs(60));
+        progress.signal.notify_all();
+        alarm.close()?;
+        assert!(progress.wake().stopped);
+        assert_eq!(Arc::strong_count(&progress), 2);
+        Ok(())
+    }
 
     /// Held by each test that measures frame and timer timing, so those tests busy-wait one at a
     /// time rather than starving each other of the CPU.
@@ -879,7 +968,7 @@ mod tests {
         let mut game = Game::new(entry, log.clone(), &runtime, scene, (1280, 720), None)?;
         game.set_display_interval(period.as_secs_f64() * 1000.0)?;
         let progress = Arc::new(RenderProgress::default());
-        game.set_render_progress(progress.clone());
+        game.set_render_progress(progress.clone())?;
         let started = Instant::now();
         // The display's refreshes are `started` and every `period` after it; tests that check
         // frames against them read where that is on the page's clock.
@@ -901,7 +990,7 @@ mod tests {
                 started.elapsed().as_secs() < 10,
                 "{name} never turned green"
             );
-            game.idle()?;
+            game.idle(FRAME_TIMEOUT)?;
             if let Some(previous) = rendering.take() {
                 previous.join().expect("the render thread finishes");
             }
@@ -1126,7 +1215,7 @@ mod tests {
         game.set_display_interval(1000.0 / 60.0)?;
         game.set_vsync(false)?;
         let progress = Arc::new(RenderProgress::default());
-        game.set_render_progress(progress.clone());
+        game.set_render_progress(progress.clone())?;
         let started = Instant::now();
         let mut rendering: Option<std::thread::JoinHandle<()>> = None;
         while game.frame()? != [0.0, 1.0, 0.0, 1.0] {
@@ -1134,7 +1223,7 @@ mod tests {
                 started.elapsed().as_secs() < 10,
                 "the page never turned green"
             );
-            game.idle()?;
+            game.idle(FRAME_TIMEOUT)?;
             if let Some(previous) = rendering.take() {
                 previous.join().expect("the render thread finishes");
             }
@@ -1213,7 +1302,7 @@ mod tests {
         game.set_display_interval(1000.0 / 60.0)?;
         game.set_frame_pacing(1000.0 / 60.0)?;
         let progress = Arc::new(RenderProgress::default());
-        game.set_render_progress(progress.clone());
+        game.set_render_progress(progress.clone())?;
         let started = Instant::now();
         while game.frame()? != [0.0, 1.0, 0.0, 1.0] {
             assert!(
@@ -1222,7 +1311,7 @@ mod tests {
             );
             // A render thread that finishes each frame at once, as on a display much faster than
             // 60 Hz.
-            game.idle()?;
+            game.idle(FRAME_TIMEOUT)?;
             progress.submitted.fetch_add(1, Ordering::Release);
             progress.finish();
         }

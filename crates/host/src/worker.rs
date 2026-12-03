@@ -3,16 +3,45 @@
 use anyhow::{Result, anyhow, bail};
 use std::{
     any::Any,
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
+
+pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+pub const FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub fn join_until<T>(
+    thread: &mut Option<JoinHandle<T>>,
+    deadline: Instant,
+    name: &str,
+) -> Result<Option<T>> {
+    let Some(handle) = thread.as_ref() else {
+        return Ok(None);
+    };
+    while !handle.is_finished() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            bail!("timed out shutting down the {name} thread");
+        }
+        std::thread::sleep(left.min(Duration::from_millis(1)));
+    }
+    thread
+        .take()
+        .unwrap()
+        .join()
+        .map(Some)
+        .map_err(|panic| anyhow!("{name} thread panicked: {}", message(&*panic)))
+}
 
 pub struct Worker<J, D> {
     name: String,
     jobs: Option<SyncSender<J>>,
     done: Receiver<D>,
     thread: Option<JoinHandle<Result<()>>>,
-    busy: bool,
+    job_deadline: Option<Instant>,
+    timeout: Duration,
+    shutdown_deadline: Option<Instant>,
 }
 
 impl<J: Send + 'static, D: Send + 'static> Worker<J, D> {
@@ -20,7 +49,26 @@ impl<J: Send + 'static, D: Send + 'static> Worker<J, D> {
     pub fn spawn<S>(
         name: &str,
         init: impl FnOnce() -> Result<S> + Send + 'static,
+        work: impl FnMut(&mut S, J) -> Result<D> + Send + 'static,
+    ) -> Result<Self> {
+        Self::spawn_with_shutdown(name, init, work, |_| Ok(()))
+    }
+
+    pub fn spawn_with_shutdown<S>(
+        name: &str,
+        init: impl FnOnce() -> Result<S> + Send + 'static,
+        work: impl FnMut(&mut S, J) -> Result<D> + Send + 'static,
+        shutdown: impl FnOnce(&mut S) -> Result<()> + Send + 'static,
+    ) -> Result<Self> {
+        Self::with_timeout(name, FRAME_TIMEOUT, init, work, shutdown)
+    }
+
+    fn with_timeout<S>(
+        name: &str,
+        timeout: Duration,
+        init: impl FnOnce() -> Result<S> + Send + 'static,
         mut work: impl FnMut(&mut S, J) -> Result<D> + Send + 'static,
+        shutdown: impl FnOnce(&mut S) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
         let (jobs, received) = mpsc::sync_channel::<J>(1);
         let (finished, done) = mpsc::channel();
@@ -28,48 +76,66 @@ impl<J: Send + 'static, D: Send + 'static> Worker<J, D> {
             .name(name.into())
             .spawn(move || {
                 let mut state = init()?;
-                for job in received {
-                    if finished.send(work(&mut state, job)?).is_err() {
-                        break;
+                let result = (|| {
+                    for job in received {
+                        if finished.send(work(&mut state, job)?).is_err() {
+                            break;
+                        }
                     }
-                }
-                Ok(())
+                    Ok(())
+                })();
+                let closed = shutdown(&mut state);
+                result.and(closed)
             })?;
         Ok(Self {
             name: name.into(),
             jobs: Some(jobs),
             done,
             thread: Some(thread),
-            busy: false,
+            job_deadline: None,
+            timeout,
+            shutdown_deadline: None,
         })
     }
 
     /// Waits for the job in flight, hands `job` to the thread, and returns the finished job's
     /// result, or `None` when no job was in flight.
     pub fn submit(&mut self, job: J) -> Result<Option<D>> {
-        let done = self.finish()?;
-        let sent = self.jobs.as_ref().map(|jobs| jobs.send(job));
+        let done = self.finish(None)?;
+        let sent = self.jobs.as_ref().map(|jobs| jobs.try_send(job));
         if !matches!(sent, Some(Ok(()))) {
             return Err(self.stopped());
         }
-        self.busy = true;
+        self.job_deadline = Some(Instant::now() + self.timeout);
         Ok(done)
     }
 
     /// Waits for the job in flight, then joins the thread.
-    pub fn close(mut self) -> Result<Option<D>> {
-        let done = self.finish()?;
-        self.join()?;
-        Ok(done)
+    pub fn close(&mut self) -> Result<Option<D>> {
+        let deadline = self.begin_shutdown();
+        let done = self.finish(Some(deadline));
+        let joined = self.join();
+        done.and_then(|done| joined.map(|()| done))
     }
 
-    fn finish(&mut self) -> Result<Option<D>> {
-        if !std::mem::take(&mut self.busy) {
+    fn finish(&mut self, limit: Option<Instant>) -> Result<Option<D>> {
+        let Some(deadline) = self.job_deadline.take() else {
             return Ok(None);
-        }
-        match self.done.recv() {
+        };
+        let deadline = limit.map_or(deadline, |limit| deadline.min(limit));
+        match self
+            .done
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
             Ok(done) => Ok(Some(done)),
-            Err(_) => Err(self.stopped()),
+            Err(RecvTimeoutError::Disconnected) => Err(self.stopped()),
+            Err(RecvTimeoutError::Timeout) => {
+                self.begin_shutdown();
+                bail!(
+                    "timed out waiting for the {} thread to finish its job",
+                    self.name
+                );
+            }
         }
     }
 
@@ -79,26 +145,41 @@ impl<J: Send + 'static, D: Send + 'static> Worker<J, D> {
             Err(error) => error,
         }
     }
+}
+
+impl<J, D> Worker<J, D> {
+    pub fn job_time_left(&self) -> Duration {
+        self.job_deadline.map_or(Duration::ZERO, |at| {
+            at.saturating_duration_since(Instant::now())
+        })
+    }
+
+    fn begin_shutdown(&mut self) -> Instant {
+        self.jobs = None;
+        *self
+            .shutdown_deadline
+            .get_or_insert_with(|| Instant::now() + self.timeout.min(SHUTDOWN_TIMEOUT))
+    }
 
     fn join(&mut self) -> Result<()> {
-        self.jobs = None;
-        let Some(thread) = self.thread.take() else {
-            return Ok(());
-        };
-        match thread.join() {
-            Ok(result) => {
+        let deadline = self.begin_shutdown();
+        match join_until(&mut self.thread, deadline, &self.name)? {
+            Some(result) => {
                 result.map_err(|error| error.context(format!("{} thread failed", self.name)))
             }
-            Err(panic) => bail!("{} thread panicked: {}", self.name, message(&*panic)),
+            None => Ok(()),
         }
+    }
+
+    pub fn has_thread(&self) -> bool {
+        self.thread.is_some()
     }
 }
 
 impl<J, D> Drop for Worker<J, D> {
     fn drop(&mut self) {
-        self.jobs = None;
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let Err(error) = self.join() {
+            eprintln!("{error:#}");
         }
     }
 }
@@ -207,13 +288,30 @@ mod tests {
 
     #[test]
     fn a_failed_start_reaches_the_caller() -> Result<()> {
-        let worker = Worker::spawn(
+        let mut worker = Worker::spawn(
             "render",
             || -> Result<()> { bail!("no adapter") },
             |_: &mut (), job: u32| Ok(job),
         )?;
         let error = worker.close().unwrap_err();
         assert_eq!(format!("{error:#}"), "render thread failed: no adapter");
+        Ok(())
+    }
+
+    #[test]
+    fn a_shutdown_failure_reaches_the_caller() -> Result<()> {
+        let mut worker = Worker::spawn_with_shutdown(
+            "render",
+            || Ok(()),
+            |_: &mut (), job: u32| Ok(job),
+            |_| Err(anyhow!("device drain failed")),
+        )?;
+        worker.submit(1)?;
+        let error = worker.close().unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "render thread failed: device drain failed"
+        );
         Ok(())
     }
 
@@ -231,6 +329,44 @@ mod tests {
         worker.submit(1)?;
         drop(worker);
         assert!(dropped.load(Ordering::SeqCst));
+        Ok(())
+    }
+
+    #[test]
+    fn a_stalled_job_times_out_and_no_more_work_is_accepted() -> Result<()> {
+        let (release, blocked) = mpsc::channel();
+        let mut worker = Worker::with_timeout(
+            "render",
+            Duration::from_millis(25),
+            move || Ok(blocked),
+            |blocked, job: u32| {
+                blocked.recv_timeout(SHUTDOWN_TIMEOUT)?;
+                Ok(job)
+            },
+            |_| Ok(()),
+        )?;
+        worker.submit(1)?;
+        let error = worker.submit(2).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "timed out waiting for the render thread to finish its job"
+        );
+        assert!(worker.jobs.is_none());
+        assert!(worker.has_thread());
+        assert!(
+            worker
+                .close()
+                .unwrap_err()
+                .to_string()
+                .contains("timed out shutting down")
+        );
+        release.send(())?;
+        join_until(
+            &mut worker.thread,
+            Instant::now() + SHUTDOWN_TIMEOUT,
+            "render",
+        )?
+        .unwrap()?;
         Ok(())
     }
 }

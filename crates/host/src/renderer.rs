@@ -2,9 +2,10 @@ use anyhow::{Context, Result, bail};
 use sdl3::video::Window;
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock, mpsc},
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
+use threejsc_gpu::{GPU_TIMEOUT, map_buffer, wait_for_gpu};
 
 /// One frame the game thread recorded, handed to the render thread.
 pub struct Frame {
@@ -457,6 +458,20 @@ impl Renderer {
             acquire,
         })
     }
+
+    pub fn shutdown(&mut self) -> Result<()> {
+        let deadline = Instant::now() + GPU_TIMEOUT;
+        let window = self
+            .window
+            .drain(deadline)
+            .context("drain the window device");
+        if self.executor.device() == &self.window.device {
+            return window;
+        }
+        let executor =
+            wait_for_gpu(self.executor.device(), deadline).context("drain the replay device");
+        window.and(executor)
+    }
 }
 impl Presenter {
     /// Draws the window with `device` from now on, which the game's `requestDevice()` replaced.
@@ -476,14 +491,22 @@ impl Presenter {
     }
 
     fn replace_surface(&mut self) -> Result<()> {
+        self.drain(Instant::now() + GPU_TIMEOUT)
+            .context("drain the previous window surface")?;
         self.surface = unsafe { self.instance.create_surface_unsafe(self.handles.target())? };
-        let drained = self.device.poll(wgpu::PollType::wait_indefinitely());
-        self.health.check()?;
-        drained.context("drain the previous window surface")?;
         Ok(())
     }
 
+    fn drain(&self, deadline: Instant) -> Result<()> {
+        self.health.check()?;
+        let drained = wait_for_gpu(&self.device, deadline);
+        self.health.check()?;
+        Ok(drained?)
+    }
+
     fn configure(&self) -> Result<()> {
+        self.drain(Instant::now() + GPU_TIMEOUT)
+            .context("drain the window before configuring its surface")?;
         let configured = checked_surface(&self.device, || {
             self.surface.configure(&self.device, &self.config)
         });
@@ -610,13 +633,14 @@ impl Presenter {
     fn save(&self, buffer: &wgpu::Buffer, captures: &[&Path]) -> Result<()> {
         let stride = self.stride();
         let slice = buffer.slice(..);
-        let (tx, rx) = mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = tx.send(result);
-        });
-        self.device.poll(wgpu::PollType::wait_indefinitely())?;
-        rx.recv()??;
-        let data = slice.get_mapped_range()?;
+        map_buffer(
+            &self.device,
+            slice,
+            wgpu::MapMode::Read,
+            Instant::now() + GPU_TIMEOUT,
+        )
+        .context("map the window capture buffer")?;
+        let data = slice.get_mapped_range().inspect_err(|_| buffer.unmap())?;
         let mut rgba = Vec::with_capacity((self.config.width * self.config.height * 4) as usize);
         for row in data
             .chunks(stride as usize)
@@ -626,6 +650,8 @@ impl Presenter {
                 rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
             }
         }
+        drop(data);
+        buffer.unmap();
         for path in captures {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)?;
@@ -638,8 +664,6 @@ impl Presenter {
                 image::ColorType::Rgba8,
             )?;
         }
-        drop(data);
-        buffer.unmap();
         Ok(())
     }
 }

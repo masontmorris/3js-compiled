@@ -104,7 +104,9 @@ pub fn decode(bytes: &[u8]) -> Result<Stream<'_>, DecodeError> {
 }
 mod executor;
 mod pipeline;
+mod wait;
 pub use executor::{Executor, Response, Trailer};
+pub use wait::{GPU_TIMEOUT, WaitError, map_buffer, wait_for_gpu};
 
 /// WebGPU's feature names, in the order the specification lists them.
 const WEBGPU_FEATURES: [&str; 21] = [
