@@ -320,8 +320,7 @@ export class InputRouter {
     document[INPUT] = this;
   }
   hit() {
-    return this.document[OVERLAY_HIT](this.x, this.y)
-      ?? this.document.querySelectorAll('canvas').at(-1) ?? this.document.body ?? this.document.documentElement;
+    return this.document[OVERLAY_HIT](this.x, this.y) ?? this.document.body ?? this.document.documentElement;
   }
   modifiers(fact) {
     return { ctrlKey: !!fact.ctrl, shiftKey: !!fact.shift, altKey: !!fact.alt, metaKey: !!fact.meta };

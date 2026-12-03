@@ -35,6 +35,7 @@ const MODULES: &[(&str, &str)] = modules!(
     "dom-markup.js",
     "dom-methods.js",
     "overlay-layout.js",
+    "overlay-paint.js",
     "gamepad.js",
     "storage.js",
     "images.js",

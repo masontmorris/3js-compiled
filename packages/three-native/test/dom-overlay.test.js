@@ -58,7 +58,7 @@ test('host pointer facts target the frontmost overlay box, bubble, and fall thro
     <section style="position:fixed;inset:0;pointer-events:none">
       <button style="position:absolute;left:8px;top:8px;width:30px;height:30px;pointer-events:auto;z-index:1">front</button>
       <button style="position:absolute;left:8px;top:8px;width:30px;height:30px;pointer-events:auto">back</button>
-    </section>`;
+    </section><canvas hidden></canvas>`;
   const [canvas, menu] = document.body.children;
   const [front, back] = menu.children;
   const router = new InputRouter(window, document);
@@ -75,4 +75,13 @@ test('host pointer facts target the frontmost overlay box, bubble, and fall thro
   menu.removeChild(back);
   click(12, 12);
   assert.deepEqual(seen, [['down', 'front', 4, true], ['bubble', 'front'], ['bubble', 'back'], ['canvas']]);
+});
+
+test('reverse flex places the first child at the main-axis end and inherits font shorthand', () => {
+  const { document } = page();
+  document.body.innerHTML = `<section style="display:flex;flex-direction:column-reverse;gap:2px;width:40px;height:50px;font:20px sans-serif">
+    <div>Hi</div><div style="width:8px;height:12px"></div></section>`;
+  const [first, second] = document.body.firstElementChild.children;
+  assert.deepEqual(bounds(first), [0, 26, 24, 24]);
+  assert.deepEqual(bounds(second), [0, 12, 8, 12]);
 });

@@ -1,4 +1,4 @@
-import { parseColor } from './canvas2d.js';
+import { parseColor, parseFont } from './canvas2d.js';
 
 export const OVERLAY_MEASURE = Symbol('overlayMeasure');
 const SKIP = new Set(['head', 'link', 'meta', 'script', 'style', 'template', 'title']);
@@ -35,14 +35,17 @@ function computed(element, parent, relativeTo, view) {
   const style = element.style;
   const visibility = style.visibility || parent.visibility;
   const pointerEvents = style.pointerEvents || parent.pointerEvents;
-  const text = element.localName === 'canvas' ? parent.text : {
-    fontSize: length(style.fontSize, parent.text.fontSize, view) || parent.text.fontSize,
-    fontFamily: style.fontFamily || parent.text.fontFamily,
-    fontStyle: style.fontStyle || parent.text.fontStyle,
-    fontWeight: style.fontWeight || parent.text.fontWeight,
-    color: style.color || parent.text.color,
+  const shorthand = style.font && parseFont(style.font);
+  const text = {
+    fontSize: length(style.fontSize, parent.text.fontSize, view) || shorthand?.size || parent.text.fontSize,
+    fontFamily: style.fontFamily || (shorthand
+      ? shorthand.families.map(({ name, quoted }) => quoted ? JSON.stringify(name) : name).join(', ')
+      : parent.text.fontFamily),
+    fontStyle: style.fontStyle || shorthand?.style || parent.text.fontStyle,
+    fontWeight: style.fontWeight || shorthand?.weight || parent.text.fontWeight,
+    color: parseColor(style.color) && style.color !== 'currentcolor' ? style.color : parent.text.color,
   };
-  const font = style.font || `${text.fontStyle} ${text.fontWeight} ${text.fontSize}px ${text.fontFamily}`;
+  const font = `${text.fontStyle} ${text.fontWeight} ${text.fontSize}px ${text.fontFamily}`;
   const lineHeight = /^\d*\.?\d+$/.test(style.lineHeight) ? Number(style.lineHeight) * text.fontSize
     : length(style.lineHeight, text.fontSize, view) ?? text.fontSize * 1.2;
   const border = style.border.match(/(?:\([^)]*\)|[^\s(])+/g) ?? [];
@@ -88,6 +91,7 @@ function spacing(mode, free, count) {
 export function layoutOverlay(document) {
   const view = viewport(document);
   const boxes = new Map();
+  const canvases = [];
   const paintOrder = [];
   const initial = { text: INITIAL_TEXT, visibility: 'visible', pointerEvents: 'auto' };
   const skip = element => SKIP.has(element.localName) || element.hidden || element.style.display === 'none';
@@ -130,14 +134,16 @@ export function layoutOverlay(document) {
     const contentHeight = y.extent ?? (column ? occupied : widest);
     const content = rect(left, top, contentWidth, contentHeight);
     const [start, between] = spacing(style.justifyContent, content[main] - occupied, children.length);
-    let cursor = isFlex ? start : 0;
-    if (isFlex && style.flexDirection.endsWith('-reverse')) children.reverse();
+    const reversed = isFlex && style.flexDirection.endsWith('-reverse');
+    let cursor = reversed ? content[main] - start : isFlex ? start : 0;
     for (const child of children) {
-      const align = child.computed?.style.alignSelf || style.alignItems;
+      if (reversed) cursor -= child.rect[main];
+      const self = child.computed?.style.alignSelf;
+      const align = self && self !== 'auto' ? self : style.alignItems;
       const [offset] = isFlex ? spacing(align, content[cross] - child.rect[cross], 1) : [0];
       child.rect.x = left + (column ? offset : cursor);
       child.rect.y = top + (column ? cursor : offset);
-      cursor += child.rect[main] + gap + between;
+      cursor += reversed ? -gap - between : child.rect[main] + gap + between;
     }
     const outerWidth = contentWidth + horizontal, outerHeight = contentHeight + vertical;
     return { element, computed: computedStyle, rect: rect(x.offset(outerWidth), y.offset(outerHeight), outerWidth, outerHeight),
@@ -178,22 +184,23 @@ export function layoutOverlay(document) {
       return;
     }
     const style = computed(element, parent, view, view);
+    if (element.localName === 'canvas' && style.visibility === 'visible' && style.pointerEvents !== 'none') canvases.push(element);
     for (const child of element.children) discover(child, style);
   }
   discover(document.documentElement, initial);
   roots.sort((a, b) => a.computed.z - b.computed.z);
   for (const root of roots) place(root, view, view);
-  return { boxes, paintOrder };
+  return { boxes, paintOrder, canvases };
 }
 
 export function overlayHit(document, x, y) {
   const view = viewport(document);
   if (!(x >= 0 && x < view.width && y >= 0 && y < view.height)) return null;
-  const { paintOrder } = layoutOverlay(document);
+  const { paintOrder, canvases } = layoutOverlay(document);
   for (let i = paintOrder.length - 1; i >= 0; i--) {
     const { element, computed, rect } = paintOrder[i];
     if (element && computed.pointerEvents !== 'none' && computed.visibility === 'visible'
         && x >= rect.x && y >= rect.y && x < rect.x + rect.width && y < rect.y + rect.height) return element;
   }
-  return null;
+  return canvases.at(-1) ?? null;
 }

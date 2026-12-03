@@ -15,6 +15,7 @@ import * as audio from './audio.js';
 import { XMLHttpRequest, ProgressEvent } from './xhr.js';
 import { createNavigation, HashChangeEvent, PopStateEvent } from './navigation.js';
 import { installWorkers } from './workers.js';
+import { createOverlayPainter } from './overlay-paint.js';
 
 const ops = Deno.core.ops;
 const config = globalThis.__hostConfig;
@@ -281,7 +282,8 @@ Object.assign(window, {
 // HTML's update-the-rendering step: IntersectionObserver checks its targets after each frame's callbacks and delivers
 // an entry in a task before the next frame.
 const hostFrame = globalThis.__hostFrame;
-globalThis.__hostFrame = () => { hostFrame(); updateIntersections(); };
+const paintOverlay = createOverlayPainter(document, (width, height, bytes) => ops.op_overlay_frame(width, height, bytes));
+globalThis.__hostFrame = () => { hostFrame(); updateIntersections(); paintOverlay(); };
 installWorkers();
 
 // HTML's unhandled promise rejections: a trusted, cancelable unhandledrejection event at the window, and Edge's
