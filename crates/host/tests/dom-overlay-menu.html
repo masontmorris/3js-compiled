@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<style>
+  :root {
+    --ui-font: system-ui, sans-serif;
+    --panel: #102030;
+    --panel-padding: calc(4px * var(--scale, 2));
+  }
+  .menu header { text-align: center; }
+  .menu {
+    position: fixed;
+    top: 10px;
+    left: 10px;
+    box-sizing: border-box;
+    width: min(160px, 50vw);
+    padding: var(--panel-padding, 8px);
+    background: var(--panel);
+    color: #f8e080;
+    font: italic 800 24px/1 var(--ui-font);
+  }
+  .tiles {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .tile { aspect-ratio: 2 / 1; background: red; }
+  .tile + .tile { background: green; }
+</style>
+<section class="menu">
+  <header>GO</header>
+  <div class="tiles"><div class="tile"></div><div class="tile"></div></div>
+</section>

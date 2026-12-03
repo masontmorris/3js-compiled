@@ -47,7 +47,7 @@ npm test
 
 For an optimized host, run `cargo build --locked --release -p threejsc-host --bin host`. If you set `CARGO_TARGET_DIR`, use the binary there instead of under `target`.
 
-**Linux (headless).** Use the Unix console feature to build without X11/Wayland development headers. Install the native prerequisites in [build.md](build.md), including ALSA and udev headers for audio. For offscreen GPU capture, install a Vulkan driver (CI uses Mesa lavapipe).
+**Linux (headless).** Use the Unix console feature to build without X11/Wayland development headers. Install the native prerequisites in [build.md](build.md), including ALSA and udev headers for audio. For offscreen GPU capture, install a Vulkan driver (CI uses Mesa lavapipe). System-font text uses Fontconfig (`fc-match` and `fc-pattern`) and installed fonts. Fonts loaded through `FontFace` do not need Fontconfig.
 
 ```sh
 npm ci
@@ -65,7 +65,11 @@ target/debug/host --entry examples/clear.js --headless 4 --capture frame.png --c
 
 ## Live Driftline status (reported as of 2026-12-03)
 
-With #48, [`bborbe/driftline`](https://github.com/bborbe/driftline) renders a non-black 3D scene with stock `THREE.WebGPURenderer`: the PR shows a lavapipe capture, and DX12 success was also reported. `Element.prototype.getClientRects()` is implemented. The next UI milestone is DOM overlay menu layout and text rendering.
+With #48, [`bborbe/driftline`](https://github.com/bborbe/driftline) renders a non-black 3D scene with stock `THREE.WebGPURenderer` on lavapipe; DX12 scene rendering was also reported. `Element.prototype.getClientRects()` is implemented.
+
+The live 3D start menu now captures with readable text on Mesa lavapipe. The host resolves CSS variables and responsive lengths, lays out the menu's grid and aspect-ratio boxes, and draws installed fonts on Linux. DOM thumbnail images are not painted by this overlay path.
+
+To reproduce, build Driftline with `VITE_BASE=./ make build`. For the capture only, insert an inline module before the app module in `dist/index.html` that calls `history.replaceState(null, '', '?quality=low&bloom=0')` and sets `devicePixelRatio = 0.5`. Run the host with `--entry <driftline>/dist/index.html --content-root <driftline>/dist --headless 24 --capture driftline.png` and select the lavapipe ICD with `VK_DRIVER_FILES`.
 
 ## Xbox Series X GDKX status (reported as of 2026-12-03)
 
@@ -75,7 +79,7 @@ After access clears, follow the [clear-probe plan](testing.md#embedded-clear-pro
 
 ## Next steps and working conventions
 
-1. **Improve DOM overlay menu layout and text rendering.** Compare a representative menu in the browser and host, then fix the gaps in the shared overlay layout and text renderer.
+1. **Retest Driftline on hardware.** Capture the same menu on Mason's Windows laptop. The lavapipe capture verifies Linux offscreen rendering, not Windows presentation.
 2. **Build reusable platform support.** Validate #46 against representative builds, then close demonstrated gaps in navigation, Workers, Canvas 2D, and the DOM/UI bridge where browser comparisons justify them. Prefer generic, extensible runtime improvements that help the next app too; don't put Driftline-specific exceptions in the host.
 3. **Resume console bring-up after access is cleared.** Keep the probe, presenter, and scene steps separate so each failure narrows the cause.
 

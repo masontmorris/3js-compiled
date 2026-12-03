@@ -1223,6 +1223,42 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn dom_overlay_paints_responsive_grid_and_system_font_text() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/dom-overlay-menu.html");
+        let mut game = Game::new(
+            entry,
+            Rc::new(RefCell::new(None)),
+            &runtime,
+            None,
+            (240, 120),
+            None,
+        )?;
+        finish_entry(&mut game)?;
+        game.frame()?;
+        let overlay = game.take_overlay().context("no menu pixels")?;
+        let pixel = |x: usize, y: usize| {
+            let i = (y * 240 + x) * 4;
+            &overlay.premultiplied_rgba()[i..i + 4]
+        };
+        assert_eq!(pixel(128, 12), [16, 32, 48, 255]);
+        assert_eq!(pixel(130, 12), [0, 0, 0, 0]);
+        assert_eq!(pixel(20, 50), [255, 0, 0, 255]);
+        assert_eq!(pixel(70, 50), [16, 32, 48, 255]);
+        assert_eq!(pixel(75, 50), [0, 128, 0, 255]);
+        assert_eq!(pixel(20, 67), [16, 32, 48, 255]);
+        assert!(
+            (18..42).any(|y| (50..90).any(|x| pixel(x, y)[1] > 160)),
+            "expected styled system-font text pixels above the grid"
+        );
+        assert!((18..42).all(|y| (18..45).all(|x| pixel(x, y)[1] < 160)));
+        Ok(())
+    }
+
     #[test]
     fn html_entry_and_inline_styles_paint_identical_overlays() -> Result<()> {
         let runtime = tokio::runtime::Builder::new_current_thread()
