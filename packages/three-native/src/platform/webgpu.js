@@ -286,6 +286,8 @@ function debugCommands(commands, record) {
   };
 }
 
+const EMPTY_OFFSETS = [];
+
 function drawCommands(device, commands, record, uses) {
   const bufferHandle = buffer => {
     if (!(buffer instanceof RecordingBuffer) || buffer.device !== device) throw new Error('Invalid render buffer');
@@ -295,12 +297,12 @@ function drawCommands(device, commands, record, uses) {
   return {
     setPipeline: pipeline => {
       if (!device.renderPipelines.has(pipeline)) throw new Error('Invalid render pipeline');
-      record(() => commands.words(Opcode.SET_PIPELINE, [pipeline.handle]));
+      record(() => commands.setPipeline(pipeline.handle));
       uses.add(pipeline);
     },
-    setBindGroup: (index, group, offsets = []) => {
+    setBindGroup: (index, group, offsets = EMPTY_OFFSETS) => {
       if (!device.bindGroups.has(group)) throw new Error('Invalid bind group');
-      record(() => commands.words(Opcode.SET_BIND_GROUP, [index, group.handle, offsets.length, ...offsets]));
+      record(() => commands.setBindGroup(index, group.handle, offsets));
       uses.add(group);
     },
     setVertexBuffer: (slot, buffer, offset = 0, size = 0) => {
@@ -311,10 +313,10 @@ function drawCommands(device, commands, record, uses) {
       if (formatValue === undefined) throw new Error('Invalid index format');
       record(() => commands.bufferRange(Opcode.SET_INDEX_BUFFER, formatValue, bufferHandle(buffer), offset, size));
     },
-    draw: (vertices, instances = 1, firstVertex = 0, firstInstance = 0) => record(() => commands.words(Opcode.DRAW, [vertices, instances, firstVertex, firstInstance])),
+    draw: (vertices, instances = 1, firstVertex = 0, firstInstance = 0) => record(() => commands.draw(vertices, instances, firstVertex, firstInstance)),
     drawIndexed: (indices, instances = 1, firstIndex = 0, baseVertex = 0, firstInstance = 0) => {
       if (!Number.isInteger(baseVertex) || baseVertex < -0x80000000 || baseVertex > 0x7fffffff) throw new RangeError('Invalid base vertex');
-      record(() => commands.words(Opcode.DRAW_INDEXED, [indices, instances, firstIndex, baseVertex >>> 0, firstInstance]));
+      record(() => commands.drawIndexed(indices, instances, firstIndex, baseVertex >>> 0, firstInstance));
     },
   };
 }
@@ -372,15 +374,15 @@ class RecordingCommandEncoder {
       ...debugCommands(this.commands, record),
       setPipeline: pipeline => {
         if (!this.device.computePipelines.has(pipeline)) throw new TypeError('Invalid compute pipeline');
-        record(() => this.commands.words(Opcode.SET_PIPELINE, [pipeline.handle]));
+        record(() => this.commands.setPipeline(pipeline.handle));
         this.uses.add(pipeline);
       },
-      setBindGroup: (index, group, offsets = []) => {
+      setBindGroup: (index, group, offsets = EMPTY_OFFSETS) => {
         if (!this.device.bindGroups.has(group)) throw new Error('Invalid bind group');
-        record(() => this.commands.words(Opcode.SET_BIND_GROUP, [index, group.handle, offsets.length, ...offsets]));
+        record(() => this.commands.setBindGroup(index, group.handle, offsets));
         this.uses.add(group);
       },
-      dispatchWorkgroups: (x, y = 1, z = 1) => record(() => this.commands.words(Opcode.DISPATCH, [x, y, z])),
+      dispatchWorkgroups: (x, y = 1, z = 1) => record(() => this.commands.dispatch(x, y, z)),
       dispatchWorkgroupsIndirect: (buffer, offset) => record(() => this.commands.dispatchIndirect(copyBuffer(this.device, buffer), offset)),
       end: () => {
         if (this.activePass !== pass) throw new Error('Compute pass has ended');
@@ -449,10 +451,10 @@ class RecordingCommandEncoder {
       ...debugCommands(this.commands, record),
       beginOcclusionQuery: notImplemented('GPURenderPassEncoder.beginOcclusionQuery'),
       endOcclusionQuery: notImplemented('GPURenderPassEncoder.endOcclusionQuery'),
-      setViewport: (x, y, width, height, minDepth, maxDepth) => record(() => this.commands.floats(Opcode.SET_VIEWPORT, [x, y, width, height, minDepth, maxDepth], 4)),
-      setScissorRect: (x, y, width, height) => record(() => this.commands.words(Opcode.SET_SCISSOR, [x, y, width, height])),
+      setViewport: (x, y, width, height, minDepth, maxDepth) => record(() => this.commands.setViewport(x, y, width, height, minDepth, maxDepth)),
+      setScissorRect: (x, y, width, height) => record(() => this.commands.setScissor(x, y, width, height)),
       setBlendConstant: color => record(() => this.commands.floats(Opcode.SET_BLEND_CONSTANT, Array.isArray(color) ? color : [color.r, color.g, color.b, color.a], 8)),
-      setStencilReference: reference => record(() => this.commands.words(Opcode.SET_STENCIL_REFERENCE, [reference])),
+      setStencilReference: reference => record(() => this.commands.setStencilReference(reference)),
       executeBundles: bundles => record(() => {
         if (bundles.some(bundle => bundle?.device !== this.device)) throw new Error('Invalid render bundle');
         this.commands.words(Opcode.EXECUTE_BUNDLES, [bundles.length, ...bundles.map(bundle => bundle.handle)]);
