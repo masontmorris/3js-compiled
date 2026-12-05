@@ -278,6 +278,23 @@ fn css_pixels((width, height): (u32, u32), scale: f32) -> (f64, (u32, u32)) {
     let css = |pixels: u32| ((f64::from(pixels) / ratio).round() as u32).max(1);
     (ratio, (css(width), css(height)))
 }
+/// The line that names the build and the window it runs: package version, entry as given, the pixel
+/// size, and the device pixel ratio and CSS size, or `headless` for the fixed headless size.
+fn host_line(
+    version: &str,
+    entry: &str,
+    (width, height): (u32, u32),
+    view: Option<(f64, (u32, u32))>,
+) -> String {
+    let mut line = format!("host version {version} entry {entry} pixels {width}x{height}");
+    match view {
+        Some((ratio, (css_width, css_height))) => {
+            line.push_str(&format!(" ratio {ratio} css {css_width}x{css_height}"));
+        }
+        None => line.push_str(" headless"),
+    }
+    line
+}
 /// CSS pixels per window coordinate, for a window of `pixel_density` pixels per coordinate at device pixel ratio
 /// `ratio`.
 fn css_scale(pixel_density: f32, ratio: f64) -> f64 {
@@ -463,6 +480,15 @@ fn headless(
     } else {
         (None, None)
     };
+    log(
+        log_file,
+        &host_line(
+            env!("CARGO_PKG_VERSION"),
+            &options.entry,
+            HEADLESS_SIZE,
+            None,
+        ),
+    )?;
     let page = Page {
         content_root: options.content_root.clone(),
         hash: options.hash.clone(),
@@ -732,6 +758,15 @@ fn run(
         .map(|hz| 1000.0 / hz);
     let interval = forced.unwrap_or_else(|| display_interval(&window));
     log(log_file, &format!("display interval {interval:.4} ms"))?;
+    log(
+        log_file,
+        &host_line(
+            env!("CARGO_PKG_VERSION"),
+            &options.entry,
+            size,
+            Some((ratio, css)),
+        ),
+    )?;
     game.set_display_interval(interval)?;
     game.set_vsync(options.vsync)?;
     if let Some(ms) = forced {
@@ -976,6 +1011,15 @@ fn run(
             size = (width, height);
             let (new_ratio, (css_width, css_height)) = css_size(&window);
             ratio = new_ratio;
+            log(
+                log_file,
+                &host_line(
+                    env!("CARGO_PKG_VERSION"),
+                    &options.entry,
+                    size,
+                    Some((ratio, (css_width, css_height))),
+                ),
+            )?;
             game.event(&json!({"type": "resize", "width": css_width, "height": css_height, "ratio": ratio}))?;
         }
         let generation = game.generation();
@@ -1078,6 +1122,23 @@ mod tests {
             css_scale(2.0, 2.0),
             1.0,
             "a window whose coordinates are points has a pixel density"
+        );
+    }
+
+    #[test]
+    fn a_host_line_names_the_build_the_entry_and_the_window() {
+        assert_eq!(
+            host_line(
+                "0.1.0",
+                "examples/input.js",
+                (1280, 720),
+                Some((1.25, (1024, 576)))
+            ),
+            "host version 0.1.0 entry examples/input.js pixels 1280x720 ratio 1.25 css 1024x576"
+        );
+        assert_eq!(
+            host_line("0.1.0", "examples/clear.js", (1280, 720), None),
+            "host version 0.1.0 entry examples/clear.js pixels 1280x720 headless"
         );
     }
 
