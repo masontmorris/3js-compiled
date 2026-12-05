@@ -35,12 +35,13 @@ globalThis.console = Object.fromEntries(["log", "info", "warn", "error", "debug"
   [level, (...args) => ops.op_log(args.map(arg => typeof arg === "string" ? arg : JSON.stringify(arg)).join(" "))]));
 // HTML's timers. Each frame begins with a turn of timer tasks, as a browser runs its tasks between renderings: each due
 // timer in order of deadline and then of setting, each with its promise jobs after it, until the frame is due. The game
-// thread starts a frame while the render thread still renders the one before, so the frame is due once the render
-// thread has caught up and the turn has had its share: 3.3 ms of timers a frame on average, or a display refresh if
-// that is shorter, about what Edge gives its tasks whatever the frame's own work costs. The frame is due no sooner than
-// the first display refresh after the frame before began, as a browser begins frames on its display's refresh. A turn
-// also ends a display refresh after it began, or at the frame's display refresh if that is later. While nothing is due
-// and the frame is not, the turn sleeps until the next timer falls due, so an interval shorter than a frame keeps its
+// thread starts a frame while the render thread still renders the one before, so a turn does not wait for the render
+// thread: it runs its share of the timers, then begins the frame's callbacks while the render thread draws. The frame
+// is due once the turn has had its share, 3.3 ms of timers a frame on average, or a display refresh if that is shorter,
+// about what Edge gives its tasks whatever the frame's own work costs. The frame is due no sooner than the first
+// display refresh after the frame before began, as a browser begins frames on its display's refresh. A turn also ends a
+// display refresh after it began, or at the frame's display refresh if that is later. While nothing is due and the
+// frame is not, the turn sleeps until the next timer falls due, so an interval shorter than a frame keeps its
 // schedule. The turn checks between timers, so it runs at least one due timer and holds the frame callbacks back by at
 // most the callback running when the frame falls due. A timer set from a timer task or its promise jobs is nested one
 // deeper, and one nested more than 5 deep waits at least 4 ms, as in HTML. Delays and ids convert as WebIDL's long
@@ -116,24 +117,26 @@ function schedule(callback, delay, args, repeat) {
 globalThis.setTimeout = (callback, delay, ...args) => schedule(callback, delay, args, false);
 globalThis.setInterval = (callback, delay, ...args) => schedule(callback, delay, args, true);
 globalThis.clearTimeout = globalThis.clearInterval = id => { timers.delete(id | 0); };
-// Runs due timers until `cap`, or once `shared` has passed and the frame is due, which is when the render thread has
-// caught up and `pacedAt`, the frame's display refresh, has come. With vsync off a turn does not wait for the render
-// thread, so the frame records while the render thread draws the one before; the idle wait before the handover still
-// does. A turn runs at least one due timer, and an idle wait
-// (`turn` false) none once the frame is due. While nothing is due and the frame is not, it sleeps until the next timer
-// falls due, the frame does, or `cap` comes, so a timer that falls due while the host waits for the frame runs then, as
-// a browser runs its tasks between renderings.
+// Runs due timers until `cap`, or once `shared` has passed and the frame is due. A turn records the frame while the
+// render thread draws the one before, so it does not wait for the render thread: the frame is due once `pacedAt`, its
+// display refresh, has come, whether the render thread is busy or has caught up. An idle wait (`turn` false), which
+// runs before the host hands the frame over, waits for the render thread instead, so at most one frame is in flight.
+// A turn runs at least one due timer, and an idle wait none once the render thread has caught up. While nothing is due
+// and the frame is not, it sleeps until the next timer falls due, the frame does, `cap` comes, or the render thread
+// catches up, so a timer that falls due while the host waits for the frame runs then, as a browser runs its tasks
+// between renderings.
 function runTimers(cap, shared, pacedAt, turn) {
   for (let ran = !turn; ;) {
     const now = performance.now();
-    const rendered = ops.op_frame_due();
-    const frameDue = (rendered || (turn && !globalThis.__vsync)) && now >= pacedAt;
+    const renderState = ops.op_render_state();
+    const waitRender = !turn && renderState === 1;
+    const frameDue = (renderState === 2 || (turn && renderState !== 0)) && now >= pacedAt;
     if (ran && (now >= cap || (now >= shared && frameDue))) return;
     const due = takeDue(now);
     if (!due) {
       if (frameDue || now >= cap) return;
       // A host with no render thread, as in the unit tests, does not wait.
-      if (!ops.op_wait(Math.min(nextDeadline(), cap, rendered ? pacedAt : Infinity), !rendered)) return;
+      if (!ops.op_wait(Math.min(nextDeadline(), cap, waitRender ? Infinity : pacedAt), waitRender)) return;
       continue;
     }
     ran = true;
@@ -212,8 +215,6 @@ globalThis.__displayInterval = 1000 / 60;
 // A frame interval in ms that the host forces for testing, as at 60 Hz on a faster display, or null: a frame is then
 // due no sooner than this long after the frame before began its callbacks.
 globalThis.__framePacing = null;
-// Whether the display paces frames, as with vsync on; the host sets it.
-globalThis.__vsync = true;
 let framesBegan = -Infinity;
 // When the next frame may begin: with a forced frame rate, that interval after the frame before began. Otherwise a
 // frame begins no sooner than the first display refresh after the frame before began, as a browser begins frames on its
