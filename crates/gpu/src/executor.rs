@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -322,6 +325,8 @@ pub struct Executor {
     /// The errors a command raises besides its result, by filter: wgpu's errors outside the
     /// executor's own error scopes, and the further errors WebGPU raises for the command.
     uncaptured: Arc<Mutex<Vec<(wgpu::ErrorFilter, String)>>>,
+    /// Whether `uncaptured` holds anything, so the replay loop locks its mutex only after an error.
+    uncaptured_ready: Arc<AtomicBool>,
     /// The stream's open error scopes, innermost last. They outlast a frame, as in WebGPU.
     scopes: Vec<ErrorScope>,
 }
@@ -443,11 +448,24 @@ fn usage<T>(table: &HashMap<u32, Option<T>>, handle: u32, destroyed: impl Fn(&T)
     }
 }
 
+/// Dynamic offsets a `SET_BIND_GROUP` keeps on the stack. WebGPU allows at most 12 in a layout.
+const STACKED_OFFSETS: usize = 16;
+
+/// Whether `opcode` can set the label of the handle it names, which a failed create then removes.
+fn creates(opcode: u16) -> bool {
+    matches!(
+        opcode,
+        1 | 4 | 7 | 9 | 10 | 11 | 12 | 13 | 31 | 36 | 49 | 54
+    )
+}
+
 fn report_uncaptured(
     device: &wgpu::Device,
     uncaptured: &Arc<Mutex<Vec<(wgpu::ErrorFilter, String)>>>,
+    ready: &Arc<AtomicBool>,
 ) {
     let errors = uncaptured.clone();
+    let ready = ready.clone();
     device.on_uncaptured_error(Arc::new(move |error| {
         let filter = match error {
             wgpu::Error::OutOfMemory { .. } => wgpu::ErrorFilter::OutOfMemory,
@@ -455,6 +473,7 @@ fn report_uncaptured(
             wgpu::Error::Internal { .. } => wgpu::ErrorFilter::Internal,
         };
         errors.lock().unwrap().push((filter, error.to_string()));
+        ready.store(true, Ordering::Release);
     }));
 }
 
@@ -475,7 +494,8 @@ impl Executor {
     /// can only produce error responses.
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
         let uncaptured = Arc::new(Mutex::new(Vec::new()));
-        report_uncaptured(&device, &uncaptured);
+        let uncaptured_ready = Arc::new(AtomicBool::new(false));
+        report_uncaptured(&device, &uncaptured, &uncaptured_ready);
         Self {
             device,
             queue,
@@ -521,6 +541,7 @@ impl Executor {
             trailed: false,
             surface_clear: SurfaceClear::Done,
             uncaptured,
+            uncaptured_ready,
             scopes: Vec::new(),
         }
     }
@@ -644,19 +665,34 @@ impl Executor {
             self.frame = stream.frame;
             for (command, record) in records.iter().enumerate() {
                 let subject = self.subject(record.opcode, record.payload);
-                let before = self.label(subject);
+                // Only the destroy commands drop a resource's label while they run, so only they
+                // need it saved before the command. Every other label lookup waits for an error.
+                let before = if matches!(record.opcode, 3 | 6 | 29 | 35) {
+                    self.label(subject)
+                } else {
+                    None
+                };
                 let result = if record.opcode == 26 && last && command + 1 == records.len() {
                     self.submit(record.payload, trailer.take())
                 } else {
                     self.execute(record.opcode, record.payload, deadline)
                 };
-                let uncaptured = std::mem::take(&mut *self.uncaptured.lock().unwrap());
+                let uncaptured = if self.uncaptured_ready.swap(false, Ordering::AcqRel) {
+                    std::mem::take(&mut *self.uncaptured.lock().unwrap())
+                } else {
+                    Vec::new()
+                };
                 let (response, error) = match result {
                     Ok(response) => (response, None),
                     Err(error) => (None, Some((wgpu::ErrorFilter::Validation, error))),
                 };
                 responses.extend(response);
-                let label = self.label(subject).or(before);
+                let failed = error.is_some() || !uncaptured.is_empty();
+                let label = if failed {
+                    self.label(subject).or(before)
+                } else {
+                    None
+                };
                 // A readback's errors reject its request. A map's reject its request and raise a
                 // validation error too, as `mapAsync()` does.
                 let request = (matches!(record.opcode, 27 | 28 | 56) && record.payload.len() >= 4)
@@ -683,8 +719,12 @@ impl Executor {
                         None => self.raise(&mut responses, command, label.clone(), filter, message),
                     }
                 }
-                // A create keeps its label for its error and drops it when the create left no resource.
-                if let Some(handle) = subject.filter(|handle| !self.handle_used(*handle)) {
+                // A create keeps its label for its error and drops it when the create left no
+                // resource. Only a create can leave a label without a resource, and only a failed
+                // command takes a label lookup at all.
+                if (failed || creates(record.opcode))
+                    && let Some(handle) = subject.filter(|handle| !self.handle_used(*handle))
+                {
                     self.labels.remove(&handle);
                 }
             }
@@ -738,6 +778,12 @@ impl Executor {
         }
         self.shown = None;
         Ok(responses)
+    }
+
+    /// Records an error that no scope captures, as an uncaptured error raises it.
+    fn push_uncaptured(&self, filter: wgpu::ErrorFilter, message: String) {
+        self.uncaptured.lock().unwrap().push((filter, message));
+        self.uncaptured_ready.store(true, Ordering::Release);
     }
 
     /// Raises an error as WebGPU does: the innermost open scope of its filter captures it and keeps
@@ -813,10 +859,10 @@ impl Executor {
                 let commands = encoder.finish();
                 if let Some(error) = pollster::block_on(scope.pop()) {
                     self.encoder_dropped(false);
-                    self.uncaptured.lock().unwrap().push((
+                    self.push_uncaptured(
                         wgpu::ErrorFilter::Validation,
                         "the command buffer is invalid due to a previous error".into(),
-                    ));
+                    );
                     return Err(error.to_string());
                 }
                 Some(commands)
@@ -1114,7 +1160,7 @@ impl Executor {
             trace: wgpu::Trace::Off,
         }))
         .map_err(|error| error.to_string())?;
-        report_uncaptured(&device, &self.uncaptured);
+        report_uncaptured(&device, &self.uncaptured, &self.uncaptured_ready);
         self.render_pass = None;
         self.compute_pass = None;
         self.computing = false;
@@ -1857,10 +1903,7 @@ impl Executor {
                     // As in WebGPU, a shader that fails to compile raises its error as well as
                     // its compilation message.
                     let message = format!("shader {label}: {error}");
-                    self.uncaptured
-                        .lock()
-                        .unwrap()
-                        .push((wgpu::ErrorFilter::Validation, message.clone()));
+                    self.push_uncaptured(wgpu::ErrorFilter::Validation, message.clone());
                     message
                 });
                 self.shaders
@@ -2210,12 +2253,8 @@ impl Executor {
             }
             15 if self.computing => {
                 size(payload, 4)?;
-                let pipeline = entry(
-                    &self.compute_pipelines,
-                    u32_at(payload, 0),
-                    "compute pipeline",
-                )?
-                .cloned();
+                let handle = u32_at(payload, 0);
+                let pipeline = entry(&self.compute_pipelines, handle, "compute pipeline")?;
                 let Some(pass) = self.compute_pass.as_mut() else {
                     return Ok(None);
                 };
@@ -2223,18 +2262,14 @@ impl Executor {
                     self.invalidate_pass(invalid("compute pipeline"));
                     return Ok(None);
                 };
-                pass.set_pipeline(&pipeline);
-                self.pipeline = Some(u32_at(payload, 0));
+                pass.set_pipeline(pipeline);
+                self.pipeline = Some(handle);
                 Ok(None)
             }
             15 => {
                 size(payload, 4)?;
-                let pipeline = entry(
-                    &self.render_pipelines,
-                    u32_at(payload, 0),
-                    "render pipeline",
-                )?
-                .cloned();
+                let handle = u32_at(payload, 0);
+                let pipeline = entry(&self.render_pipelines, handle, "render pipeline")?;
                 let Some(pass) = active(&mut self.render_pass, &self.ignored_pass)? else {
                     return Ok(None);
                 };
@@ -2242,8 +2277,8 @@ impl Executor {
                     self.invalidate_pass(invalid("render pipeline"));
                     return Ok(None);
                 };
-                pass.set_pipeline(&pipeline);
-                self.pipeline = Some(u32_at(payload, 0));
+                pass.set_pipeline(pipeline);
+                self.pipeline = Some(handle);
                 Ok(None)
             }
             16 => {
@@ -2253,17 +2288,26 @@ impl Executor {
                 {
                     return Err("invalid bind group command".into());
                 }
-                let group =
-                    entry(&self.bind_groups, u32_at(payload, 4), "bind group")?.map(|group| {
-                        let used = self.worst_use(&group.buffers, &group.textures);
-                        (group.raw.clone(), used)
-                    });
-                let offsets: Vec<_> = payload[12..]
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|value| u32::from_le_bytes(*value))
-                    .collect();
+                let group = entry(&self.bind_groups, u32_at(payload, 4), "bind group")?
+                    .map(|group| (group, self.worst_use(&group.buffers, &group.textures)));
+                let count = u32_at(payload, 8) as usize;
+                let mut stacked = [0u32; STACKED_OFFSETS];
+                let mut overflow: Vec<u32> = Vec::new();
+                let offsets: &[u32] = if count <= STACKED_OFFSETS {
+                    for (slot, value) in payload[12..].as_chunks::<4>().0.iter().enumerate() {
+                        stacked[slot] = u32::from_le_bytes(*value);
+                    }
+                    &stacked[..count]
+                } else {
+                    overflow.extend(
+                        payload[12..]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|value| u32::from_le_bytes(*value)),
+                    );
+                    &overflow
+                };
                 if self.computing {
                     if self.compute_pass.is_none() {
                         return Ok(None);
@@ -2287,9 +2331,9 @@ impl Executor {
                 }
                 let index = u32_at(payload, 0);
                 if let Some(pass) = &mut self.compute_pass {
-                    pass.set_bind_group(index, &group, &offsets);
+                    pass.set_bind_group(index, &group.raw, offsets);
                 } else if let Some(pass) = &mut self.render_pass {
-                    pass.set_bind_group(index, &group, &offsets);
+                    pass.set_bind_group(index, &group.raw, offsets);
                 }
                 Ok(None)
             }
@@ -2500,14 +2544,13 @@ impl Executor {
                         if self.shown.is_some() {
                             self.next = Some(self.transparent()?);
                         }
-                        let mut uncaptured = self.uncaptured.lock().unwrap();
                         if configured {
-                            uncaptured.push((wgpu::ErrorFilter::Validation, error.clone()));
+                            self.push_uncaptured(wgpu::ErrorFilter::Validation, error.clone());
                         }
-                        uncaptured.push((
+                        self.push_uncaptured(
                             wgpu::ErrorFilter::Validation,
                             format!("could not create a canvas texture of size {width}x{height}"),
-                        ));
+                        );
                         return Err(error);
                     }
                 };
