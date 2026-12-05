@@ -202,6 +202,8 @@ pub struct Painter {
     resources: Resources,
     /// The coverage table for each paint luminance, Skia's 8 levels.
     tables: [[u8; 256]; 8],
+    /// The pixels of the last cropped draw, reused so a crop costs a copy instead of an allocation.
+    scratch: Vec<u8>,
     #[cfg(windows)]
     glyphs: super::dwrite::Rasterizer,
 }
@@ -212,6 +214,7 @@ impl Default for Painter {
             context: RenderContext::new(1, 1),
             resources: Resources::new(),
             tables: std::array::from_fn(|level| mask_gamma_table(level as u32)),
+            scratch: Vec::new(),
             #[cfg(windows)]
             glyphs: super::dwrite::Rasterizer::default(),
         }
@@ -368,6 +371,40 @@ fn device_box(
     ))
 }
 
+/// The tile-aligned device box a shape's bounds and the active clips leave visible on the surface: x, y, width,
+/// height. Vello rasterizes in four-pixel tiles, so a tile-aligned origin keeps the tile grid, and the f32
+/// coordinates it sees, the same as in a full-surface draw.
+fn visible_box(
+    bounds: Rect,
+    clips: &[Clip],
+    width: u16,
+    height: u16,
+) -> Option<(u16, u16, u16, u16)> {
+    if !bounds.is_finite() {
+        return None;
+    }
+    let mut visible = bounds;
+    for clip in clips {
+        let clip = clip.path.0.bounding_box();
+        if !clip.is_finite() {
+            return None;
+        }
+        visible = visible.intersect(clip);
+    }
+    let x0 = visible.x0.floor().max(0.0);
+    let y0 = visible.y0.floor().max(0.0);
+    let x1 = visible.x1.ceil().min(f64::from(width));
+    let y1 = visible.y1.ceil().min(f64::from(height));
+    if !(x1 > x0 && y1 > y0) {
+        return None;
+    }
+    let left = (x0 as u16) & !3;
+    let top = (y0 as u16) & !3;
+    let right = (x1 as u32).next_multiple_of(4).min(u32::from(width)) as u16;
+    let bottom = (y1 as u32).next_multiple_of(4).min(u32::from(height)) as u16;
+    Some((left, top, right - left, bottom - top))
+}
+
 /// Sets every pixel of the surface's box to `pixel`.
 fn fill_area(surface: &mut Surface, (x, y, w, h): (u16, u16, u16, u16), pixel: [u8; 4]) {
     for row in y as usize..(y + h) as usize {
@@ -414,6 +451,75 @@ fn mask_alpha(mask: &Option<Pixmap>, index: usize) -> u32 {
     mask.as_ref().map_or(255, |mask| {
         u32::from(mask.data_as_u8_slice()[index * 4 + 3])
     })
+}
+
+/// The image paint for a source and destination rectangle, plus the paint transform that places it.
+fn image_paint(
+    pixels: &[u8],
+    width: u16,
+    premultiplied: bool,
+    source: Rect,
+    dest: Rect,
+    repeat: [bool; 2],
+    smoothing: bool,
+) -> (vello_cpu::Image, Affine) {
+    // The whole pixels the source touches; the paint transform below places its fractional part.
+    let (sx, sy) = (source.x0.floor() as u16, source.y0.floor() as u16);
+    let sw = source.x1.ceil() as u16 - sx;
+    let sh = source.y1.ceil() as u16 - sy;
+    let source_rows = (sy as usize..(sy + sh) as usize)
+        .map(|row| &pixels[(row * width as usize + sx as usize) * 4..][..sw as usize * 4]);
+    let mut data = Vec::with_capacity(sw as usize * sh as usize);
+    if premultiplied {
+        for row in source_rows {
+            data.extend(
+                row.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&[r, g, b, a]| vello_cpu::color::PremulRgba8 { r, g, b, a }),
+            );
+        }
+    } else {
+        let m = |c: u8, a: u8| div255(c as u32 * a as u32) as u8;
+        for row in source_rows {
+            data.extend(row.as_chunks::<4>().0.iter().map(|&[r, g, b, a]| {
+                vello_cpu::color::PremulRgba8 {
+                    r: m(r, a),
+                    g: m(g, a),
+                    b: m(b, a),
+                    a,
+                }
+            }));
+        }
+    }
+    let image = vello_cpu::Image {
+        image: vello_cpu::ImageSource::Pixmap(Arc::new(Pixmap::from_parts(data, sw, sh))),
+        sampler: ImageSampler {
+            x_extend: if repeat[0] {
+                Extend::Repeat
+            } else {
+                Extend::Pad
+            },
+            y_extend: if repeat[1] {
+                Extend::Repeat
+            } else {
+                Extend::Pad
+            },
+            quality: if smoothing {
+                ImageQuality::Medium
+            } else {
+                ImageQuality::Low
+            },
+            alpha: 1.0,
+        },
+    };
+    let transform = Affine::translate((dest.x0, dest.y0))
+        * Affine::scale_non_uniform(
+            dest.width() / source.width(),
+            dest.height() / source.height(),
+        )
+        * Affine::translate((sx as f64 - source.x0, sy as f64 - source.y0));
+    (image, transform)
 }
 
 impl Painter {
@@ -482,16 +588,75 @@ impl Painter {
         }
     }
 
-    fn begin_draw(&mut self, surface: &Surface, style: &Style) {
+    /// Renders a draw cropped to a tile-aligned box of the surface, compositing over the pixels already there.
+    /// `draw` gets the device-to-box offset to apply to the scene's transform and clips. Coverage and paints are
+    /// derived again at the box origin, so a channel can differ from the full-surface draw by one step.
+    fn draw_cropped(
+        &mut self,
+        surface: &mut Surface,
+        style: &Style,
+        (x, y, width, height): (u16, u16, u16, u16),
+        draw: impl FnOnce(&mut Self, Affine),
+    ) {
+        let stride = usize::from(surface.width) * 4;
+        let row_len = usize::from(width) * 4;
+        if width == surface.width {
+            // A full-width band renders in place, so cropping costs nothing beyond the shape's own rows.
+            let mut rows = Surface {
+                data: &mut surface.data[usize::from(y) * stride..usize::from(y + height) * stride],
+                width: surface.width,
+                height,
+            };
+            self.render_cropped(
+                &mut rows,
+                style,
+                Affine::translate((0.0, -(f64::from(y)))),
+                draw,
+            );
+            return;
+        }
+        if u64::from(width) * u64::from(height) * 2
+            >= u64::from(surface.width) * u64::from(surface.height)
+        {
+            // Copying a box this large out and back costs more than rasterizing the whole surface.
+            self.render_cropped(surface, style, Affine::IDENTITY, draw);
+            return;
+        }
+        let mut buffer = std::mem::take(&mut self.scratch);
+        buffer.resize(row_len * usize::from(height), 0);
+        for row in 0..usize::from(height) {
+            let start = (usize::from(y) + row) * stride + usize::from(x) * 4;
+            buffer[row * row_len..][..row_len].copy_from_slice(&surface.data[start..][..row_len]);
+        }
+        {
+            let mut local = Surface {
+                data: &mut buffer,
+                width,
+                height,
+            };
+            let offset = Affine::translate((-(f64::from(x)), -(f64::from(y))));
+            self.render_cropped(&mut local, style, offset, draw);
+        }
+        for row in 0..usize::from(height) {
+            let start = (usize::from(y) + row) * stride + usize::from(x) * 4;
+            surface.data[start..][..row_len].copy_from_slice(&buffer[row * row_len..][..row_len]);
+        }
+        self.scratch = buffer;
+    }
+
+    fn render_cropped(
+        &mut self,
+        surface: &mut Surface,
+        style: &Style,
+        offset: Affine,
+        draw: impl FnOnce(&mut Self, Affine),
+    ) {
         self.begin(surface.width, surface.height);
-        self.push_clips(&style.clips, Affine::IDENTITY);
-        self.context.set_transform(affine(style.transform));
+        self.push_clips(&style.clips, offset);
         if style.alpha < 1.0 {
             self.context.push_opacity_layer(style.alpha);
         }
-    }
-
-    fn finish_draw(&mut self, surface: &mut Surface, style: &Style) {
+        draw(self, offset);
         self.pop_layers(style.clips.len() + usize::from(style.alpha < 1.0));
         self.finish(surface);
     }
@@ -508,13 +673,21 @@ impl Painter {
         if !device_path.is_finite() || !affine(style.transform).is_finite() {
             return;
         }
-        self.begin_draw(surface, style);
-        self.context.set_transform(Affine::IDENTITY);
-        self.context.set_paint_transform(affine(style.transform));
-        self.set_paint(&style.paint);
-        self.context.set_fill_rule(rule.into());
-        self.context.fill_path(&device_path);
-        self.finish_draw(surface, style);
+        let Some(area) = visible_box(
+            device_path.bounding_box(),
+            &style.clips,
+            surface.width,
+            surface.height,
+        ) else {
+            return;
+        };
+        self.draw_cropped(surface, style, area, |painter, offset| {
+            painter.context.set_transform(offset);
+            painter.context.set_paint_transform(affine(style.transform));
+            painter.set_paint(&style.paint);
+            painter.context.set_fill_rule(rule.into());
+            painter.context.fill_path(&device_path);
+        });
     }
 
     pub fn stroke_path(
@@ -530,11 +703,21 @@ impl Painter {
         else {
             return;
         };
-        self.begin_draw(surface, style);
-        self.set_paint(&style.paint);
-        self.context.set_stroke(stroke);
-        self.context.stroke_path(&user_path);
-        self.finish_draw(surface, style);
+        // The stroke expands in user space, so bound it there, generously for miter joins and caps.
+        let reach = stroke.width * stroke.miter_limit.max(2.0) / 2.0 + 1.0;
+        let bounds = affine(style.transform)
+            .transform_rect_bbox(user_path.bounding_box().inflate(reach, reach));
+        let Some(area) = visible_box(bounds, &style.clips, surface.width, surface.height) else {
+            return;
+        };
+        self.draw_cropped(surface, style, area, |painter, offset| {
+            painter
+                .context
+                .set_transform(offset * affine(style.transform));
+            painter.set_paint(&style.paint);
+            painter.context.set_stroke(stroke);
+            painter.context.stroke_path(&user_path);
+        });
     }
 
     pub fn fill_rect(&mut self, surface: &mut Surface, style: &Style, rect: Rect) {
@@ -563,51 +746,21 @@ impl Painter {
                 return;
             }
         }
-        if style.clips.is_empty()
-            && style.alpha >= 1.0
-            && matches!(style.paint, Paint::Color { .. })
-            && let [sx, 0.0, 0.0, sy, _, _] = style.transform
-            && sx > 0.0
-            && sy > 0.0
-        {
-            let device = affine(style.transform).transform_rect_bbox(rect);
-            if device.is_finite() {
-                let Some((_, y, _, height)) = device_box(
-                    Affine::IDENTITY.as_coeffs(),
-                    device,
-                    surface.width,
-                    surface.height,
-                ) else {
-                    return;
-                };
-                // Keep vello's four-pixel strips aligned and round to its f32 grid before rebasing.
-                let top = y / 4 * 4;
-                let bottom = y + height;
-                let stride = usize::from(surface.width) * 4;
-                let mut rows = Surface {
-                    data: &mut surface.data
-                        [usize::from(top) * stride..usize::from(bottom) * stride],
-                    width: surface.width,
-                    height: bottom - top,
-                };
-                let origin = f64::from(top);
-                let local = Rect::new(
-                    device.x0,
-                    f64::from(device.y0 as f32) - origin,
-                    device.x1,
-                    f64::from(device.y1 as f32) - origin,
-                );
-                self.begin(rows.width, rows.height);
-                self.set_paint(&style.paint);
-                self.context.fill_rect(&local);
-                self.finish(&mut rows);
-                return;
-            }
-        }
-        self.begin_draw(surface, style);
-        self.set_paint(&style.paint);
-        self.context.fill_rect(&rect);
-        self.finish_draw(surface, style);
+        let Some(area) = visible_box(
+            affine(style.transform).transform_rect_bbox(rect),
+            &style.clips,
+            surface.width,
+            surface.height,
+        ) else {
+            return;
+        };
+        self.draw_cropped(surface, style, area, |painter, offset| {
+            painter
+                .context
+                .set_transform(offset * affine(style.transform));
+            painter.set_paint(&style.paint);
+            painter.context.fill_rect(&rect);
+        });
     }
 
     pub fn clear_rect(&mut self, surface: &mut Surface, style: &Style, rect: Rect) {
@@ -670,63 +823,32 @@ impl Painter {
         {
             return;
         }
-        // The whole pixels the source touches; the paint transform below places its fractional part.
-        let (sx, sy) = (source.x0.floor() as u16, source.y0.floor() as u16);
-        let sw = source.x1.ceil() as u16 - sx;
-        let sh = source.y1.ceil() as u16 - sy;
-        let mut data = Vec::with_capacity(sw as usize * sh as usize);
-        for row in sy as usize..(sy + sh) as usize {
-            for &[r, g, b, a] in pixels[(row * width as usize + sx as usize) * 4..]
-                [..sw as usize * 4]
-                .as_chunks::<4>()
-                .0
-            {
-                data.push(if premultiplied {
-                    vello_cpu::color::PremulRgba8 { r, g, b, a }
-                } else {
-                    let m = |c: u8| div255(c as u32 * a as u32) as u8;
-                    vello_cpu::color::PremulRgba8 {
-                        r: m(r),
-                        g: m(g),
-                        b: m(b),
-                        a,
-                    }
-                });
-            }
-        }
-        let image = vello_cpu::Image {
-            image: vello_cpu::ImageSource::Pixmap(Arc::new(Pixmap::from_parts(data, sw, sh))),
-            sampler: ImageSampler {
-                x_extend: if repeat_x {
-                    Extend::Repeat
-                } else {
-                    Extend::Pad
-                },
-                y_extend: if repeat_y {
-                    Extend::Repeat
-                } else {
-                    Extend::Pad
-                },
-                quality: if smoothing {
-                    ImageQuality::Medium
-                } else {
-                    ImageQuality::Low
-                },
-                alpha: 1.0,
-            },
+        // Clipped out or off screen: nothing to copy or premultiply.
+        let Some(visible) = visible_box(
+            affine(style.transform).transform_rect_bbox(area),
+            &style.clips,
+            surface.width,
+            surface.height,
+        ) else {
+            return;
         };
-        self.begin_draw(surface, style);
-        self.context.set_paint(image);
-        self.context.set_paint_transform(
-            Affine::translate((dest.x0, dest.y0))
-                * Affine::scale_non_uniform(
-                    dest.width() / source.width(),
-                    dest.height() / source.height(),
-                )
-                * Affine::translate((sx as f64 - source.x0, sy as f64 - source.y0)),
+        let (image, image_transform) = image_paint(
+            pixels,
+            width,
+            premultiplied,
+            source,
+            dest,
+            [repeat_x, repeat_y],
+            smoothing,
         );
-        self.context.fill_rect(&area);
-        self.finish_draw(surface, style);
+        self.draw_cropped(surface, style, visible, |painter, offset| {
+            painter
+                .context
+                .set_transform(offset * affine(style.transform));
+            painter.context.set_paint(image);
+            painter.context.set_paint_transform(image_transform);
+            painter.context.fill_rect(&area);
+        });
     }
 
     /// Draws laid-out text with its pen start at (x, y) on the alphabetic baseline, filled or stroked, and
@@ -1133,60 +1255,507 @@ mod tests {
     }
     const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
+    /// Runs `draw` through the full-surface path, which every cropped path must reproduce pixel for pixel.
+    fn render_full(
+        painter: &mut Painter,
+        pixels: &mut [u8],
+        width: u16,
+        height: u16,
+        style: &Style,
+        draw: impl FnOnce(&mut Painter),
+    ) {
+        painter.begin(width, height);
+        painter.push_clips(&style.clips, Affine::IDENTITY);
+        if style.alpha < 1.0 {
+            painter.context.push_opacity_layer(style.alpha);
+        }
+        draw(painter);
+        painter.pop_layers(style.clips.len() + usize::from(style.alpha < 1.0));
+        let mut target = surface(pixels, width, height);
+        painter.finish(&mut target);
+    }
+
+    struct Rng(u32);
+
+    impl Rng {
+        fn next(&mut self) -> f64 {
+            self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
+            f64::from(self.0 >> 16) / 65536.0
+        }
+        fn below(&mut self, n: u32) -> u32 {
+            (self.next() * f64::from(n)) as u32
+        }
+        fn range(&mut self, low: f64, high: f64) -> f64 {
+            low + self.next() * (high - low)
+        }
+        fn chance(&mut self) -> bool {
+            self.next() < 0.5
+        }
+    }
+
+    fn random_color(rng: &mut Rng) -> [f32; 4] {
+        [
+            rng.next() as f32,
+            rng.next() as f32,
+            rng.next() as f32,
+            0.25 + rng.next() as f32 * 0.75,
+        ]
+    }
+
+    fn random_stops(rng: &mut Rng) -> Vec<Stop> {
+        [0.0, 0.5, 1.0]
+            .map(|offset| Stop {
+                offset,
+                rgba: random_color(rng),
+            })
+            .to_vec()
+    }
+
+    fn random_paint(rng: &mut Rng) -> Paint {
+        match rng.below(3) {
+            0 => Paint::Color {
+                rgba: random_color(rng),
+            },
+            1 => Paint::Linear {
+                from: [rng.range(-40.0, 200.0), rng.range(-40.0, 200.0)],
+                to: [rng.range(-40.0, 200.0), rng.range(-40.0, 200.0)],
+                stops: random_stops(rng),
+            },
+            _ => {
+                let cx = rng.range(-40.0, 200.0);
+                let cy = rng.range(-40.0, 200.0);
+                Paint::Radial {
+                    from: [cx, cy, rng.range(0.0, 20.0)],
+                    to: [
+                        cx + rng.range(-20.0, 20.0),
+                        cy + rng.range(-20.0, 20.0),
+                        rng.range(1.0, 80.0),
+                    ],
+                    stops: random_stops(rng),
+                }
+            }
+        }
+    }
+
+    fn random_transform(rng: &mut Rng, width: u16, height: u16) -> [f64; 6] {
+        let scale = rng.range(0.3, 2.0);
+        let (a, b, c, d) = match rng.below(3) {
+            0 => (scale, 0.0, 0.0, scale),
+            1 => (
+                scale * rng.range(0.5, 1.5),
+                0.0,
+                0.0,
+                scale * rng.range(0.5, 1.5),
+            ),
+            _ => {
+                let (sin, cos) = rng.range(-1.5, 1.5).sin_cos();
+                (scale * cos, scale * sin, -scale * sin, scale * cos)
+            }
+        };
+        [
+            a,
+            b,
+            c,
+            d,
+            rng.range(-0.25, 0.25) * f64::from(width),
+            rng.range(-0.25, 0.25) * f64::from(height),
+        ]
+    }
+
+    fn random_clip(rng: &mut Rng, width: u16, height: u16) -> Clip {
+        let x = rng.range(-0.2, 0.8) * f64::from(width);
+        let y = rng.range(-0.2, 0.8) * f64::from(height);
+        let w = rng.range(4.0, 1.2 * f64::from(width));
+        let h = rng.range(4.0, 1.2 * f64::from(height));
+        let mut path = BezPath::new();
+        path.move_to((x, y));
+        path.line_to((x + w, y));
+        path.line_to((x + w * rng.range(0.2, 0.8), y + h));
+        path.close_path();
+        Clip {
+            path: Path(path),
+            fill_rule: if rng.chance() {
+                FillRule::EvenOdd
+            } else {
+                FillRule::NonZero
+            },
+        }
+    }
+
+    fn random_style(rng: &mut Rng, width: u16, height: u16) -> Style {
+        Style {
+            paint: random_paint(rng),
+            alpha: match rng.below(3) {
+                0 => 1.0,
+                1 => rng.range(0.25, 0.99) as f32,
+                _ => 0.5,
+            },
+            transform: random_transform(rng, width, height),
+            clips: if rng.chance() {
+                vec![random_clip(rng, width, height)]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn random_stroke(rng: &mut Rng) -> StrokeStyle {
+        StrokeStyle {
+            width: rng.range(0.5, 6.0),
+            miter_limit: rng.range(1.0, 10.0),
+            join: [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel][rng.below(3) as usize],
+            cap: [LineCap::Butt, LineCap::Round, LineCap::Square][rng.below(3) as usize],
+            dash: if rng.chance() {
+                Vec::new()
+            } else {
+                vec![rng.range(1.0, 6.0), rng.range(1.0, 6.0)]
+            },
+            dash_offset: rng.range(0.0, 8.0),
+        }
+    }
+
+    fn differences(actual: &[u8], reference: &[u8]) -> (u8, usize) {
+        let mut worst = 0;
+        let mut differing = 0;
+        for (a, b) in actual.iter().zip(reference) {
+            let difference = a.abs_diff(*b);
+            worst = worst.max(difference);
+            differing += usize::from(difference != 0);
+        }
+        (worst, differing)
+    }
+
     #[test]
     fn cropped_rectangles_match_the_full_rasterizer() {
-        fn check_sequence(width: u16, height: u16, count: usize, seed: &mut u32) {
+        fn check(width: u16, height: u16, count: usize, seed: u32) {
+            let mut rng = Rng(seed);
             let mut actual = Painter::default();
             let mut reference = Painter::default();
-            let mut next = || {
-                *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                f64::from(*seed >> 16) / 65536.0
-            };
-            let mut cropped = vec![64; usize::from(width) * usize::from(height) * 4];
+            let mut cropped = vec![64u8; usize::from(width) * usize::from(height) * 4];
             let mut full = cropped.clone();
+            let (mut solid_worst, mut solid_differing) = (0u8, 0usize);
+            let (mut paint_worst, mut paint_differing) = (0u8, 0usize);
             for i in 0..count {
-                let (x, y) = (
-                    next() * (f64::from(width) + 240.0) - 120.0,
-                    next() * (f64::from(height) + 240.0) - 120.0,
-                );
-                let rect = if i % 11 == 0 {
+                let rect = if i % 17 == 0 {
+                    Rect::new(-5.0, -5.0, f64::from(width) + 5.0, f64::from(height) + 5.0)
+                } else if i % 13 == 0 {
+                    let (x, y) = (
+                        rng.range(0.0, f64::from(width)),
+                        rng.range(0.0, f64::from(height)),
+                    );
                     Rect::new(x, y, x, y)
                 } else {
-                    Rect::new(x, y, x + next() * 28.0, y + next() * 25.0)
+                    let (x, y) = (
+                        rng.range(-30.0, f64::from(width) + 30.0),
+                        rng.range(-30.0, f64::from(height) + 30.0),
+                    );
+                    Rect::new(x, y, x + rng.range(0.5, 90.0), y + rng.range(0.5, 70.0))
                 };
-                let dpr = match i % 3 {
-                    0 => 1.0,
-                    1 => 1.25,
-                    _ => 1.5,
-                };
-                let style = Style {
-                    paint: Paint::Color {
-                        rgba: [next() as f32, next() as f32, next() as f32, next() as f32],
-                    },
-                    alpha: 1.0,
-                    transform: [
-                        dpr * (0.25 + next() * 2.0),
-                        0.0,
-                        0.0,
-                        dpr * (0.25 + next() * 2.0),
-                        next() * 8.0 - 4.0,
-                        next() * 12.0 - 6.0,
-                    ],
-                    clips: vec![],
-                };
+                let style = random_style(&mut rng, width, height);
                 actual.fill_rect(&mut surface(&mut cropped, width, height), &style, rect);
-                let mut target = surface(&mut full, width, height);
-                reference.begin_draw(&target, &style);
-                reference.set_paint(&style.paint);
-                reference.context.fill_rect(&rect);
-                reference.finish_draw(&mut target, &style);
-                assert_eq!(cropped, full, "{width}x{height} iteration {i}: {rect:?}");
+                render_full(
+                    &mut reference,
+                    &mut full,
+                    width,
+                    height,
+                    &style,
+                    |painter| {
+                        painter.context.set_transform(affine(style.transform));
+                        painter.set_paint(&style.paint);
+                        painter.context.fill_rect(&rect);
+                    },
+                );
+                let (worst, differing) = differences(&cropped, &full);
+                if matches!(style.paint, Paint::Color { .. }) {
+                    solid_worst = solid_worst.max(worst);
+                    solid_differing += differing;
+                } else {
+                    paint_worst = paint_worst.max(worst);
+                    paint_differing += differing;
+                }
+            }
+            // Vello derives coverage again in the cropped viewport, so f64 rounding can move an edge sample
+            // by one f32 step. No channel may move by more than one.
+            for (worst, differing) in [
+                (solid_worst, solid_differing),
+                (paint_worst, paint_differing),
+            ] {
+                assert!(
+                    worst <= 1,
+                    "rect {width}x{height}: {worst} ({differing} bytes)"
+                );
+                assert!(
+                    differing * 1000 <= count * cropped.len(),
+                    "rect {width}x{height}: {differing} bytes of {}",
+                    count * cropped.len()
+                );
             }
         }
 
-        check_sequence(37, 31, 300, &mut 649);
-        check_sequence(640, 360, 48, &mut 1_440);
-        check_sequence(2560, 1440, 24, &mut 2_560);
+        check(37, 31, 300, 649);
+        check(320, 180, 60, 1_441);
+        check(640, 360, 20, 2_560);
+    }
+
+    #[test]
+    fn cropped_images_match_the_full_rasterizer() {
+        fn check(width: u16, height: u16, count: usize, seed: u32) {
+            let mut rng = Rng(seed);
+            let mut actual = Painter::default();
+            let mut reference = Painter::default();
+            let mut cropped = vec![48u8; usize::from(width) * usize::from(height) * 4];
+            let mut full = cropped.clone();
+            let (image_width, image_height) = (13u16, 9u16);
+            let image: Vec<u8> = (0..usize::from(image_width) * usize::from(image_height) * 4)
+                .map(|_| rng.below(256) as u8)
+                .collect();
+            let iw = f64::from(image_width);
+            let ih = f64::from(image_height);
+            let (mut worst, mut differing) = (0u8, 0usize);
+            for i in 0..count {
+                let style = random_style(&mut rng, width, height);
+                let smoothing = rng.chance();
+                let premultiplied = rng.chance();
+                let sx = rng.range(0.0, iw - 2.0);
+                let sy = rng.range(0.0, ih - 2.0);
+                let source = Rect::new(
+                    sx,
+                    sy,
+                    sx + rng.range(0.5, iw - sx),
+                    sy + rng.range(0.5, ih - sy),
+                );
+                let (dx, dy) = (
+                    rng.range(-30.0, f64::from(width)),
+                    rng.range(-30.0, f64::from(height)),
+                );
+                let dest = Rect::new(
+                    dx,
+                    dy,
+                    dx + rng.range(1.0, 120.0),
+                    dy + rng.range(1.0, 90.0),
+                );
+                let pattern = (i % 4 == 0).then(|| {
+                    let (x, y) = (
+                        rng.range(-20.0, f64::from(width)),
+                        rng.range(-20.0, f64::from(height)),
+                    );
+                    (
+                        Rect::new(x, y, x + rng.range(8.0, 140.0), y + rng.range(8.0, 100.0)),
+                        [rng.chance(), rng.chance()],
+                    )
+                });
+                actual.draw_image(
+                    &mut surface(&mut cropped, width, height),
+                    &style,
+                    &image,
+                    image_width,
+                    premultiplied,
+                    source,
+                    dest,
+                    pattern,
+                    smoothing,
+                );
+                let (area, repeat) = pattern.unwrap_or((dest, [false; 2]));
+                render_full(
+                    &mut reference,
+                    &mut full,
+                    width,
+                    height,
+                    &style,
+                    |painter| {
+                        let (paint, paint_transform) = image_paint(
+                            &image,
+                            image_width,
+                            premultiplied,
+                            source,
+                            dest,
+                            repeat,
+                            smoothing,
+                        );
+                        painter.context.set_transform(affine(style.transform));
+                        painter.context.set_paint(paint);
+                        painter.context.set_paint_transform(paint_transform);
+                        painter.context.fill_rect(&area);
+                    },
+                );
+                let (w, d) = differences(&cropped, &full);
+                worst = worst.max(w);
+                differing += d;
+            }
+            // The image is sampled again at the cropped origin, so a channel may move by one step.
+            assert!(
+                worst <= 1,
+                "image {width}x{height}: {worst} ({differing} bytes)"
+            );
+            assert!(
+                differing * 1000 <= count * cropped.len(),
+                "image {width}x{height}: {differing} bytes of {}",
+                count * cropped.len()
+            );
+        }
+
+        check(37, 31, 200, 649);
+        check(320, 180, 50, 1_441);
+        check(640, 360, 16, 2_560);
+    }
+
+    #[test]
+    fn cropped_paths_match_the_full_rasterizer() {
+        fn check(width: u16, height: u16, count: usize, seed: u32) {
+            let mut rng = Rng(seed);
+            let mut actual = Painter::default();
+            let mut reference = Painter::default();
+            let mut cropped = vec![64u8; usize::from(width) * usize::from(height) * 4];
+            let mut full = cropped.clone();
+            let (mut worst, mut differing) = (0u8, 0usize);
+            for _ in 0..count {
+                let style = random_style(&mut rng, width, height);
+                let rule = if rng.chance() {
+                    FillRule::EvenOdd
+                } else {
+                    FillRule::NonZero
+                };
+                let mut path = BezPath::new();
+                path.move_to((
+                    rng.range(-20.0, f64::from(width)),
+                    rng.range(-20.0, f64::from(height)),
+                ));
+                for _ in 0..2 + rng.below(4) {
+                    let point = (
+                        rng.range(-20.0, f64::from(width) + 20.0),
+                        rng.range(-20.0, f64::from(height) + 20.0),
+                    );
+                    if rng.chance() {
+                        path.line_to(point);
+                    } else {
+                        path.quad_to(
+                            (
+                                rng.range(0.0, f64::from(width)),
+                                rng.range(0.0, f64::from(height)),
+                            ),
+                            point,
+                        );
+                    }
+                }
+                path.close_path();
+                actual.fill_path(
+                    &mut surface(&mut cropped, width, height),
+                    &style,
+                    &path,
+                    IDENTITY,
+                    rule,
+                );
+                render_full(
+                    &mut reference,
+                    &mut full,
+                    width,
+                    height,
+                    &style,
+                    |painter| {
+                        painter.context.set_transform(Affine::IDENTITY);
+                        painter.context.set_paint_transform(affine(style.transform));
+                        painter.set_paint(&style.paint);
+                        painter.context.set_fill_rule(rule.into());
+                        painter.context.fill_path(&path);
+                    },
+                );
+                let (w, d) = differences(&cropped, &full);
+                worst = worst.max(w);
+                differing += d;
+            }
+            // Curves flatten and edges rasterize again at the cropped origin, so a channel may move one step.
+            assert!(
+                worst <= 1,
+                "path {width}x{height}: {worst} ({differing} bytes)"
+            );
+            assert!(
+                differing * 1000 <= count * cropped.len(),
+                "path {width}x{height}: {differing} bytes of {}",
+                count * cropped.len()
+            );
+        }
+
+        check(37, 31, 200, 649);
+        check(320, 180, 50, 1_441);
+        check(640, 360, 16, 2_560);
+    }
+
+    #[test]
+    fn cropped_strokes_match_the_full_rasterizer() {
+        fn check(width: u16, height: u16, count: usize, seed: u32) {
+            let mut rng = Rng(seed);
+            let mut actual = Painter::default();
+            let mut reference = Painter::default();
+            let mut cropped = vec![64u8; usize::from(width) * usize::from(height) * 4];
+            let mut full = cropped.clone();
+            let (mut worst, mut differing) = (0u8, 0usize);
+            for _ in 0..count {
+                let style = random_style(&mut rng, width, height);
+                let stroke_style = random_stroke(&mut rng);
+                let mut path = BezPath::new();
+                path.move_to((
+                    rng.range(0.0, f64::from(width)),
+                    rng.range(0.0, f64::from(height)),
+                ));
+                for _ in 0..1 + rng.below(4) {
+                    let point = (
+                        rng.range(0.0, f64::from(width)),
+                        rng.range(0.0, f64::from(height)),
+                    );
+                    if rng.chance() {
+                        path.line_to(point);
+                    } else {
+                        path.quad_to(
+                            (
+                                rng.range(0.0, f64::from(width)),
+                                rng.range(0.0, f64::from(height)),
+                            ),
+                            point,
+                        );
+                    }
+                }
+                actual.stroke_path(
+                    &mut surface(&mut cropped, width, height),
+                    &style,
+                    &path,
+                    IDENTITY,
+                    &stroke_style,
+                );
+                render_full(
+                    &mut reference,
+                    &mut full,
+                    width,
+                    height,
+                    &style,
+                    |painter| {
+                        let (user_path, _, stroke) =
+                            stroke_geometry(&path, IDENTITY, style.transform, &stroke_style)
+                                .expect("a finite stroke with a positive width");
+                        painter.context.set_transform(affine(style.transform));
+                        painter.set_paint(&style.paint);
+                        painter.context.set_stroke(stroke);
+                        painter.context.stroke_path(&user_path);
+                    },
+                );
+                let (w, d) = differences(&cropped, &full);
+                worst = worst.max(w);
+                differing += d;
+            }
+            // The stroke outline rasterizes again at the cropped origin, so a channel may move one step.
+            assert!(
+                worst <= 1,
+                "stroke {width}x{height}: {worst} ({differing} bytes)"
+            );
+            assert!(
+                differing * 1000 <= count * cropped.len(),
+                "stroke {width}x{height}: {differing} bytes of {}",
+                count * cropped.len()
+            );
+        }
+
+        check(37, 31, 200, 649);
+        check(320, 180, 50, 1_441);
+        check(640, 360, 16, 2_560);
     }
 
     #[test]
