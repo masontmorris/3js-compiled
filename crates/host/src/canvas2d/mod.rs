@@ -12,15 +12,211 @@ use deno_core::{OpState, op2};
 use deno_error::JsErrorBox;
 use paint::{FillRule, Painter, Path, StrokeStyle, Style, Surface};
 use serde::{Deserialize, Serialize};
-use text::FontSpec;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use text::{FontMetrics, FontSpec, Layout};
 use vello_cpu::kurbo::{Point, Rect};
 
 pub use fonts::Fonts;
 
-#[derive(Default)]
+/// How many texts the host keeps shaped.
+const SHAPED_TEXTS: usize = 512;
+
+/// The font and text a shaped layout belongs to. Its floats hash by their bits, with both zeros as one.
+#[derive(Clone)]
+struct TextKey(FontSpec, String);
+
+fn float_bits(value: f32) -> u32 {
+    if value == 0.0 { 0 } else { value.to_bits() }
+}
+
+impl PartialEq for TextKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0 && self.1 == other.1
+    }
+}
+
+impl Eq for TextKey {}
+
+impl Hash for TextKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let FontSpec {
+            families,
+            size,
+            weight,
+            italic,
+        } = &self.0;
+        float_bits(*size).hash(state);
+        float_bits(*weight).hash(state);
+        italic.hash(state);
+        for family in families {
+            std::mem::discriminant(family).hash(state);
+            match family {
+                text::Family::Face(face) => {
+                    face.id.hash(state);
+                    for bound in &face.weight {
+                        float_bits(*bound).hash(state);
+                    }
+                    face.ranges.hash(state);
+                }
+                text::Family::System(name) | text::Family::Generic(name) => name.hash(state),
+            }
+        }
+        self.1.hash(state);
+    }
+}
+
+/// One text shaped in one font, for every draw and measurement of it until a font loads.
+#[derive(Clone)]
+struct Shaped {
+    layout: Arc<Layout>,
+    /// The first font's metrics, with none when no font draws the text.
+    metrics: Option<FontMetrics>,
+    size: f32,
+}
+
 pub struct Canvas2d {
     fonts: Fonts,
     painter: Painter,
+    shaped_texts: Lru<TextKey, Shaped>,
+}
+
+/// `layout` of `text` in `font`, shaped now unless it is in `shaped_texts`.
+fn shaped(
+    fonts: &mut Fonts,
+    shaped_texts: &mut Lru<TextKey, Shaped>,
+    font: FontSpec,
+    text: String,
+) -> Shaped {
+    let key = TextKey(font, text);
+    if let Some(shaped) = shaped_texts.get(&key) {
+        return shaped.clone();
+    }
+    let TextKey(font, text) = key;
+    let size = text::used_size(font.size);
+    let mut chain = text::chain(fonts, &font);
+    let metrics = chain
+        .primary()
+        .map(|primary| text::font_metrics(fonts, primary, size));
+    let shaped = Shaped {
+        layout: Arc::new(text::layout(fonts, &mut chain, &text, size)),
+        metrics,
+        size,
+    };
+    shaped_texts.insert(TextKey(font, text), shaped.clone());
+    shaped
+}
+
+/// A bounded cache of the least recently used entries, in slots a fixed array holds.
+struct Lru<K, V> {
+    capacity: usize,
+    index: HashMap<K, usize>,
+    /// Each slot holds its entry and its neighbours in the recency list, or, while unused, the next unused slot.
+    slots: Vec<Slot<K, V>>,
+    unused: usize,
+    least_recent: usize,
+    most_recent: usize,
+}
+
+struct Slot<K, V> {
+    entry: Option<(K, V)>,
+    previous: usize,
+    next: usize,
+}
+
+const NO_SLOT: usize = usize::MAX;
+
+impl<K: Hash + Eq + Clone, V> Lru<K, V> {
+    fn with_capacity(capacity: usize) -> Self {
+        let slots = (0..capacity)
+            .map(|slot| Slot {
+                entry: None,
+                previous: NO_SLOT,
+                next: if slot + 1 < capacity {
+                    slot + 1
+                } else {
+                    NO_SLOT
+                },
+            })
+            .collect();
+        Self {
+            capacity,
+            index: HashMap::with_capacity(capacity),
+            slots,
+            unused: if capacity > 0 { 0 } else { NO_SLOT },
+            least_recent: NO_SLOT,
+            most_recent: NO_SLOT,
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        let slot = *self.index.get(key)?;
+        self.unlink(slot);
+        self.link_as_most_recent(slot);
+        self.slots[slot].entry.as_ref().map(|(_, value)| value)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        let slot = if self.unused != NO_SLOT {
+            let slot = self.unused;
+            self.unused = self.slots[slot].next;
+            slot
+        } else {
+            // The least recent entry's slot, which leaves the list with its key.
+            let slot = self.least_recent;
+            self.unlink(slot);
+            if let Some((old, _)) = self.slots[slot].entry.take() {
+                self.index.remove(&old);
+            }
+            slot
+        };
+        self.slots[slot].entry = Some((key.clone(), value));
+        self.index.insert(key, slot);
+        self.link_as_most_recent(slot);
+    }
+
+    fn clear(&mut self) {
+        *self = Self::with_capacity(self.capacity);
+    }
+
+    /// Takes `slot` out of the recency list.
+    fn unlink(&mut self, slot: usize) {
+        let (previous, next) = (self.slots[slot].previous, self.slots[slot].next);
+        if next != NO_SLOT {
+            self.slots[next].previous = previous;
+        } else {
+            self.least_recent = previous;
+        }
+        if previous != NO_SLOT {
+            self.slots[previous].next = next;
+        } else {
+            self.most_recent = next;
+        }
+    }
+
+    /// Puts `slot` at the most recent end of the list.
+    fn link_as_most_recent(&mut self, slot: usize) {
+        let most_recent = self.most_recent;
+        self.slots[slot].previous = NO_SLOT;
+        self.slots[slot].next = most_recent;
+        if most_recent != NO_SLOT {
+            self.slots[most_recent].previous = slot;
+        } else {
+            self.least_recent = slot;
+        }
+        self.most_recent = slot;
+    }
+}
+
+impl Default for Canvas2d {
+    fn default() -> Self {
+        Self {
+            fonts: Fonts::default(),
+            painter: Painter::default(),
+            shaped_texts: Lru::with_capacity(SHAPED_TEXTS),
+        }
+    }
 }
 
 fn surface(data: &mut [u8], width: u32, height: u32) -> Result<Surface<'_>, JsErrorBox> {
@@ -44,8 +240,10 @@ fn surface(data: &mut [u8], width: u32, height: u32) -> Result<Surface<'_>, JsEr
 /// Loads a TrueType, OpenType, WOFF or WOFF2 font for `FontFace` and returns its face ID.
 #[op2(fast)]
 fn op_canvas2d_font_load(state: &mut OpState, #[buffer] bytes: &[u8]) -> Result<u32, JsErrorBox> {
-    state
-        .borrow_mut::<Canvas2d>()
+    let canvas = &mut *state.borrow_mut::<Canvas2d>();
+    // A new face can draw a text that an older face drew, so no shaped text outlives it.
+    canvas.shaped_texts.clear();
+    canvas
         .fonts
         .load(bytes)
         .map_err(|error| JsErrorBox::generic(format!("{error:#}")))
@@ -265,25 +463,31 @@ fn op_canvas2d_text(
     #[serde] draw: TextDraw,
 ) -> Result<(), JsErrorBox> {
     let mut surface = surface(pixels, width, height)?;
-    let Canvas2d { fonts, painter } = state.borrow_mut::<Canvas2d>();
-    let mut chain = text::chain(fonts, &draw.font);
-    let Some(primary) = chain.primary().cloned() else {
+    let Canvas2d {
+        fonts,
+        painter,
+        shaped_texts,
+    } = state.borrow_mut::<Canvas2d>();
+    let shaped = shaped(fonts, shaped_texts, draw.font, draw.text);
+    let Shaped {
+        layout,
+        metrics: Some(metrics),
+        size,
+    } = &shaped
+    else {
         return Ok(());
     };
-    let size = text::used_size(draw.font.size);
-    let layout = text::layout(fonts, &mut chain, &draw.text, size);
-    let metrics = text::font_metrics(fonts, &primary, size);
     let x_scale = match draw.max_width {
         Some(max) if layout.width > max && layout.width > 0.0 => max.max(0.0) / layout.width,
         _ => 1.0,
     };
     let x = draw.x - align_offset(&draw.align, layout.width * x_scale);
-    let y = draw.y + text::baseline_shift(&metrics, &draw.baseline);
+    let y = draw.y + text::baseline_shift(metrics, &draw.baseline);
     painter.draw_text(
         &mut surface,
         fonts,
-        &layout,
-        size,
+        layout,
+        *size,
         (x, y),
         x_scale,
         &draw.style,
@@ -328,30 +532,44 @@ pub struct Metrics {
     ideographic_baseline: f64,
 }
 
-fn measure(fonts: &mut Fonts, measure: &Measure) -> Metrics {
-    let mut chain = text::chain(fonts, &measure.font);
-    let size = text::used_size(measure.font.size);
-    let Some(primary) = chain.primary().cloned() else {
-        return Metrics {
-            width: 0.0,
-            actual_bounding_box_left: 0.0,
-            actual_bounding_box_right: 0.0,
-            actual_bounding_box_ascent: 0.0,
-            actual_bounding_box_descent: 0.0,
-            font_bounding_box_ascent: 0.0,
-            font_bounding_box_descent: 0.0,
-            em_height_ascent: 0.0,
-            em_height_descent: 0.0,
-            hanging_baseline: 0.0,
-            alphabetic_baseline: 0.0,
-            ideographic_baseline: 0.0,
-        };
+const NO_FONT_METRICS: Metrics = Metrics {
+    width: 0.0,
+    actual_bounding_box_left: 0.0,
+    actual_bounding_box_right: 0.0,
+    actual_bounding_box_ascent: 0.0,
+    actual_bounding_box_descent: 0.0,
+    font_bounding_box_ascent: 0.0,
+    font_bounding_box_descent: 0.0,
+    em_height_ascent: 0.0,
+    em_height_descent: 0.0,
+    hanging_baseline: 0.0,
+    alphabetic_baseline: 0.0,
+    ideographic_baseline: 0.0,
+};
+
+fn measure(
+    fonts: &mut Fonts,
+    shaped_texts: &mut Lru<TextKey, Shaped>,
+    measure: Measure,
+) -> Metrics {
+    let Measure {
+        text,
+        font,
+        align,
+        baseline,
+    } = measure;
+    let shaped = shaped(fonts, shaped_texts, font, text);
+    let Shaped {
+        layout,
+        metrics: Some(font),
+        size,
+    } = &shaped
+    else {
+        return NO_FONT_METRICS;
     };
-    let layout = text::layout(fonts, &mut chain, &measure.text, size);
-    let font = text::font_metrics(fonts, &primary, size);
-    let shift = text::baseline_shift(&font, &measure.baseline);
-    let dx = align_offset(&measure.align, layout.width);
-    let [left, top, right, bottom] = text::ink_bounds(fonts, &layout, size).unwrap_or([0.0; 4]);
+    let shift = text::baseline_shift(font, &baseline);
+    let dx = align_offset(&align, layout.width);
+    let [left, top, right, bottom] = text::ink_bounds(fonts, layout, *size).unwrap_or([0.0; 4]);
     Metrics {
         width: layout.width,
         actual_bounding_box_left: dx - left,
@@ -371,7 +589,12 @@ fn measure(fonts: &mut Fonts, measure: &Measure) -> Metrics {
 #[op2]
 #[serde]
 fn op_canvas2d_measure(state: &mut OpState, #[serde] request: Measure) -> Metrics {
-    measure(&mut state.borrow_mut::<Canvas2d>().fonts, &request)
+    let Canvas2d {
+        fonts,
+        shaped_texts,
+        ..
+    } = state.borrow_mut::<Canvas2d>();
+    measure(fonts, shaped_texts, request)
 }
 
 /// Copies premultiplied pixels to straight alpha, for uploads and `getImageData`.
@@ -660,5 +883,146 @@ mod boundary_tests {
     #[test]
     fn text_draws_when_directwrite_cannot_open_its_face() {
         assert!(text_alpha(10.0, true) > 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn measured_text_draws_the_pixels_a_fresh_layout_draws() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let draw = |measure_first: bool, font: &str, text: &str| {
+                    let mut runtime = JsRuntime::new(RuntimeOptions {
+                        extensions: vec![super::extension::init()],
+                        ..Default::default()
+                    });
+                    let nunito = runtime
+                        .op_state()
+                        .borrow_mut()
+                        .borrow_mut::<super::Canvas2d>()
+                        .fonts
+                        .load(include_bytes!(
+                            "../../../../examples/canvas2d/fonts/Nunito-wght.ttf"
+                        ))
+                        .unwrap();
+                    let (families, weight) = match font {
+                        "nunito" => (format!("{{face: {{id: {nunito}, weight: [100, 900]}}}}"), 400),
+                        "nunito bold" => (format!("{{face: {{id: {nunito}, weight: [100, 900]}}}}"), 800),
+                        _ => ("{system: 'Arial'}".to_string(), 400),
+                    };
+                    let script = format!(
+                        r#"
+                          const font = {{families: [{families}], size: 32, weight: {weight}, italic: false}};
+                          const metrics = () => JSON.stringify(Deno.core.ops.op_canvas2d_measure({{text: {text:?}, font, align: 'start', baseline: 'alphabetic'}}));
+                          const before = {measure_first} ? metrics() : null;
+                          function draw() {{
+                            const pixels = new Uint8Array(200 * 40 * 4);
+                            Deno.core.ops.op_canvas2d_text(pixels, 200, 40, {{text: {text:?}, font, x: 4, y: 32, align: 'start',
+                              baseline: 'alphabetic', maxWidth: null, stroke: null,
+                              style: {{paint: {{kind: 'color', rgba: [0, 0, 0, 1]}}, alpha: 1, transform: [1, 0, 0, 1, 0, 0]}}}});
+                            return Array.from(pixels);
+                          }}
+                          JSON.stringify([before === null || before === metrics(), draw()]);
+                        "#
+                    );
+                    let value = runtime.execute_script("text", script).unwrap();
+                    deno_core::scope!(scope, runtime);
+                    deno_core::v8::Local::new(scope, value).to_rust_string_lossy(scope)
+                };
+                for (font, text) in [
+                    ("arial", "SPEED 00:14.832"),
+                    ("nunito", "BEST"),
+                    ("nunito bold", "BEST"),
+                    ("arial", "caf\u{e9} \u{4e2d}\u{6587} \u{1f600}"),
+                    ("nunito", "CHECKPOINT \u{4e2d}"),
+                ] {
+                    // Each call gets its own runtime, so the draw is the first for its text unless a measurement shaped it.
+                    let measured = draw(true, font, text);
+                    let fresh = draw(false, font, text);
+                    assert_eq!(fresh, measured, "{text:?} in {font}");
+                    assert!(measured.starts_with("[true,"), "{measured:.40}");
+                }
+            });
+    }
+}
+
+#[cfg(all(test, windows))]
+mod shaped_tests {
+    use super::*;
+    use deno_core::{JsRuntime, RuntimeOptions};
+
+    fn shape(fonts: &mut Fonts, cache: &mut Lru<TextKey, Shaped>, text: &str) -> Arc<Layout> {
+        let font = FontSpec {
+            families: vec![text::Family::System("arial".into())],
+            size: 32.0,
+            weight: 400.0,
+            italic: false,
+        };
+        shaped(fonts, cache, font, text.into()).layout
+    }
+
+    #[test]
+    fn a_shaped_text_is_reused_until_it_is_the_least_recent_one() {
+        let mut fonts = Fonts::default();
+        let mut cache = Lru::with_capacity(3);
+        let one = shape(&mut fonts, &mut cache, "one");
+        let two = shape(&mut fonts, &mut cache, "two");
+        let three = shape(&mut fonts, &mut cache, "three");
+        shape(&mut fonts, &mut cache, "one");
+        shape(&mut fonts, &mut cache, "four");
+        assert!(Arc::ptr_eq(&shape(&mut fonts, &mut cache, "one"), &one));
+        assert!(Arc::ptr_eq(&shape(&mut fonts, &mut cache, "three"), &three));
+        assert!(!Arc::ptr_eq(&shape(&mut fonts, &mut cache, "two"), &two));
+    }
+
+    #[test]
+    fn a_full_cache_of_shaped_texts_evicts_its_least_recent_text() {
+        let mut fonts = Fonts::default();
+        let mut cache = Lru::with_capacity(SHAPED_TEXTS);
+        let first = shape(&mut fonts, &mut cache, "text 0");
+        for i in 1..=SHAPED_TEXTS {
+            shape(&mut fonts, &mut cache, &format!("text {i}"));
+        }
+        let last = shape(&mut fonts, &mut cache, &format!("text {SHAPED_TEXTS}"));
+        assert!(!Arc::ptr_eq(
+            &shape(&mut fonts, &mut cache, "text 0"),
+            &first
+        ));
+        assert!(Arc::ptr_eq(
+            &shape(&mut fonts, &mut cache, &format!("text {SHAPED_TEXTS}")),
+            &last
+        ));
+    }
+
+    #[test]
+    fn a_loaded_font_drops_every_shaped_text() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut runtime = JsRuntime::new(RuntimeOptions {
+                    extensions: vec![super::extension::init()],
+                    ..Default::default()
+                });
+                let shape_in = |runtime: &mut JsRuntime, text: &str| {
+                    let state = runtime.op_state();
+                    let mut state = state.borrow_mut();
+                    let canvas = &mut *state.borrow_mut::<Canvas2d>();
+                    shape(&mut canvas.fonts, &mut canvas.shaped_texts, text)
+                };
+                let one = shape_in(&mut runtime, "one");
+                assert!(Arc::ptr_eq(&shape_in(&mut runtime, "one"), &one));
+                let bytes = include_bytes!("../../../../examples/canvas2d/fonts/Nunito-wght.ttf");
+                runtime
+                    .execute_script(
+                        "font",
+                        format!("Deno.core.ops.op_canvas2d_font_load(new Uint8Array({bytes:?}))"),
+                    )
+                    .unwrap();
+                assert!(!Arc::ptr_eq(&shape_in(&mut runtime, "one"), &one));
+            });
     }
 }

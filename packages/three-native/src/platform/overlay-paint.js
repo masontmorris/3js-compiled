@@ -1,6 +1,6 @@
-import { layoutOverlay, length, OVERLAY_MEASURE, viewport } from './overlay-layout.js';
+import { length, OVERLAY_MEASURE, overlayLayout, viewport } from './overlay-layout.js';
 import { declarationBase, invalidateOverlay, overlayRevision, overlayStyleResolver } from './dom.js';
-import { DRAW_IMAGE_PATTERN, OVERLAY_TEXT_WIDTH } from './canvas2d.js';
+import { DRAW_IMAGE_PATTERN, OVERLAY_TEXT_WIDTH, fontState } from './canvas2d.js';
 import { decodeURL, PIXELS, resolveContentUrl } from './images.js';
 import { splitCssList } from './css-values.js';
 
@@ -59,12 +59,7 @@ export function createOverlayPainter(document, submit, clear = () => {}) {
   let backgrounds = new Map();
   let previous, animated = false, transitionUntil = 0, transitionDuration = 0;
   const textWidths = new Map();
-  let measuredFonts = [];
-  for (const type of ['load', 'error']) {
-    document.addEventListener(type, event => {
-      if (event.target?.localName === 'img') invalidateOverlay(event.target);
-    }, true);
-  }
+  let measuredFonts;
   function drawingContext() {
     if (!context) {
       canvas = document.createElement('canvas');
@@ -74,31 +69,30 @@ export function createOverlayPainter(document, submit, clear = () => {}) {
     return context;
   }
 
+  // The width of `text` in `font`, for layout through the DOM and for painting. Each font and text measures
+  // once until the document's fonts change.
   document[OVERLAY_MEASURE] = (font, text) => {
-    const ctx = drawingContext();
-    ctx.font = font;
-    return ctx.measureText(text).width;
+    const fonts = fontState(document.fonts);
+    if (fonts !== measuredFonts) {
+      measuredFonts = fonts;
+      textWidths.clear();
+    }
+    return drawingContext()[OVERLAY_TEXT_WIDTH](font, text, textWidths);
   };
-  const measureWidth = (font, text) => drawingContext()[OVERLAY_TEXT_WIDTH](font, text, textWidths);
 
   return (mark) => {
     const view = viewport(document);
     const ratio = document.defaultView?.devicePixelRatio || 1;
-    const fonts = [...document.fonts].map(face => JSON.stringify([face.family, face.style, face.weightRange, face.unicodeRange, face.status, face.faceId]));
+    const fonts = fontState(document.fonts);
     const revision = overlayRevision(document);
     const changed = !previous || previous.revision !== revision || previous.width !== view.width
-      || previous.height !== view.height || previous.ratio !== ratio || previous.fonts.length !== fonts.length
-      || fonts.some((font, index) => font !== previous.fonts[index]);
+      || previous.height !== view.height || previous.ratio !== ratio || previous.fonts !== fonts;
     const now = performance.now();
     if (!changed && !animated && now >= transitionUntil) return previous.pending;
     const current = { revision, width: view.width, height: view.height, ratio, fonts };
     if (!(view.width > 0 && view.height > 0)) { clear(); previous = current; return; }
     const styleFor = overlayStyleResolver(document);
-    if (measuredFonts.length !== fonts.length || fonts.some((font, index) => font !== measuredFonts[index])) {
-      textWidths.clear();
-      measuredFonts = fonts;
-    }
-    const { paintOrder } = layoutOverlay(document, styleFor, false, measureWidth);
+    const { paintOrder } = overlayLayout(document);
     if (changed) {
       let duration = 0;
       animated = false;

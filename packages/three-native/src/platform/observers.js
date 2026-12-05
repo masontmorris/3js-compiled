@@ -8,7 +8,7 @@
 // An IntersectionObserver checks its targets after each frame's callbacks (the platform calls
 // updateIntersections()), against the viewport or an element root, and calls back in a task before the next frame.
 // A target's rect is its getBoundingClientRect(); scroll and clipping by ancestors are not tracked.
-import { Node, Element, createStyleResolver, invalidateOverlay } from './dom.js';
+import { Node, Element, invalidateOverlay, overlayStyleResolver } from './dom.js';
 import { DOMRectReadOnly } from './geometry.js';
 import { platformError } from './errors.js';
 
@@ -187,7 +187,7 @@ const zero = () => new DOMRectReadOnly(0, 0, 0, 0);
 // Whether `target` leaves `root`'s containing block chain: a fixed box's containing block is the viewport, and an
 // absolute box's is its nearest positioned ancestor.
 function escapes(target, root) {
-  const styleFor = createStyleResolver(target.ownerDocument);
+  const styleFor = overlayStyleResolver(target.ownerDocument);
   for (let node = target; node && node !== root;) {
     const { position } = styleFor(node);
     if (position === 'fixed') return true;
