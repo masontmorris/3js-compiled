@@ -78,6 +78,12 @@ jobs:
         env:
           WGPU_BACKEND: dx12
         run: cargo test --locked -p threejsc-host --test headless -- --ignored --test-threads 1
+      # The overlay compositor's own tests read the texture it uploads, which no other step does.
+      - name: Test the overlay compositor on WARP
+        env:
+          WGPU_BACKEND: dx12
+        run: >-
+          cargo test --locked -p threejsc-host --lib overlay::tests:: -- --ignored --test-threads 1
       - name: Release build smoke check (Windows)
         shell: pwsh
         env:
