@@ -269,6 +269,19 @@ test('a hole in dynamic offsets rejects, as the spread into words did', () => {
   assert.equal(encoder.empty, true);
 });
 
+test('dynamic offsets accept any iterable and record the same bytes', () => {
+  // WebGPU takes an iterable of dynamic offsets, so a Set or a generator records like an array.
+  function* generated() { yield 256; yield 512; }
+  const streams = [[256, 512], new Set([256, 512]), generated()].map(offsets => {
+    const encoder = new CommandEncoder();
+    encoder.setBindGroup(1, 7, offsets);
+    return encoder.finish();
+  });
+  for (const stream of streams.slice(1)) assert.deepEqual(stream, streams[0]);
+  const view = new DataView(decodeCommands(streams[0])[0].payload.buffer);
+  assert.deepEqual([0, 1, 2, 3, 4].map(index => view.getUint32(index * 4, true)), [1, 7, 2, 256, 512]);
+});
+
 test('a hole in a words or floats array records zero', () => {
   // At the base forEach skipped holes over a fresh payload, so they recorded zero.
   const encoder = new CommandEncoder();
