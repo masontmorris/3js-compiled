@@ -171,14 +171,15 @@ test('scrolling invalidates the overlay and clips descendants to the scrollport'
   assert.equal(frames, 2);
 });
 
-test('an overlay with a CSS animation is repainted on unchanged frames', () => {
+test('an overlay with a CSS animation submits no frame while nothing changes', () => {
+  // The host applies no keyframes, so a declared animation moves no pixel between two frames.
   const document = new Document({ innerWidth: 32, innerHeight: 24 });
   document.body.innerHTML = '<div style="position:fixed;inset:0;background:red;animation:pulse 1s infinite"></div>';
   let frames = 0;
   const paint = createOverlayPainter(document, () => { frames++; });
   paint();
   paint();
-  assert.equal(frames, 2);
+  assert.equal(frames, 1);
 });
 
 test('a failed overlay submission is retried on the next frame', () => {

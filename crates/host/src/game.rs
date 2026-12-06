@@ -497,6 +497,7 @@ struct WindowState {
     content_root: ContentRoot,
     log: Log,
     frame_stats: bool,
+    overlay_counter: overlay::OverlayCounter,
     storage: Option<Rc<platform::storage::Store>>,
     cookies: Option<Rc<platform::storage::Store>>,
     scene: Option<String>,
@@ -594,6 +595,7 @@ impl<'a> Game<'a> {
         let mut window = WindowState {
             content_root,
             frame_stats: page.frame_stats,
+            overlay_counter: overlay::OverlayCounter::default(),
             log,
             storage: None,
             cookies: None,
@@ -696,6 +698,9 @@ impl<'a> Game<'a> {
         js.op_state()
             .borrow_mut()
             .put(Audio::with_recording(Rc::clone(&window.recording)));
+        js.op_state()
+            .borrow_mut()
+            .put(window.overlay_counter.clone());
         js.op_state().borrow_mut().put(State {
             commands: None,
             carried: None,
@@ -930,6 +935,13 @@ impl<'a> Game<'a> {
     }
     pub fn take_overlay(&mut self) -> Option<overlay::OverlayFrame> {
         overlay::current(&self.js.op_state().borrow())
+    }
+    pub fn overlay_counter(&self) -> overlay::OverlayCounter {
+        self.js
+            .op_state()
+            .borrow()
+            .borrow::<overlay::OverlayCounter>()
+            .clone()
     }
     pub fn prepare_overlay_capture(&mut self, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
@@ -1279,7 +1291,7 @@ mod tests {
         assert_eq!(overlay.dimensions(), (96, 72));
         let pixel = |x: usize, y: usize| {
             let start = (y * 96 + x) * 4;
-            &overlay.premultiplied_rgba()[start..start + 4]
+            overlay.premultiplied_rgba()[start..start + 4].to_vec()
         };
         assert_eq!(pixel(7, 10), [0, 0, 0, 0]);
         assert_eq!(pixel(8, 10), [255, 0, 0, 255]);
@@ -1395,7 +1407,7 @@ mod tests {
         let overlay = game.take_overlay().context("no menu pixels")?;
         let pixel = |x: usize, y: usize| {
             let i = (y * 240 + x) * 4;
-            &overlay.premultiplied_rgba()[i..i + 4]
+            overlay.premultiplied_rgba()[i..i + 4].to_vec()
         };
         assert_eq!(pixel(128, 12), [16, 32, 48, 255]);
         assert_eq!(pixel(130, 12), [0, 0, 0, 0]);
@@ -1408,6 +1420,202 @@ mod tests {
             "expected styled system-font text pixels above the grid"
         );
         assert!((18..42).all(|y| (18..45).all(|x| pixel(x, y)[1] < 160)));
+        Ok(())
+    }
+
+    fn overlay_pixels(game: &mut Game<'_>) -> Result<Vec<u8>> {
+        game.frame()?;
+        let overlay = game.take_overlay().context("the HUD painted no overlay")?;
+        Ok(overlay.premultiplied_rgba().into_owned())
+    }
+
+    // Repaints the HUD in full through a resize away and back and requires `patch`, the pixels of the
+    // frame before it, to equal that repaint. Returns what that frame submitted, as full and patched frame
+    // counts. A frame submitted in full equals the repaint by construction, so a caller that needs a patch
+    // must check the counts it gets back.
+    fn assert_matches_full_repaint(
+        game: &mut Game<'_>,
+        patch: &[u8],
+        width: u32,
+        height: u32,
+        step: usize,
+    ) -> Result<[u64; 2]> {
+        let submitted = game.overlay_counter().take();
+        let size = width as usize * height as usize * 4;
+        // A resize away and back repaints in full at the old size, which is a full repaint of the same
+        // document.
+        game.event(&serde_json::json!({"type": "resize", "width": width, "height": height + 1}))?;
+        overlay_pixels(game)?;
+        game.event(&serde_json::json!({"type": "resize", "width": width, "height": height}))?;
+        let full = overlay_pixels(game)?;
+        anyhow::ensure!(full.len() == size, "overlay is {} bytes", full.len());
+        fn pixel(pixels: &[u8], at: usize) -> &[u8] {
+            &pixels[at * 4..at * 4 + 4]
+        }
+        let differing = (0..size / 4)
+            .filter(|at| pixel(patch, *at) != pixel(&full, *at))
+            .map(|at| {
+                (
+                    at % width as usize,
+                    at / width as usize,
+                    pixel(patch, at).to_vec(),
+                    pixel(&full, at).to_vec(),
+                )
+            })
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            differing.is_empty(),
+            "step {step}: {} pixels differ from a full repaint; each is x, y, patched, full: {:?}",
+            differing.len(),
+            &differing[..differing.len().min(8)]
+        );
+        game.overlay_counter().take();
+        Ok(submitted)
+    }
+
+    #[test]
+    fn dom_overlay_patches_match_a_full_repaint_of_the_same_hud() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/dom-overlay-patch.js");
+        let mut game = Game::new(
+            entry,
+            Rc::new(RefCell::new(None)),
+            &runtime,
+            None,
+            (320, 200),
+            None,
+        )?;
+        finish_entry(&mut game)?;
+        overlay_pixels(&mut game)?;
+        game.overlay_counter().take();
+        let mut full = Vec::new();
+        for step in 0..36 {
+            game.event(&serde_json::json!({"type": "patch", "step": step}))?;
+            let patch = overlay_pixels(&mut game)?;
+            let submitted = assert_matches_full_repaint(&mut game, &patch, 320, 200, step)?;
+            if submitted[0] > 0 {
+                full.push(step);
+            }
+        }
+        // Each mutation is a patch, except the two that change a `z-index`. Those mark every later item
+        // as changed, so their changed area is past the share that repaints in full.
+        anyhow::ensure!(full == [20, 22], "steps that repainted in full: {full:?}");
+        // Patches fold into a new full image once they outgrow half of it, so a long run of them
+        // crosses that fold.
+        for step in 0..400 {
+            game.event(&serde_json::json!({"type": "patch", "step": step}))?;
+            let patch = overlay_pixels(&mut game)?;
+            if step % 64 == 63 || step == 399 {
+                assert_matches_full_repaint(&mut game, &patch, 320, 200, step)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dom_overlay_scroll_clipped_gradient_and_image_match_a_full_repaint() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let entry = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/dom-overlay-scroll-patch.js"
+        );
+        let mut game = Game::new(
+            entry,
+            Rc::new(RefCell::new(None)),
+            &runtime,
+            None,
+            (200, 120),
+            None,
+        )?;
+        finish_entry(&mut game)?;
+        game.prepare_overlay_capture(Duration::from_secs(10))?;
+        overlay_pixels(&mut game)?;
+        game.overlay_counter().take();
+        // The indicator behind each scrollport changes colour, so the dirty rectangle crosses the
+        // scrollport's fractional edge and only partly covers the scroll-clipped item. A patch must leave
+        // that item's pixels a full repaint would, edges included.
+        for step in 0..8 {
+            game.event(&serde_json::json!({"type": "patch", "step": step}))?;
+            let patch = overlay_pixels(&mut game)?;
+            let submitted = assert_matches_full_repaint(&mut game, &patch, 200, 120, step)?;
+            anyhow::ensure!(
+                submitted == [0, 1],
+                "step {step}: the HUD frame was submitted as {submitted:?} (full, patched)"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dom_overlay_patches_through_a_declared_transition_and_a_scripted_animation() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let entry = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/dom-overlay-animation.js"
+        );
+        let mut game = Game::new(
+            entry,
+            Rc::new(RefCell::new(None)),
+            &runtime,
+            None,
+            (320, 200),
+            None,
+        )?;
+        finish_entry(&mut game)?;
+        overlay_pixels(&mut game)?;
+        game.overlay_counter().take();
+        // A class change is where a browser starts the declared 120 ms transition. The timer keeps
+        // changing while that transition would run and after it would end, and every frame must match a
+        // full repaint.
+        let started = Instant::now();
+        for step in 0..=40 {
+            if step > 0 {
+                std::thread::sleep(Duration::from_millis(7));
+                game.event(&serde_json::json!({"type": "tick", "step": step}))?;
+            } else {
+                game.event(&serde_json::json!({"type": "start"}))?;
+            }
+            let patch = overlay_pixels(&mut game)?;
+            let submitted = assert_matches_full_repaint(&mut game, &patch, 320, 200, step)?;
+            anyhow::ensure!(
+                submitted == [0, 1],
+                "step {step}: the HUD frame was submitted as {submitted:?} (full, patched)"
+            );
+        }
+        anyhow::ensure!(
+            started.elapsed() >= Duration::from_millis(240),
+            "the frames took {} ms, so they did not run past the declared 120 ms transition",
+            started.elapsed().as_millis()
+        );
+        // A script then moves the lamp on 30 animation frames. The first frame after the event that starts
+        // it runs the first callback, so frames 0 to 29 are patches. Once the script stops, no frame submits
+        // an overlay, although the lamp still declares an infinite animation.
+        game.event(&serde_json::json!({"type": "animate"}))?;
+        let mut submitted = Vec::new();
+        for _ in 0..60 {
+            overlay_pixels(&mut game)?;
+            submitted.push(game.overlay_counter().take());
+        }
+        anyhow::ensure!(
+            submitted.iter().all(|frames| frames[0] == 0),
+            "a frame repainted in full: {submitted:?}"
+        );
+        let patched: Vec<usize> = submitted
+            .iter()
+            .enumerate()
+            .filter(|(_, frames)| **frames == [0, 1])
+            .map(|(index, _)| index)
+            .collect();
+        anyhow::ensure!(
+            patched == (0..30).collect::<Vec<_>>(),
+            "the lamp's 30 moving frames must be the first 30 patches; full, patched per frame: {submitted:?}"
+        );
         Ok(())
     }
 
@@ -2749,6 +2957,37 @@ mod tests {
         );
         assert_eq!(std::fs::read(&path)?, saved);
         assert!(!dir.path().join("cookies.json.lock").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_counter_follows_document_navigation() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/dom-overlay-patch.js");
+        let mut game = Game::new(
+            entry,
+            Rc::new(RefCell::new(None)),
+            &runtime,
+            None,
+            (320, 200),
+            None,
+        )?;
+        finish_entry(&mut game)?;
+        game.frame()?;
+        let stats = game.overlay_counter();
+        stats.take();
+        game.js
+            .execute_script("test:navigate", "location.assign(location.href)")?;
+        game.frame()?;
+        finish_entry(&mut game)?;
+        game.overlay_counter().take();
+        game.js.execute_script("test:overlay", r#"
+            Deno.core.ops.op_overlay_frame(2, 2, new Uint8Array(16));
+            Deno.core.ops.op_overlay_patches(2, 2, new Uint32Array([0, 0, 1, 1]), new Uint8Array(16));
+        "#)?;
+        assert_eq!(stats.take(), [1, 1]);
         Ok(())
     }
 

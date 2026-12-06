@@ -712,6 +712,32 @@ mod boundary_tests {
     }
 
     #[test]
+    fn a_repaint_rectangle_without_a_clip_returns_a_type_error() {
+        let mut runtime = JsRuntime::new(RuntimeOptions {
+            extensions: vec![super::extension::init()],
+            ..Default::default()
+        });
+        runtime.execute_script("repaint", r#"
+          const gradient = {kind: 'linear', from: [0, 0], to: [2, 2],
+            stops: [{offset: 0, rgba: [0, 0, 0, 1]}, {offset: 1, rgba: [1, 1, 1, 1]}]};
+          const style = {paint: gradient, alpha: 1, transform: [1, 0, 0, 1, 0, 0],
+            clips: [], repaint: [0, 0, 1, 1]};
+          const results = [];
+          const attempt = call => { try { call(); results.push(null); } catch (e) { results.push(e); } };
+          attempt(() => Deno.core.ops.op_canvas2d_fill_rect(
+            new Uint8Array(16), 2, 2, {rect: [0, 0, 1, 1], style}));
+          attempt(() => Deno.core.ops.op_canvas2d_fill_path(
+            new Uint8Array(16), 2, 2, {path: [[0, 0, 0], [1, 2, 0], [1, 2, 2], [4]],
+              pathTransform: [1, 0, 0, 1, 0, 0], style, fillRule: 'nonzero'}));
+          for (const result of results) {
+            if (!(result instanceof TypeError)) {
+              throw new Error('a repaint rectangle without a clip was accepted');
+            }
+          }
+        "#).unwrap();
+    }
+
+    #[test]
     fn a_text_stroke_keeps_its_dash_lengths_and_phase_when_scale_is_absorbed() {
         let mut runtime = JsRuntime::new(RuntimeOptions {
             extensions: vec![super::extension::init()],

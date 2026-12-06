@@ -101,7 +101,8 @@ function computed(style, relativeTo, view) {
       fontWeight: style.fontWeight || INITIAL_TEXT.fontWeight,
       color: parseColor(style.color) && style.color !== 'currentcolor' ? style.color : INITIAL_TEXT.color,
     };
-    const font = `${text.fontStyle} ${text.fontWeight} ${text.fontSize}px ${text.fontFamily}`;
+    const fontStyle = /^oblique\s/i.test(text.fontStyle) ? 'oblique' : text.fontStyle;
+    const font = `${fontStyle} ${text.fontWeight} ${text.fontSize}px ${text.fontFamily}`;
     const lineHeight = /^\d*\.?\d+$/.test(style.lineHeight) ? Number(style.lineHeight) * text.fontSize
       : length(style.lineHeight, text.fontSize, view) ?? text.fontSize * 1.2;
     const borderStyle = style.borderStyle.toLowerCase();
