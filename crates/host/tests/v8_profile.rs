@@ -34,13 +34,25 @@ fn unchanged_clear_example_runs_in_both_v8_profiles() {
             .collect();
         assert_eq!(flags, [expected]);
         let log = log.expect("read the host log");
-        let mut lines = log.lines();
+        // The log names the build before the first frame stats block, so the header is not the
+        // first line.
+        let header = log
+            .lines()
+            .position(|line| line.starts_with("frame stats: "));
         assert!(
-            lines
-                .next()
-                .is_some_and(|line| line.starts_with("frame stats: ")),
+            header.is_some(),
             "{expected}: expected the frame stats header: {log}"
         );
+        let header = header.unwrap_or(0);
+        // Only the line that names the build may come before the header. Anything else is page
+        // output the log should not hold.
+        for line in log.lines().take(header) {
+            assert!(
+                line.starts_with("host version "),
+                "{expected}: unexpected output before the frame stats header: {log}"
+            );
+        }
+        let mut lines = log.lines().skip(header + 1);
         for stage in [
             "js_callbacks",
             "overlay_style_layout",

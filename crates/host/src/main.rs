@@ -278,6 +278,31 @@ fn css_pixels((width, height): (u32, u32), scale: f32) -> (f64, (u32, u32)) {
     let css = |pixels: u32| ((f64::from(pixels) / ratio).round() as u32).max(1);
     (ratio, (css(width), css(height)))
 }
+/// The line that names the build and the window it runs: package version, short git commit, entry
+/// as given, quoted and escaped, the pixel size, and the device pixel ratio and CSS size, or
+/// `headless` for the fixed headless size.
+fn host_line(
+    version: &str,
+    commit: &str,
+    entry: &str,
+    (width, height): (u32, u32),
+    view: Option<(f64, (u32, u32))>,
+) -> String {
+    // Debug escaping keeps a quote or backslash in the entry unambiguous.
+    let mut line =
+        format!("host version {version} ({commit}) entry {entry:?} pixels {width}x{height}");
+    match view {
+        Some((ratio, (css_width, css_height))) => {
+            // The ratio arrives as an f32, so printing it as one keeps values like 1.1 short.
+            line.push_str(&format!(
+                " ratio {} css {css_width}x{css_height}",
+                ratio as f32
+            ));
+        }
+        None => line.push_str(" headless"),
+    }
+    line
+}
 /// CSS pixels per window coordinate, for a window of `pixel_density` pixels per coordinate at device pixel ratio
 /// `ratio`.
 fn css_scale(pixel_density: f32, ratio: f64) -> f64 {
@@ -463,6 +488,16 @@ fn headless(
     } else {
         (None, None)
     };
+    log(
+        log_file,
+        &host_line(
+            env!("CARGO_PKG_VERSION"),
+            env!("THREEJSC_GIT_HASH"),
+            &options.entry,
+            HEADLESS_SIZE,
+            None,
+        ),
+    )?;
     let page = Page {
         content_root: options.content_root.clone(),
         hash: options.hash.clone(),
@@ -732,6 +767,16 @@ fn run(
         .map(|hz| 1000.0 / hz);
     let interval = forced.unwrap_or_else(|| display_interval(&window));
     log(log_file, &format!("display interval {interval:.4} ms"))?;
+    log(
+        log_file,
+        &host_line(
+            env!("CARGO_PKG_VERSION"),
+            env!("THREEJSC_GIT_HASH"),
+            &options.entry,
+            size,
+            Some((ratio, css)),
+        ),
+    )?;
     game.set_display_interval(interval)?;
     game.set_vsync(options.vsync)?;
     if let Some(ms) = forced {
@@ -976,6 +1021,16 @@ fn run(
             size = (width, height);
             let (new_ratio, (css_width, css_height)) = css_size(&window);
             ratio = new_ratio;
+            log(
+                log_file,
+                &host_line(
+                    env!("CARGO_PKG_VERSION"),
+                    env!("THREEJSC_GIT_HASH"),
+                    &options.entry,
+                    size,
+                    Some((ratio, (css_width, css_height))),
+                ),
+            )?;
             game.event(&json!({"type": "resize", "width": css_width, "height": css_height, "ratio": ratio}))?;
         }
         let generation = game.generation();
@@ -1078,6 +1133,58 @@ mod tests {
             css_scale(2.0, 2.0),
             1.0,
             "a window whose coordinates are points has a pixel density"
+        );
+    }
+
+    #[test]
+    fn a_host_line_names_the_build_the_entry_and_the_window() {
+        assert_eq!(
+            host_line(
+                "0.1.0",
+                "abc1234",
+                "examples/input.js",
+                (1280, 720),
+                Some((1.25, (1024, 576)))
+            ),
+            "host version 0.1.0 (abc1234) entry \"examples/input.js\" pixels 1280x720 ratio 1.25 css 1024x576"
+        );
+        assert_eq!(
+            host_line("0.1.0", "unknown", "examples/clear.js", (1280, 720), None),
+            "host version 0.1.0 (unknown) entry \"examples/clear.js\" pixels 1280x720 headless"
+        );
+        assert_eq!(
+            host_line(
+                "0.1.0",
+                "abc1234",
+                "examples/my scene.js",
+                (1280, 720),
+                None
+            ),
+            "host version 0.1.0 (abc1234) entry \"examples/my scene.js\" pixels 1280x720 headless"
+        );
+        assert_eq!(
+            host_line(
+                "0.1.0",
+                "abc1234",
+                "examples/clear.js",
+                (1920, 1080),
+                Some((1.5, (1280, 720)))
+            ),
+            "host version 0.1.0 (abc1234) entry \"examples/clear.js\" pixels 1920x1080 ratio 1.5 css 1280x720"
+        );
+        assert_eq!(
+            host_line(
+                "0.1.0",
+                "abc1234",
+                "examples/clear.js",
+                (1100, 770),
+                Some((f64::from(1.1f32), (1000, 700)))
+            ),
+            "host version 0.1.0 (abc1234) entry \"examples/clear.js\" pixels 1100x770 ratio 1.1 css 1000x700"
+        );
+        assert_eq!(
+            host_line("0.1.0", "abc1234", "examples/we\"ird.js", (1280, 720), None),
+            "host version 0.1.0 (abc1234) entry \"examples/we\\\"ird.js\" pixels 1280x720 headless"
         );
     }
 
