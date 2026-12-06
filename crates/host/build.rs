@@ -15,23 +15,42 @@ fn git(args: &[&str]) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// Watches `path` for changes. A path that does not exist yet is watched through its directory, so
+/// a ref git writes later still rebuilds this crate, and no absent file is registered as a
+/// dependency of its own.
+fn watch(path: &str) {
+    let path = std::path::Path::new(path);
+    let watched = if path.exists() {
+        path
+    } else {
+        match path.parent().filter(|parent| parent.exists()) {
+            Some(parent) => parent,
+            None => return,
+        }
+    };
+    println!("cargo:rerun-if-changed={}", watched.display());
+}
+
 fn main() {
     // Git resolves its own files, so this watches the right HEAD and ref in a worktree too,
     // where `.git` is a file that points elsewhere.
     if let Some(head) = git(&["rev-parse", "--path-format=absolute", "--git-path", "HEAD"]) {
-        println!("cargo:rerun-if-changed={head}");
+        watch(&head);
         if let Ok(text) = std::fs::read_to_string(&head)
             && let Some(name) = text.strip_prefix("ref: ").map(str::trim)
             && let Some(path) = git(&["rev-parse", "--path-format=absolute", "--git-path", name])
         {
-            println!("cargo:rerun-if-changed={path}");
+            watch(&path);
         }
+        // While the refs are loose there is no packed-refs to watch, and packing them deletes the
+        // ref watched above, so an absent packed-refs needs no watch of its own.
         if let Some(packed) = git(&[
             "rev-parse",
             "--path-format=absolute",
             "--git-path",
             "packed-refs",
-        ]) {
+        ]) && std::path::Path::new(&packed).exists()
+        {
             println!("cargo:rerun-if-changed={packed}");
         }
     }
