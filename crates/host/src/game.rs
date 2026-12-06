@@ -1981,7 +1981,12 @@ mod tests {
         // Until then the first refresh after the frame before began is one display interval away,
         // so the next frame's callbacks wait for it rather than beginning at once while the render
         // thread is merely busy. The frame-rate page's first frame ran already, so the turn here
-        // has no timer to run and returns as soon as the frame is due.
+        // has no timer to run and returns as soon as the frame is due. The interval is long and the
+        // floor is half of it, so a run that begins at once or that waits only for the 5 ms render
+        // job fails, while a slow machine only adds to the wait rather than shrinking it below the
+        // floor. The setter clamps to real display rates, so the long interval is set on the page
+        // directly; the clamp has its own test.
+        let _timing = timing();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -1989,7 +1994,8 @@ mod tests {
         let log = Rc::new(RefCell::new(None));
         let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/frame-rate.js");
         let mut game = Game::new(entry, log, &runtime, Some("0"), (1280, 720), None)?;
-        game.set_display_interval(1000.0 / 170.0)?;
+        game.js
+            .execute_script("host:display", "globalThis.__displayInterval = 200;")?;
         game.set_display_paces(true)?;
         let progress = Arc::new(RenderProgress::default());
         game.set_render_progress(progress.clone())?;
@@ -2005,7 +2011,7 @@ mod tests {
         let elapsed = started.elapsed();
         rendering.join().expect("the render thread finishes");
         assert!(
-            elapsed >= Duration::from_millis(4),
+            elapsed >= Duration::from_millis(100),
             "the frame's callbacks began after {elapsed:?} without waiting for the display interval"
         );
         Ok(())

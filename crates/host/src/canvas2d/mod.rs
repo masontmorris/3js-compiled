@@ -180,6 +180,11 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
         *self = Self::with_capacity(self.capacity);
     }
 
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
     /// Takes `slot` out of the recency list.
     fn unlink(&mut self, slot: usize) {
         let (previous, next) = (self.slots[slot].previous, self.slots[slot].next);
@@ -1040,6 +1045,45 @@ mod shaped_tests {
                 );
                 assert!(loaded.iter().any(|&value| value != 0), "the text drew nothing");
                 assert_ne!(fallback, loaded, "the loaded face drew the fallback's pixels");
+            });
+    }
+
+    fn shaped_len(runtime: &mut JsRuntime) -> usize {
+        runtime
+            .op_state()
+            .borrow_mut()
+            .borrow_mut::<super::Canvas2d>()
+            .shaped_texts
+            .len()
+    }
+
+    #[test]
+    fn a_font_load_drops_shaped_texts_shaped_before_it() {
+        // No pixel comparison can observe the invalidation: the same text in the same font
+        // shapes identically before and after a load, because loaded faces keep stable IDs
+        // and installed-name lookups never match a loaded face. The clearing is defensive,
+        // so this pins it directly: one cached text after a draw, none after a load, and
+        // the redrawn pixels prove the reshaped text matches the dropped one.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut runtime = runtime();
+                let spec = "{families: [{system: 'arial'}], size: 32, weight: 400, italic: false}";
+                let before = draw(&mut runtime, spec, "BEST");
+                assert_eq!(shaped_len(&mut runtime), 1, "the draw cached nothing");
+                load_nunito(&mut runtime);
+                assert_eq!(
+                    shaped_len(&mut runtime),
+                    0,
+                    "the font load kept its shaped texts"
+                );
+                assert_eq!(
+                    draw(&mut runtime, spec, "BEST"),
+                    before,
+                    "the redrawn text differs from the dropped one"
+                );
             });
     }
 }
