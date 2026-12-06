@@ -608,9 +608,12 @@ function sharedStyleResolver(element) {
     ? overlayStyleResolver(element.ownerDocument) : createStyleResolver(element.ownerDocument);
 }
 
+// CSSOM gives each `getComputedStyle` call its own live object, so a property added to one does not appear on the
+// next. The resolved declarations stay shared underneath, so a repeat call reads the resolver's cached work.
 export function getComputedStyle(element) {
   if (!(element instanceof Element)) throw new TypeError("Failed to execute 'getComputedStyle': parameter 1 is not an Element.");
-  return sharedStyleResolver(element)(element);
+  const resolved = sharedStyleResolver(element)(element);
+  return new CSSStyleDeclaration(null, resolved[DECLARATIONS], true);
 }
 
 // DOM's insert, remove and replace steps. A fragment moves its children in order, leaves itself empty, and queues one

@@ -773,6 +773,20 @@ test('computed styles stay fresh for connected and detached elements across ever
   assert.equal(color(detached), 'blue');
 });
 
+test('getComputedStyle returns a new object per call over the same resolved values', () => {
+  const { document } = page();
+  document.body.innerHTML = '<div id="item" style="color: navy"></div>';
+  const element = document.getElementById('item');
+  const first = getComputedStyle(element);
+  const second = getComputedStyle(element);
+  assert.notEqual(first, second);
+  first.addedByCaller = 'first';
+  assert.equal(second.addedByCaller, undefined);
+  assert.equal(first.color, 'navy');
+  assert.equal(second.color, 'navy');
+  assert.equal(overlayStyleResolver(document)(element).color, 'navy');
+});
+
 // A fixed panel with a label, a button and a tall scrollable row, over a host that counts text measurements.
 function hud() {
   let measures = 0;
