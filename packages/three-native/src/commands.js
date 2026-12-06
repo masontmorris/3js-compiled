@@ -226,13 +226,15 @@ export class CommandEncoder {
     if (typeof label !== 'string' || typeof code !== 'string') throw new TypeError('Shader label and code must be strings');
     const name = encodeUtf8(label);
     const source = encodeUtf8(code);
+    const handleChecked = u32(handle, 'handle', true);
+    const requestChecked = u32(request, 'request');
     const length = 16 + name.length + source.length;
     const at = this.#reserve(Opcode.CREATE_SHADER, length);
     const view = this.#view;
-    view.setUint32(at, u32(handle, 'handle', true), true);
+    view.setUint32(at, handleChecked, true);
     view.setUint32(at + 4, name.length, true);
     view.setUint32(at + 8, source.length, true);
-    view.setUint32(at + 12, u32(request, 'request'), true);
+    view.setUint32(at + 12, requestChecked, true);
     this.#buf.set(name, at + 16);
     this.#buf.set(source, at + 16 + name.length);
     this.#commit(length);
@@ -281,11 +283,12 @@ export class CommandEncoder {
         u32(entry.type, 'layout entry'), u32(entry.dimension, 'layout entry'), u32(entry.flags, 'layout entry'),
         u64Value(entry.minSize, 'minimum binding size')];
     }
+    const handleChecked = u32(handle, 'handle', true);
     const length = 8 + count * 32;
     const at = this.#reserve(Opcode.CREATE_BIND_GROUP_LAYOUT, length);
     this.#buf.fill(0, at, at + length);
     const view = this.#view;
-    view.setUint32(at, u32(handle, 'handle', true), true);
+    view.setUint32(at, handleChecked, true);
     view.setUint32(at + 4, count, true);
     checked.forEach((fields, index) => {
       if (!fields) return;
@@ -305,12 +308,14 @@ export class CommandEncoder {
       checked[index] = [u32(entry.binding, 'binding'), u32(entry.kind, 'binding kind'), u32(entry.handle, 'resource handle', true),
         u64Value(entry.offset, 'buffer offset'), u64Value(entry.size, 'buffer size')];
     }
+    const handleChecked = u32(handle, 'handle', true);
+    const layoutChecked = u32(layout, 'layout', true);
     const length = 12 + count * 28;
     const at = this.#reserve(Opcode.CREATE_BIND_GROUP, length);
     this.#buf.fill(0, at, at + length);
     const view = this.#view;
-    view.setUint32(at, u32(handle, 'handle', true), true);
-    view.setUint32(at + 4, u32(layout, 'layout', true), true);
+    view.setUint32(at, handleChecked, true);
+    view.setUint32(at + 4, layoutChecked, true);
     view.setUint32(at + 8, count, true);
     checked.forEach((fields, index) => {
       if (!fields) return;
@@ -329,33 +334,42 @@ export class CommandEncoder {
       if (!(index in layouts)) continue;
       checked[index] = u32(layouts[index], 'layout handle', true);
     }
+    const handleChecked = u32(handle, 'handle', true);
     const length = 8 + count * 4;
     const at = this.#reserve(Opcode.CREATE_PIPELINE_LAYOUT, length);
     this.#buf.fill(0, at, at + length);
     const view = this.#view;
-    view.setUint32(at, u32(handle, 'handle', true), true);
+    view.setUint32(at, handleChecked, true);
     view.setUint32(at + 4, count, true);
     checked.forEach((layout, index) => view.setUint32(at + 8 + index * 4, layout, true));
     this.#commit(length);
   }
 
   copyBufferToBuffer(source, sourceOffset, destination, destinationOffset, size) {
+    const sourceChecked = u32(source, 'buffer handle', true);
+    const sourceOffsetChecked = u64Value(sourceOffset, 'buffer offset');
+    const destinationChecked = u32(destination, 'buffer handle', true);
+    const destinationOffsetChecked = u64Value(destinationOffset, 'buffer offset');
+    const sizeChecked = u64Value(size, 'copy size');
     const at = this.#reserve(Opcode.COPY_BUFFER_TO_BUFFER, 32);
     const view = this.#view;
-    view.setUint32(at, u32(source, 'buffer handle', true), true);
-    setU64(view, at + 4, sourceOffset, 'buffer offset');
-    view.setUint32(at + 12, u32(destination, 'buffer handle', true), true);
-    setU64(view, at + 16, destinationOffset, 'buffer offset');
-    setU64(view, at + 24, size, 'copy size');
+    view.setUint32(at, sourceChecked, true);
+    setU64(view, at + 4, sourceOffsetChecked, 'buffer offset');
+    view.setUint32(at + 12, destinationChecked, true);
+    setU64(view, at + 16, destinationOffsetChecked, 'buffer offset');
+    setU64(view, at + 24, sizeChecked, 'copy size');
     this.#commit(32);
   }
 
   clearBuffer(handle, offset, size) {
+    const handleChecked = u32(handle, 'buffer handle', true);
+    const offsetChecked = u64Value(offset, 'buffer offset');
+    const sizeChecked = u64Value(size, 'clear size');
     const at = this.#reserve(Opcode.CLEAR_BUFFER, 20);
     const view = this.#view;
-    view.setUint32(at, u32(handle, 'buffer handle', true), true);
-    setU64(view, at + 4, offset, 'buffer offset');
-    setU64(view, at + 12, size, 'clear size');
+    view.setUint32(at, handleChecked, true);
+    setU64(view, at + 4, offsetChecked, 'buffer offset');
+    setU64(view, at + 12, sizeChecked, 'clear size');
     this.#commit(20);
   }
 
@@ -386,9 +400,10 @@ export class CommandEncoder {
 
   createRenderPipeline(handle, descriptor) {
     const bytes = encodeUtf8(JSON.stringify(descriptor));
+    const handleChecked = u32(handle, 'handle', true);
     const length = 4 + bytes.length;
     const at = this.#reserve(Opcode.CREATE_RENDER_PIPELINE, length);
-    this.#view.setUint32(at, u32(handle, 'handle', true), true);
+    this.#view.setUint32(at, handleChecked, true);
     this.#buf.set(bytes, at + 4);
     this.#commit(length);
   }
@@ -489,38 +504,45 @@ export class CommandEncoder {
   }
 
   dispatchIndirect(buffer, offset) {
+    const bufferChecked = u32(buffer, 'buffer handle', true);
+    const offsetChecked = u64Value(offset, 'indirect offset');
     const at = this.#reserve(Opcode.DISPATCH_INDIRECT, 12);
     const view = this.#view;
-    view.setUint32(at, u32(buffer, 'buffer handle', true), true);
-    setU64(view, at + 4, offset, 'indirect offset');
+    view.setUint32(at, bufferChecked, true);
+    setU64(view, at + 4, offsetChecked, 'indirect offset');
     this.#commit(12);
   }
 
   createQuerySet(handle, type, count, label = '') {
     const name = encodeUtf8(label);
+    const values = [u32(handle, 'handle', true), u32(type, 'query type'), u32(count, 'query count'), name.length];
     const length = 16 + name.length;
     const at = this.#reserve(Opcode.CREATE_QUERY_SET, length);
     const view = this.#view;
-    [u32(handle, 'handle', true), u32(type, 'query type'), u32(count, 'query count'), name.length].forEach((value, index) => view.setUint32(at + index * 4, value, true));
+    values.forEach((value, index) => view.setUint32(at + index * 4, value, true));
     this.#buf.set(name, at + 16);
     this.#commit(length);
   }
 
   resolveQuerySet(querySet, first, count, buffer, offset) {
+    const values = [u32(querySet, 'query set handle', true), u32(first, 'first query'), u32(count, 'query count'), u32(buffer, 'buffer handle', true)];
+    const offsetChecked = u64Value(offset, 'buffer offset');
     const at = this.#reserve(Opcode.RESOLVE_QUERY_SET, 24);
     const view = this.#view;
-    [u32(querySet, 'query set handle', true), u32(first, 'first query'), u32(count, 'query count'), u32(buffer, 'buffer handle', true)]
-      .forEach((value, index) => view.setUint32(at + index * 4, value, true));
-    setU64(view, at + 16, offset, 'buffer offset');
+    values.forEach((value, index) => view.setUint32(at + index * 4, value, true));
+    setU64(view, at + 16, offsetChecked, 'buffer offset');
     this.#commit(24);
   }
 
   mapBuffer(request, handle, mode, offset, size) {
+    const values = [u32(request, 'request', true), u32(handle, 'handle', true), u32(mode, 'map mode')];
+    const offsetChecked = u64Value(offset, 'map offset');
+    const sizeChecked = u64Value(size, 'map size');
     const at = this.#reserve(Opcode.MAP_BUFFER, 28);
     const view = this.#view;
-    [u32(request, 'request', true), u32(handle, 'handle', true), u32(mode, 'map mode')].forEach((value, index) => view.setUint32(at + index * 4, value, true));
-    setU64(view, at + 12, offset, 'map offset');
-    setU64(view, at + 20, size, 'map size');
+    values.forEach((value, index) => view.setUint32(at + index * 4, value, true));
+    setU64(view, at + 12, offsetChecked, 'map offset');
+    setU64(view, at + 20, sizeChecked, 'map size');
     this.#commit(28);
   }
 
@@ -568,20 +590,26 @@ export class CommandEncoder {
   }
 
   bufferRange(opcode, first, handle, offset, size) {
+    const firstChecked = u32(first, 'slot or format');
+    const handleChecked = u32(handle, 'buffer handle', true);
+    const offsetChecked = u64Value(offset, 'buffer offset');
+    const sizeChecked = u64Value(size, 'buffer size');
     const at = this.#reserve(opcode, 24);
     const view = this.#view;
-    view.setUint32(at, u32(first, 'slot or format'), true);
-    view.setUint32(at + 4, u32(handle, 'buffer handle', true), true);
-    setU64(view, at + 8, offset, 'buffer offset');
-    setU64(view, at + 16, size, 'buffer size');
+    view.setUint32(at, firstChecked, true);
+    view.setUint32(at + 4, handleChecked, true);
+    setU64(view, at + 8, offsetChecked, 'buffer offset');
+    setU64(view, at + 16, sizeChecked, 'buffer size');
     this.#commit(24);
   }
 
   // The draw-path commands, written straight into the stream. A frame makes thousands of these and
-  // none needs an intermediate array.
+  // none needs an intermediate array. Each reads and validates its values into locals before it
+  // reserves, so a nested command lands ahead of the record being built.
   setPipeline(handle) {
+    const checked = u32(handle, 'command field');
     const at = this.#reserve(Opcode.SET_PIPELINE, 4);
-    this.#view.setUint32(at, u32(handle, 'command field'), true);
+    this.#view.setUint32(at, checked, true);
     this.#commit(4);
   }
 
@@ -591,71 +619,92 @@ export class CommandEncoder {
     const checked = this.#readValues(count, (i, read) => {
       read[i] = u32(offsets[i], 'command field');
     });
+    const indexChecked = u32(index, 'command field');
+    const handleChecked = u32(handle, 'command field');
     const length = 12 + count * 4;
     const at = this.#reserve(Opcode.SET_BIND_GROUP, length);
     const view = this.#view;
-    view.setUint32(at, u32(index, 'command field'), true);
-    view.setUint32(at + 4, u32(handle, 'command field'), true);
+    view.setUint32(at, indexChecked, true);
+    view.setUint32(at + 4, handleChecked, true);
     view.setUint32(at + 8, count, true);
     for (let i = 0; i < count; i++) view.setUint32(at + 12 + i * 4, checked[i], true);
     this.#commit(length);
   }
 
   draw(vertices, instances, firstVertex, firstInstance) {
+    const verticesChecked = u32(vertices, 'command field');
+    const instancesChecked = u32(instances, 'command field');
+    const firstVertexChecked = u32(firstVertex, 'command field');
+    const firstInstanceChecked = u32(firstInstance, 'command field');
     const at = this.#reserve(Opcode.DRAW, 16);
     const view = this.#view;
-    view.setUint32(at, u32(vertices, 'command field'), true);
-    view.setUint32(at + 4, u32(instances, 'command field'), true);
-    view.setUint32(at + 8, u32(firstVertex, 'command field'), true);
-    view.setUint32(at + 12, u32(firstInstance, 'command field'), true);
+    view.setUint32(at, verticesChecked, true);
+    view.setUint32(at + 4, instancesChecked, true);
+    view.setUint32(at + 8, firstVertexChecked, true);
+    view.setUint32(at + 12, firstInstanceChecked, true);
     this.#commit(16);
   }
 
   drawIndexed(indices, instances, firstIndex, baseVertex, firstInstance) {
+    const indicesChecked = u32(indices, 'command field');
+    const instancesChecked = u32(instances, 'command field');
+    const firstIndexChecked = u32(firstIndex, 'command field');
+    const baseVertexChecked = u32(baseVertex, 'command field');
+    const firstInstanceChecked = u32(firstInstance, 'command field');
     const at = this.#reserve(Opcode.DRAW_INDEXED, 20);
     const view = this.#view;
-    view.setUint32(at, u32(indices, 'command field'), true);
-    view.setUint32(at + 4, u32(instances, 'command field'), true);
-    view.setUint32(at + 8, u32(firstIndex, 'command field'), true);
-    view.setUint32(at + 12, u32(baseVertex, 'command field'), true);
-    view.setUint32(at + 16, u32(firstInstance, 'command field'), true);
+    view.setUint32(at, indicesChecked, true);
+    view.setUint32(at + 4, instancesChecked, true);
+    view.setUint32(at + 8, firstIndexChecked, true);
+    view.setUint32(at + 12, baseVertexChecked, true);
+    view.setUint32(at + 16, firstInstanceChecked, true);
     this.#commit(20);
   }
 
   setViewport(x, y, width, height, minDepth, maxDepth) {
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(width) || !Number.isFinite(height) ||
+        !Number.isFinite(minDepth) || !Number.isFinite(maxDepth)) throw new RangeError('Invalid command float');
     const at = this.#reserve(Opcode.SET_VIEWPORT, 24);
     const view = this.#view;
-    const values = [x, y, width, height, minDepth, maxDepth];
-    for (let index = 0; index < values.length; index++) {
-      const value = values[index];
-      if (!Number.isFinite(value)) throw new RangeError('Invalid command float');
-      view.setFloat32(at + index * 4, value, true);
-    }
+    view.setFloat32(at, x, true);
+    view.setFloat32(at + 4, y, true);
+    view.setFloat32(at + 8, width, true);
+    view.setFloat32(at + 12, height, true);
+    view.setFloat32(at + 16, minDepth, true);
+    view.setFloat32(at + 20, maxDepth, true);
     this.#commit(24);
   }
 
   setScissor(x, y, width, height) {
+    const xChecked = u32(x, 'command field');
+    const yChecked = u32(y, 'command field');
+    const widthChecked = u32(width, 'command field');
+    const heightChecked = u32(height, 'command field');
     const at = this.#reserve(Opcode.SET_SCISSOR, 16);
     const view = this.#view;
-    view.setUint32(at, u32(x, 'command field'), true);
-    view.setUint32(at + 4, u32(y, 'command field'), true);
-    view.setUint32(at + 8, u32(width, 'command field'), true);
-    view.setUint32(at + 12, u32(height, 'command field'), true);
+    view.setUint32(at, xChecked, true);
+    view.setUint32(at + 4, yChecked, true);
+    view.setUint32(at + 8, widthChecked, true);
+    view.setUint32(at + 12, heightChecked, true);
     this.#commit(16);
   }
 
   setStencilReference(reference) {
+    const checked = u32(reference, 'command field');
     const at = this.#reserve(Opcode.SET_STENCIL_REFERENCE, 4);
-    this.#view.setUint32(at, u32(reference, 'command field'), true);
+    this.#view.setUint32(at, checked, true);
     this.#commit(4);
   }
 
   dispatch(x, y, z) {
+    const xChecked = u32(x, 'command field');
+    const yChecked = u32(y, 'command field');
+    const zChecked = u32(z, 'command field');
     const at = this.#reserve(Opcode.DISPATCH, 12);
     const view = this.#view;
-    view.setUint32(at, u32(x, 'command field'), true);
-    view.setUint32(at + 4, u32(y, 'command field'), true);
-    view.setUint32(at + 8, u32(z, 'command field'), true);
+    view.setUint32(at, xChecked, true);
+    view.setUint32(at + 4, yChecked, true);
+    view.setUint32(at + 8, zChecked, true);
     this.#commit(12);
   }
 
@@ -694,19 +743,23 @@ export class CommandEncoder {
   }
 
   destroyTexture(handle) {
+    const checked = u32(handle, 'handle', true);
     const at = this.#reserve(Opcode.DESTROY_TEXTURE, 4);
-    this.#view.setUint32(at, u32(handle, 'handle', true), true);
+    this.#view.setUint32(at, checked, true);
     this.#commit(4);
   }
 
   createBuffer(handle, size, usage, label = '') {
     const name = encodeUtf8(label);
+    const handleChecked = u32(handle, 'handle', true);
+    const sizeChecked = u64Value(size, 'size');
+    const usageChecked = u32(usage, 'usage');
     const length = 20 + name.length;
     const at = this.#reserve(Opcode.CREATE_BUFFER, length);
     const view = this.#view;
-    view.setUint32(at, u32(handle, 'handle', true), true);
-    setU64(view, at + 4, size, 'size');
-    view.setUint32(at + 12, u32(usage, 'usage'), true);
+    view.setUint32(at, handleChecked, true);
+    setU64(view, at + 4, sizeChecked, 'size');
+    view.setUint32(at + 12, usageChecked, true);
     view.setUint32(at + 16, name.length, true);
     this.#buf.set(name, at + 20);
     this.#commit(length);
@@ -714,11 +767,13 @@ export class CommandEncoder {
 
   writeBuffer(handle, offset, data) {
     if (!(data instanceof Uint8Array)) throw new TypeError('Buffer data must be a Uint8Array');
+    const handleChecked = u32(handle, 'handle', true);
+    const offsetChecked = u64Value(offset, 'offset');
     const length = 12 + data.byteLength;
     const at = this.#reserve(Opcode.WRITE_BUFFER, length);
     const view = this.#view;
-    view.setUint32(at, u32(handle, 'handle', true), true);
-    setU64(view, at + 4, offset, 'offset');
+    view.setUint32(at, handleChecked, true);
+    setU64(view, at + 4, offsetChecked, 'offset');
     this.#buf.set(data, at + 12);
     this.#commit(length);
   }
@@ -726,34 +781,42 @@ export class CommandEncoder {
   // An unmap, with the data written to the mapped range from `offset` on, which a range mapped for reading has none of.
   unmapBuffer(handle, offset, data) {
     if (!(data instanceof Uint8Array)) throw new TypeError('Buffer data must be a Uint8Array');
+    const handleChecked = u32(handle, 'handle', true);
+    const offsetChecked = u64Value(offset, 'unmap offset');
     const length = 12 + data.byteLength;
     const at = this.#reserve(Opcode.UNMAP_BUFFER, length);
     const view = this.#view;
-    view.setUint32(at, u32(handle, 'handle', true), true);
-    setU64(view, at + 4, offset, 'unmap offset');
+    view.setUint32(at, handleChecked, true);
+    setU64(view, at + 4, offsetChecked, 'unmap offset');
     this.#buf.set(data, at + 12);
     this.#commit(length);
   }
 
   readBuffer(request, handle, offset, size) {
+    const requestChecked = u32(request, 'request', true);
+    const handleChecked = u32(handle, 'handle', true);
+    const offsetChecked = u64Value(offset, 'offset');
+    const sizeChecked = u64Value(size, 'size');
     const at = this.#reserve(Opcode.READ_BUFFER, 24);
     const view = this.#view;
-    view.setUint32(at, u32(request, 'request', true), true);
-    view.setUint32(at + 4, u32(handle, 'handle', true), true);
-    setU64(view, at + 8, offset, 'offset');
-    setU64(view, at + 16, size, 'size');
+    view.setUint32(at, requestChecked, true);
+    view.setUint32(at + 4, handleChecked, true);
+    setU64(view, at + 8, offsetChecked, 'offset');
+    setU64(view, at + 16, sizeChecked, 'size');
     this.#commit(24);
   }
 
   destroyResource(handle) {
+    const checked = u32(handle, 'handle', true);
     const at = this.#reserve(Opcode.DESTROY_RESOURCE, 4);
-    this.#view.setUint32(at, u32(handle, 'handle', true), true);
+    this.#view.setUint32(at, checked, true);
     this.#commit(4);
   }
 
   destroyBuffer(handle) {
+    const checked = u32(handle, 'handle', true);
     const at = this.#reserve(Opcode.DESTROY_BUFFER, 4);
-    this.#view.setUint32(at, u32(handle, 'handle', true), true);
+    this.#view.setUint32(at, checked, true);
     this.#commit(4);
   }
 

@@ -215,6 +215,19 @@ test('an argument getter that records another command keeps both records intact'
   assert.deepEqual([0, 1, 2, 3].map(index => blend.getFloat64(index * 8, true)), [0.25, 0, 0, 0]);
 });
 
+test('a getter on a scalar argument that records another command keeps both records intact', () => {
+  // A scalar argument evaluates before the method runs, so a getter there records ahead of the draw.
+  const encoder = new CommandEncoder();
+  const holder = {};
+  Object.defineProperty(holder, 'vertices', { get() { encoder.setPipeline(9); return 3; } });
+  encoder.draw(holder.vertices, 1, 0, 0);
+  const records = decodeCommands(encoder.finish());
+  assert.deepEqual(records.map(record => record.opcode), [Opcode.SET_PIPELINE, Opcode.DRAW]);
+  assert.equal(new DataView(records[0].payload.buffer).getUint32(0, true), 9);
+  const args = new DataView(records[1].payload.buffer);
+  assert.deepEqual([0, 1, 2, 3].map(index => args.getUint32(index * 4, true)), [3, 1, 0, 0]);
+});
+
 test('beginRenderPass reads each attachment field once', () => {
   // A resolve getter that answers differently on each read must not split the flag from the handle.
   for (const [first, second] of [[null, 9], [9, null]]) {
