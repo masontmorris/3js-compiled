@@ -497,6 +497,7 @@ struct WindowState {
     content_root: ContentRoot,
     log: Log,
     frame_stats: bool,
+    overlay_counter: overlay::OverlayCounter,
     storage: Option<Rc<platform::storage::Store>>,
     cookies: Option<Rc<platform::storage::Store>>,
     scene: Option<String>,
@@ -594,6 +595,7 @@ impl<'a> Game<'a> {
         let mut window = WindowState {
             content_root,
             frame_stats: page.frame_stats,
+            overlay_counter: overlay::OverlayCounter::default(),
             log,
             storage: None,
             cookies: None,
@@ -698,7 +700,7 @@ impl<'a> Game<'a> {
             .put(Audio::with_recording(Rc::clone(&window.recording)));
         js.op_state()
             .borrow_mut()
-            .put(overlay::OverlayCounter::default());
+            .put(window.overlay_counter.clone());
         js.op_state().borrow_mut().put(State {
             commands: None,
             carried: None,
@@ -2955,6 +2957,37 @@ mod tests {
         );
         assert_eq!(std::fs::read(&path)?, saved);
         assert!(!dir.path().join("cookies.json.lock").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_counter_follows_document_navigation() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/dom-overlay-patch.js");
+        let mut game = Game::new(
+            entry,
+            Rc::new(RefCell::new(None)),
+            &runtime,
+            None,
+            (320, 200),
+            None,
+        )?;
+        finish_entry(&mut game)?;
+        game.frame()?;
+        let stats = game.overlay_counter();
+        stats.take();
+        game.js
+            .execute_script("test:navigate", "location.assign(location.href)")?;
+        game.frame()?;
+        finish_entry(&mut game)?;
+        game.overlay_counter().take();
+        game.js.execute_script("test:overlay", r#"
+            Deno.core.ops.op_overlay_frame(2, 2, new Uint8Array(16));
+            Deno.core.ops.op_overlay_patches(2, 2, new Uint32Array([0, 0, 1, 1]), new Uint8Array(16));
+        "#)?;
+        assert_eq!(stats.take(), [1, 1]);
         Ok(())
     }
 
