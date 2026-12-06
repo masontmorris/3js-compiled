@@ -291,9 +291,12 @@ test('a hole in dynamic offsets rejects, as the spread into words did', () => {
 });
 
 test('dynamic offsets accept any iterable and record the same bytes', () => {
-  // WebGPU takes an iterable of dynamic offsets, so a Set or a generator records like an array.
+  // WebGPU reads the offsets through their iterator, so a Set, a generator, or an array whose
+  // iterator yields other values records like a plain array.
   function* generated() { yield 256; yield 512; }
-  const streams = [[256, 512], new Set([256, 512]), generated()].map(offsets => {
+  const iterated = [0, 0];
+  iterated[Symbol.iterator] = generated;
+  const streams = [[256, 512], new Set([256, 512]), generated(), iterated].map(offsets => {
     const encoder = new CommandEncoder();
     encoder.setBindGroup(1, 7, offsets);
     return encoder.finish();

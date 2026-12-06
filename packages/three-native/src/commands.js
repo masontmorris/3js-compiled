@@ -629,9 +629,12 @@ export class CommandEncoder {
   }
 
   setBindGroup(index, handle, offsets) {
-    // WebGPU passes an iterable of dynamic offsets. Materialize it once here, where the value
-    // enters the recorder, and leave an array untouched so the draw path allocates nothing.
-    if (!Array.isArray(offsets)) offsets = Array.from(offsets);
+    // WebGPU reads the offsets through their iterator. Materialize here, where the value enters the
+    // recorder, unless it is an ordinary array whose iterator is the index order, which the draw
+    // path then reads without allocating anything.
+    if (!Array.isArray(offsets) || offsets[Symbol.iterator] !== Array.prototype[Symbol.iterator]) {
+      offsets = Array.from(offsets);
+    }
     const count = offsets.length;
     // The offsets spread into words at the base, so a hole arrived as undefined and u32 rejected it.
     const checked = this.#readValues(count, (i, read) => {
