@@ -1480,6 +1480,61 @@ mod tests {
     }
 
     #[test]
+    fn dom_overlay_scroll_clipped_gradient_and_image_match_a_full_repaint() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let entry = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/dom-overlay-scroll-patch.js"
+        );
+        let mut game = Game::new(
+            entry,
+            Rc::new(RefCell::new(None)),
+            &runtime,
+            None,
+            (200, 120),
+            None,
+        )?;
+        finish_entry(&mut game)?;
+        game.prepare_overlay_capture(Duration::from_secs(10))?;
+        let size = 200 * 120 * 4;
+        overlay_pixels(&mut game)?;
+        // The indicator behind each scrollport changes colour, so the dirty rectangle crosses the
+        // scrollport's fractional edge and only partly covers the scroll-clipped item. A patch must leave
+        // that item's pixels a full repaint would, edges included.
+        for step in 0..8 {
+            game.event(&serde_json::json!({"type": "patch", "step": step}))?;
+            let patch = overlay_pixels(&mut game)?;
+            // A resize away and back clears the painter's canvas, so the frame after it is a full
+            // repaint of the same document.
+            game.event(&serde_json::json!({"type": "resize", "width": 200, "height": 121}))?;
+            overlay_pixels(&mut game)?;
+            game.event(&serde_json::json!({"type": "resize", "width": 200, "height": 120}))?;
+            let full = overlay_pixels(&mut game)?;
+            anyhow::ensure!(full.len() == size, "overlay is {} bytes", full.len());
+            let differing = (0..size / 4)
+                .filter(|at| patch[at * 4..at * 4 + 4] != full[at * 4..at * 4 + 4])
+                .map(|at| {
+                    (
+                        at % 200,
+                        at / 200,
+                        patch[at * 4..at * 4 + 4].to_vec(),
+                        full[at * 4..at * 4 + 4].to_vec(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            anyhow::ensure!(
+                differing.is_empty(),
+                "step {step}: {} pixels differ inside the scrollports; each is x, y, patched, full: {:?}",
+                differing.len(),
+                &differing[..differing.len().min(8)]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn html_entry_and_inline_styles_paint_identical_overlays() -> Result<()> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

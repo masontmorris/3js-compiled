@@ -283,8 +283,9 @@ export function createOverlayPainter(document, submit, clear = () => {}, patch =
         ctx.rect(...dirty);
         ctx.clip();
         ctx.scale(scaleX, scaleY);
-        // Rectangle fills hold to the rectangle on the host's fast path when no scrollport clips them.
-        if (!restores) ctx[REPAINT_RECT](dirty);
+        // The host renders the whole scroll-clipped box and writes back only the rectangle, so a patch
+        // leaves the pixels a full repaint would, edges included.
+        ctx[REPAINT_RECT](dirty);
         restores++;
       }
       if (text) {

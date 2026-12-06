@@ -1,11 +1,16 @@
 use std::borrow::Cow;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deno_core::{OpState, op2};
 use deno_error::JsErrorBox;
 
 const MAX_DIMENSION: u32 = 8192;
+
+/// How many patches a frame keeps before folding them into a new full image. A frame clones its patch
+/// list on every submit, so a cap keeps that work bounded however many one-pixel changes a long-running
+/// HUD makes, without waiting for their bytes to reach half the image.
+const MAX_PATCHES: usize = 512;
 
 /// The pixels of one rectangle of the overlay, tightly packed, premultiplied RGBA8.
 #[derive(Clone)]
@@ -61,7 +66,9 @@ impl OverlayFrame {
     }
 
     /// Replaces the pixels of each `[x, y, width, height]` rectangle in `rects` with that rectangle of
-    /// `pixels`, a canvas of this frame's size. Patches past half the full image fold into one full image.
+    /// `pixels`, a canvas of this frame's size. Patches past half the full image, or past `MAX_PATCHES`,
+    /// fold into one full image so neither the bytes a texture replays nor the list a frame copies grows
+    /// without bound.
     fn patch(&mut self, rects: &[u32], pixels: &[u8]) -> Result<(), JsErrorBox> {
         if pixels.len() != self.full.len() {
             return Err(JsErrorBox::type_error(
@@ -104,12 +111,13 @@ impl OverlayFrame {
                 pixels: data.into(),
             });
         }
-        if patches
-            .iter()
-            .map(|patch| patch.pixels.len())
-            .sum::<usize>()
-            * 2
-            >= self.full.len()
+        if patches.len() >= MAX_PATCHES
+            || patches
+                .iter()
+                .map(|patch| patch.pixels.len())
+                .sum::<usize>()
+                * 2
+                >= self.full.len()
         {
             let mut full = self.full.to_vec();
             apply(&mut full, self.width, &patches);
@@ -157,10 +165,11 @@ impl OverlayFrame {
         Cow::Owned(pixels)
     }
 
-    /// The uploads that bring a texture to this frame's pixels, oldest first. `uploaded` names the snapshot
-    /// a compositor last wrote and how many of the patches after it that texture holds. A texture on a
-    /// snapshot this frame no longer leads back to gets the full image again.
-    fn uploads<'a>(&'a self, uploaded: Option<(&Weak<[u8]>, usize)>) -> Vec<Upload<'a>> {
+    /// The uploads that bring a texture to this frame's pixels, oldest first. `uploaded` holds the image a
+    /// compositor last wrote, by strong reference so its address cannot be handed to a later image, and
+    /// how many of the patches after it that texture holds. A texture on an image this frame no longer
+    /// leads back to gets the full image again.
+    fn uploads<'a>(&'a self, uploaded: Option<(&Arc<[u8]>, usize)>) -> Vec<Upload<'a>> {
         fn patch(patch: &OverlayPatch) -> Upload<'_> {
             Upload {
                 x: patch.x,
@@ -178,7 +187,7 @@ impl OverlayFrame {
         let resumed = uploaded.and_then(|(base, count)| {
             segments
                 .iter()
-                .position(|frame| std::ptr::eq(base.as_ptr(), Arc::as_ptr(&frame.full)))
+                .position(|frame| Arc::ptr_eq(base, &frame.full))
                 .map(|index| (index, count))
         });
         let mut uploads = Vec::new();
@@ -265,8 +274,9 @@ pub struct Compositor {
     pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     image: Option<(wgpu::Texture, wgpu::BindGroup)>,
-    /// The snapshot the texture holds, and how many of the patches after it it holds.
-    uploaded: Option<(Weak<[u8]>, usize)>,
+    /// The image the texture holds, and how many of the patches after it it holds. The strong reference
+    /// keeps the image, and its address, out of the allocator's hands until the next frame replaces it.
+    uploaded: Option<(Arc<[u8]>, usize)>,
 }
 
 impl Compositor {
@@ -332,7 +342,10 @@ impl Compositor {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                // COPY_SRC lets a test on a software adapter read the uploaded pixels back.
+                usage: wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -407,7 +420,7 @@ impl Compositor {
             pass.set_bind_group(0, group, &[]);
             pass.draw(0..3, 0..1);
         }
-        self.uploaded = Some((Arc::downgrade(&frame.full), frame.patches.len()));
+        self.uploaded = Some((Arc::clone(&frame.full), frame.patches.len()));
     }
 
     #[cfg(test)]
@@ -491,23 +504,18 @@ mod tests {
         assert_eq!(frame.uploads(None), fresh);
         // So does one on a snapshot from before the oldest image, here another overlay's.
         let other = compacted(0);
-        assert_eq!(
-            frame.uploads(Some((&Arc::downgrade(&other.full), 4))),
-            fresh
-        );
+        assert_eq!(frame.uploads(Some((&other.full, 4))), fresh);
         // A texture on the frame's own image catches up with the patches after the ones it holds.
-        let held = Arc::downgrade(&frame.full);
-        assert_eq!(frame.uploads(Some((&held, 0))), pending);
-        assert_eq!(frame.uploads(Some((&held, 1))), pending[1..]);
-        assert_eq!(frame.uploads(Some((&held, 2))), []);
+        assert_eq!(frame.uploads(Some((&frame.full, 0))), pending);
+        assert_eq!(frame.uploads(Some((&frame.full, 1))), pending[1..]);
+        assert_eq!(frame.uploads(Some((&frame.full, 2))), []);
         // A texture still on the image before the last compaction resumes from there, without the full image.
-        let previous = Arc::downgrade(&earlier.full);
         assert_eq!(
-            frame.uploads(Some((&previous, 0))),
+            frame.uploads(Some((&earlier.full, 0))),
             [missed.as_slice(), pending.as_slice()].concat()
         );
         assert_eq!(
-            frame.uploads(Some((&previous, 2))),
+            frame.uploads(Some((&earlier.full, 2))),
             [missed[2..].to_vec(), pending.to_vec()].concat()
         );
     }
@@ -516,7 +524,7 @@ mod tests {
     #[derive(Default)]
     struct Texture {
         pixels: Vec<u8>,
-        uploaded: Option<(Weak<[u8]>, usize)>,
+        uploaded: Option<(Arc<[u8]>, usize)>,
         full_uploads: usize,
     }
 
@@ -536,7 +544,7 @@ mod tests {
                         .copy_from_slice(&upload.pixels[offset * row..][..row]);
                 }
             }
-            self.uploaded = Some((Arc::downgrade(&frame.full), frame.patches.len()));
+            self.uploaded = Some((Arc::clone(&frame.full), frame.patches.len()));
             assert!(
                 self.pixels == expected,
                 "texture after frame {step} differs"
@@ -576,6 +584,55 @@ mod tests {
     }
 
     #[test]
+    fn small_patches_keep_the_stored_history_bounded() {
+        // A one-pixel indicator that toggles every frame. Even a million such patches would not reach half
+        // of a 1080p image, so a byte-only fold leaves a frame copying a longer list on every submit.
+        let size = (512usize, 512usize);
+        let mut canvas = vec![0u8; size.0 * size.1 * 4];
+        let mut frame = OverlayFrame::new(size.0 as u32, size.1 as u32, &canvas).unwrap();
+        for step in 0..20_000usize {
+            let x = step % size.0;
+            let y = step / size.0;
+            let at = (y * size.0 + x) * 4;
+            canvas[at..at + 4].copy_from_slice(&[1, 2, 3, 255]);
+            frame.patch(&[x as u32, y as u32, 1, 1], &canvas).unwrap();
+            assert!(
+                frame.patches.len() < MAX_PATCHES,
+                "step {step} stored {} patches",
+                frame.patches.len()
+            );
+            // What a submit replays: one image plus the patches of at most two segments.
+            let uploads = frame.uploads(None).len();
+            assert!(
+                uploads < MAX_PATCHES * 2 + 1,
+                "step {step} needs {uploads} uploads"
+            );
+        }
+        assert!(frame.earlier.is_some(), "the history never folded");
+    }
+
+    #[test]
+    fn a_recorded_snapshot_does_not_resume_a_later_image() {
+        // The compositor keeps the image its texture holds by strong reference, so the allocator cannot
+        // hand that address to another image between frames. A later image then gets the full upload
+        // rather than resuming from patches it never applied.
+        let first = OverlayFrame::new(4, 2, &[0; 32]).unwrap();
+        let recorded = (Arc::clone(&first.full), first.patches.len());
+        let address = Arc::as_ptr(&first.full);
+        drop(first);
+        let second = OverlayFrame::new(4, 2, &[7; 32]).unwrap();
+        assert_ne!(
+            Arc::as_ptr(&second.full),
+            address,
+            "the recorded image must stay allocated while the recording holds it"
+        );
+        let uploads = second.uploads(Some((&recorded.0, recorded.1)));
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[0].width, 4);
+        assert_eq!(uploads[0].pixels, &[7u8; 32]);
+    }
+
+    #[test]
     fn overlay_patches_reject_what_they_cannot_copy() {
         let mut frame = OverlayFrame::new(2, 2, &[7u8; 16]).unwrap();
         assert!(frame.patch(&[0, 0, 1, 1], &[0; 15]).is_err());
@@ -595,9 +652,9 @@ mod tests {
             );
         }
         assert!(frame.patches.is_empty() && frame.premultiplied_rgba().as_ref() == [7u8; 16]);
-        let other = Arc::downgrade(&OverlayFrame::new(1, 1, &[0; 4]).unwrap().full);
+        let other = OverlayFrame::new(1, 1, &[0; 4]).unwrap();
         assert_eq!(
-            frame.uploads(Some((&other, 0))),
+            frame.uploads(Some((&other.full, 0))),
             [Upload {
                 x: 0,
                 y: 0,

@@ -48,17 +48,47 @@ pub enum Paint {
 
 /// The drawing state a fill uses.
 #[derive(Deserialize, Clone, Debug)]
+#[serde(try_from = "StyleRepr")]
 pub struct Style {
     pub paint: Paint,
     pub alpha: f32,
     /// The canvas transform as `[a, b, c, d, e, f]`.
     pub transform: [f64; 6],
-    #[serde(default)]
     pub clips: Vec<Clip>,
     /// The device rectangle a partial repaint is held to, `[x, y, width, height]`. It is the draw's last
     /// clip, or its only one.
-    #[serde(default)]
     pub repaint: Option<[u16; 4]>,
+}
+
+/// The wire form of `Style`, checked where the request enters the host.
+#[derive(Deserialize)]
+struct StyleRepr {
+    paint: Paint,
+    alpha: f32,
+    transform: [f64; 6],
+    #[serde(default)]
+    clips: Vec<Clip>,
+    #[serde(default)]
+    repaint: Option<[u16; 4]>,
+}
+
+impl TryFrom<StyleRepr> for Style {
+    type Error = &'static str;
+
+    fn try_from(repr: StyleRepr) -> Result<Self, Self::Error> {
+        // `rendering_clips` drops the repaint rectangle from the end of `clips`, so there has to be a
+        // clip before it. Reject the pair here rather than slicing an empty list.
+        if repr.repaint.is_some() && repr.clips.is_empty() {
+            return Err("a canvas repaint rectangle needs a clip");
+        }
+        Ok(Self {
+            paint: repr.paint,
+            alpha: repr.alpha,
+            transform: repr.transform,
+            clips: repr.clips,
+            repaint: repr.repaint,
+        })
+    }
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -1333,6 +1363,19 @@ mod tests {
     }
     const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
+    fn rect_clip(x0: f64, y0: f64, x1: f64, y1: f64) -> Clip {
+        let mut path = BezPath::new();
+        path.move_to((x0, y0));
+        path.line_to((x1, y0));
+        path.line_to((x1, y1));
+        path.line_to((x0, y1));
+        path.close_path();
+        Clip {
+            path: Path(path),
+            fill_rule: FillRule::NonZero,
+        }
+    }
+
     /// Runs `draw` through the full-surface path, which every cropped path must reproduce pixel for pixel.
     fn render_full(
         painter: &mut Painter,
@@ -1921,6 +1964,99 @@ mod tests {
             Rect::new(2.0, 0.0, 7.0, 4.0),
         );
         assert_eq!(partial, full);
+    }
+
+    #[test]
+    fn a_repaint_rectangle_matches_a_full_repaint_through_a_scroll_clip() {
+        // A gradient and an image that overflow their scrollport and are redrawn inside a dirty rectangle
+        // that crosses the scrollport's anti-aliased edge. Rendering the full scroll-clipped box and
+        // writing back only the rectangle must leave the same bytes a full repaint does, with no allowed
+        // channel difference.
+        fn draw(painter: &mut Painter, surface: &mut Surface<'_>, style: &Style, image: &[u8]) {
+            painter.fill_rect(surface, style, Rect::new(10.0, 4.0, 70.0, 52.0));
+            painter.draw_image(
+                surface,
+                style,
+                image,
+                7,
+                true,
+                Rect::new(0.0, 0.0, 7.0, 5.0),
+                Rect::new(12.0, 6.0, 72.0, 58.0),
+                None,
+                true,
+            );
+        }
+        let (width, height) = (96u16, 64u16);
+        let scroll = rect_clip(14.3, 6.7, 62.9, 50.3);
+        let dirty = [30u16, 40, 20, 16];
+        let image: Vec<u8> = (0..7 * 5 * 4)
+            .map(|i| {
+                if i % 4 == 3 {
+                    255
+                } else {
+                    (i * 37 % 256) as u8
+                }
+            })
+            .collect();
+        let gradient = Style {
+            paint: Paint::Linear {
+                from: [10.0, 4.0],
+                to: [70.0, 52.0],
+                stops: vec![
+                    Stop {
+                        offset: 0.0,
+                        rgba: [1.0, 0.0, 0.0, 1.0],
+                    },
+                    Stop {
+                        offset: 0.6,
+                        rgba: [0.0, 0.8, 0.4, 0.7],
+                    },
+                    Stop {
+                        offset: 1.0,
+                        rgba: [0.0, 0.0, 1.0, 1.0],
+                    },
+                ],
+            },
+            alpha: 1.0,
+            transform: IDENTITY,
+            clips: vec![scroll.clone()],
+            repaint: None,
+        };
+        let mut painter = Painter::default();
+        let mut full = vec![0u8; width as usize * height as usize * 4];
+        draw(
+            &mut painter,
+            &mut surface(&mut full, width, height),
+            &gradient,
+            &image,
+        );
+        // A patch starts from that frame, clears the dirty rectangle as the overlay does, then redraws
+        // both items held to the rectangle.
+        let mut patched = full.clone();
+        for row in dirty[1] as usize..(dirty[1] + dirty[3]) as usize {
+            let start = (row * width as usize + dirty[0] as usize) * 4;
+            patched[start..start + dirty[2] as usize * 4].fill(0);
+        }
+        let style = Style {
+            clips: vec![
+                scroll,
+                rect_clip(
+                    f64::from(dirty[0]),
+                    f64::from(dirty[1]),
+                    f64::from(dirty[0] + dirty[2]),
+                    f64::from(dirty[1] + dirty[3]),
+                ),
+            ],
+            repaint: Some(dirty),
+            ..gradient.clone()
+        };
+        draw(
+            &mut painter,
+            &mut surface(&mut patched, width, height),
+            &style,
+            &image,
+        );
+        assert_eq!(patched, full);
     }
 
     #[test]

@@ -783,8 +783,8 @@ export class CanvasRenderingContext2D {
     host.fillRect(this.#pixels, this.#width, this.#height, { rect: [x, y, w, h], style: this.#style('fillStyle') });
     this.#changed();
   }
-  // Names the device rectangle a partial repaint is held to. With that rectangle as a draw's only
-  // clip, whole-pixel rectangle fills keep the pixels of a full repaint.
+  // Names the device rectangle a partial repaint is held to. The host renders every real clip and
+  // writes back only this rectangle, so a patch keeps the pixels a full repaint would.
   [REPAINT_RECT](rect) { this.#state.repaint = rect; }
 
   // Zeroes a rectangle of device pixels. The transform and clips do not apply.
