@@ -184,6 +184,27 @@ test('copyTo and drainTo keep record order and own the bytes they copied', () =>
   assert.deepEqual(decodeCommands(drained.finish()), []);
 });
 
+test('copyTo reaches an encoder from a second copy of the module, and an older encoder through append', async () => {
+  // A game bundle can carry its own copy of CommandEncoder, whose private fields another copy cannot
+  // touch. copyTo copies through the shared symbol instead, and falls back to the public append() for a
+  // destination that predates it.
+  const other = await import('../src/commands.js?second-copy');
+  const source = new CommandEncoder();
+  source.draw(1, 1, 0, 0);
+  source.draw(2, 1, 0, 0);
+  const destination = new other.CommandEncoder();
+  source.copyTo(destination);
+  assert.deepEqual(other.decodeCommands(destination.finish()).map(record => record.opcode),
+    [Opcode.DRAW, Opcode.DRAW]);
+
+  const legacy = new CommandEncoder();
+  source.copyTo({ append: (opcode, payload) => legacy.append(opcode, payload) });
+  const expected = new CommandEncoder();
+  expected.draw(1, 1, 0, 0);
+  expected.draw(2, 1, 0, 0);
+  assert.deepEqual(legacy.finish(), expected.finish());
+});
+
 test('a rejected command leaves earlier records and the stream exactly as they were', () => {
   const encoder = new CommandEncoder();
   encoder.draw(1, 1, 0, 0);

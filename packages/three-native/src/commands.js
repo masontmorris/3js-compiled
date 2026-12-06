@@ -67,6 +67,7 @@ const INITIAL_CAPACITY = 4096;
 // stays at what an ordinary frame needs.
 const RETAINED_CAPACITY = 4 * 1024 * 1024;
 const EMPTY = new Uint8Array(0);
+const APPEND_RAW = Symbol.for('threejsc.commandEncoder.appendRaw');
 const validOpcodes = new Set(Object.values(Opcode));
 
 function u32(value, name, nonzero = false) {
@@ -174,7 +175,7 @@ export class CommandEncoder {
     this.#view = new DataView(buf.buffer);
   }
 
-  #appendRaw(bytes, count) {
+  [APPEND_RAW](bytes, count) {
     const end = this.#offset + bytes.byteLength;
     if (end > 0xffffffff) throw new RangeError('Command stream is too large');
     this.#grow(end);
@@ -418,9 +419,24 @@ export class CommandEncoder {
   }
 
   // Records sit contiguously in the flat buffer, so a copy is one splice of already-encoded bytes.
+  // A bundle's copy of CommandEncoder can differ from the host shim's, so splice via a registered symbol
+  // or fall back to public append() if an older encoder does not expose it.
   copyTo(destination) {
     if (this.#count === 0) return;
-    destination.#appendRaw(this.#buf.subarray(HEADER_SIZE, this.#offset), this.#count);
+    const raw = this.#buf.subarray(HEADER_SIZE, this.#offset);
+    if (typeof destination[APPEND_RAW] === 'function') {
+      destination[APPEND_RAW](raw, this.#count);
+      return;
+    }
+    const view = this.#view;
+    let offset = HEADER_SIZE;
+    for (let i = 0; i < this.#count; i++) {
+      const opcode = view.getUint16(offset, true);
+      const length = view.getUint32(offset + 4, true);
+      offset += RECORD_SIZE;
+      destination.append(opcode, this.#buf.subarray(offset, offset + length));
+      offset += length;
+    }
   }
 
   drainTo(destination) {
