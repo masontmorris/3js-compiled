@@ -214,18 +214,25 @@ export function createOverlayPainter(document, submit, clear = () => {}, patch =
     // The canvas keeps its pixels when its size, fonts, and animation state are unchanged and a patch
     // callback exists, so only what changed repaints. Any other frame starts from a cleared canvas.
     const kept = !!patch && !animated && now >= transitionUntil
-      && previous?.items && previous.width === view.width && previous.height === view.height
+      && !!previous?.items && previous.width === view.width && previous.height === view.height
       && previous.fonts === fonts && canvas.width === width && canvas.height === height;
     if (canvas.width !== width) canvas.width = width;
     if (canvas.height !== height) canvas.height = height;
     const scaleX = width / view.width, scaleY = height / view.height;
+    // A frame that repaints in full reads no item descriptions. It records them only when the frame before
+    // left none, which is what lets the next change be a patch. A full frame that follows a patch records
+    // nothing, so the first change after it repaints in full as well.
+    const items = kept || !previous?.items ? visible.map(describe) : null;
+
+    // Whether a scrollport's clip leaves any of an item on screen.
+    function shows({ rect: { x, y, width, height }, clip }) {
+      return !clip || (Math.max(x, clip.left) < Math.min(x + width, clip.right) && Math.max(y, clip.top) < Math.min(y + height, clip.bottom));
+    }
 
     // One paint item with the device rectangle its pixels can reach, or null when a scrollport clips all of it,
     // and the values its pixels depend on. Equal `marks` between frames mean the item's pixels did not move.
     function describe(entry) {
       const { element, text, computed, rect: { x, y, width: w, height: h }, clip } = entry;
-      const port = clip && [Math.max(x, clip.left), Math.max(y, clip.top), Math.min(x + w, clip.right), Math.min(y + h, clip.bottom)];
-      const shows = !clip || (port[2] > port[0] && port[3] > port[1]);
       const bounds = ([left, top, right, bottom], margin) => {
         const x0 = Math.max(0, Math.floor(left * scaleX) - margin), y0 = Math.max(0, Math.floor(top * scaleY) - margin);
         const x1 = Math.min(width, Math.ceil(right * scaleX) + margin), y1 = Math.min(height, Math.ceil(bottom * scaleY) + margin);
@@ -239,11 +246,11 @@ export function createOverlayPainter(document, submit, clear = () => {}, patch =
         reach = [Math.min(x, x + left), Math.min(y, middle + top), Math.max(x + w, x + right), Math.max(y + h, middle + bottom)];
         margin = Math.ceil(spread * scaleX);
       }
-      if (clip && shows) {
+      if (clip && shows(entry)) {
         reach = [Math.max(reach[0], clip.left), Math.max(reach[1], clip.top), Math.min(reach[2], clip.right), Math.min(reach[3], clip.bottom)];
       }
       const marks = clip ? [clip.left, clip.top, clip.right, clip.bottom] : [null];
-      const box = shows ? bounds(reach, margin) : null;
+      const box = shows(entry) ? bounds(reach, margin) : null;
       if (text) return { ...entry, box, marks: [text, x, y, w, h, ...marks, computed.text.color, computed.font] };
       const background = backgroundPixels(computed);
       const image = element.localName === 'img' && element[PIXELS];
@@ -251,7 +258,6 @@ export function createOverlayPainter(document, submit, clear = () => {}, patch =
       return { ...entry, background, box, marks: [element, x, y, w, h, ...marks, color, borderColor, ...borders, ...padding,
         background, style.backgroundSize, style.backgroundPosition, style.backgroundRepeat, image, style.objectFit, style.objectPosition] };
     }
-    const items = visible.map(describe);
     // The dirty rectangles: none when every item kept its pixels, null when the canvas repaints in full.
     let rects = null;
     if (kept) {
@@ -265,7 +271,8 @@ export function createOverlayPainter(document, submit, clear = () => {}, patch =
 
     // Paints one item. `dirty` clips it to the rectangle being repainted when its box reaches past that
     // rectangle, so the pixels outside it, which an earlier frame painted, blend only once.
-    function draw({ element, text, computed, clip, rect: { x, y, width, height }, background }, dirty) {
+    function draw(item, dirty) {
+      const { element, text, computed, clip, rect: { x, y, width, height } } = item;
       let restores = 0;
       if (clip && (x < clip.left || y < clip.top || x + width > clip.right || y + height > clip.bottom)) {
         const left = Math.max(0, clip.left), top = Math.max(0, clip.top);
@@ -300,6 +307,7 @@ export function createOverlayPainter(document, submit, clear = () => {}, patch =
         }
         const [top, right, bottom, left] = computed.borders;
         const box = [x, y, width, height], paddingBox = inset(box, computed.borders);
+        const background = item.background ?? backgroundPixels(computed);
         if (background) drawImage(ctx, background, paddingBox, box, computed.style, view, true);
         if (computed.borderColor && (top || right || bottom || left)) {
           ctx.fillStyle = computed.borderColor;
@@ -319,7 +327,7 @@ export function createOverlayPainter(document, submit, clear = () => {}, patch =
     if (rects === null) {
       ctx.reset();
       ctx.scale(scaleX, scaleY);
-      for (const item of items) if (item.box) draw(item);
+      for (const item of items ?? visible) if (shows(item)) draw(item);
     } else {
       for (const [dx, dy, dw, dh] of rects) {
         ctx[CLEAR_DEVICE_RECT](dx, dy, dw, dh);

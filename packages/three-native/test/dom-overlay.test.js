@@ -1125,6 +1125,19 @@ test('an overlay repaints only the dirty rectangles and matches a full repaint',
   // Removing the last element in paint order must still clear its pixels.
   frames = hud.check(() => { document.body.lastElementChild.remove(); });
   assert.deepEqual(frames.map(frame => frame.full), [true]);
+  // A change past the patch path keeps its record, so the next change is a patch.
+  frames = hud.check(() => { timer.textContent = '3:00.000'; });
+  assert.equal(frames[0]?.full, undefined, 'a timer change after an oversized change must be a patch');
+  // A resize repaints in full without that record, so the next change repaints in full too. That full
+  // repaint keeps one, and the change after it is a patch again.
+  frames = hud.check(() => { hud.window.devicePixelRatio = 3; });
+  assert.deepEqual(frames.map(frame => frame.full), [true]);
+  frames = hud.check(() => { timer.style.left = '171px'; });
+  assert.deepEqual(frames.map(frame => frame.full), [true]);
+  frames = hud.check(() => { timer.textContent = '3:00.001'; });
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].full, undefined, 'a timer change after two full repaints must be a patch');
+  assert.equal(frames.draws, 1);
   // Removing everything clears the overlay.
   for (const element of document.body.children) element.remove();
   hud.paint();
