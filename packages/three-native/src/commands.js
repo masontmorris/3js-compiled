@@ -77,17 +77,25 @@ function u32(value, name, nonzero = false) {
   return value;
 }
 
+// Checks an unsigned 64-bit value without writing it, for a field read before its record is reserved.
+function u64Value(value, name) {
+  if (typeof value === 'bigint') {
+    if (value < 0n || value > 0xffffffffffffffffn) throw new RangeError(`Invalid ${name}`);
+    return value;
+  }
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value;
+  throw new RangeError(`Invalid ${name}`);
+}
+
 // Writes an unsigned 64-bit value little-endian. A safe integer converts through its low and high
 // 32-bit halves, which avoids the BigInt allocation a per-draw buffer range would otherwise make.
 function setU64(view, offset, value, name) {
+  u64Value(value, name);
   if (typeof value === 'bigint') {
-    if (value < 0n || value > 0xffffffffffffffffn) throw new RangeError(`Invalid ${name}`);
     view.setBigUint64(offset, value, true);
-  } else if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+  } else {
     view.setUint32(offset, value >>> 0, true);
     view.setUint32(offset + 4, Math.floor(value / 0x100000000), true);
-  } else {
-    throw new RangeError(`Invalid ${name}`);
   }
 }
 
@@ -104,13 +112,24 @@ function encodeUtf8(value) {
   return new Uint8Array(bytes);
 }
 
-// A pass's timestampWrites: the query set handle, or 0 for none, and the two write indexes, each 0xffffffff when absent.
+// A pass's timestampWrites read into plain values, so every getter has run before the record is reserved.
+function readTimestampWrites(timestamps) {
+  if (timestamps === null) return null;
+  const index = value => value === undefined ? 0xffffffff : u32(value, 'timestamp write index');
+  return {
+    querySet: u32(timestamps.querySet, 'query set handle', true),
+    begin: index(timestamps.begin),
+    end: index(timestamps.end),
+  };
+}
+
+// Writes the plain values from readTimestampWrites: the query set handle, or 0 for none, and the two write indexes,
+// each 0xffffffff when absent.
 function timestampWrites(view, offset, timestamps) {
   if (timestamps === null) return;
-  const index = value => value === undefined ? 0xffffffff : u32(value, 'timestamp write index');
-  view.setUint32(offset, u32(timestamps.querySet, 'query set handle', true), true);
-  view.setUint32(offset + 4, index(timestamps.begin), true);
-  view.setUint32(offset + 8, index(timestamps.end), true);
+  view.setUint32(offset, timestamps.querySet, true);
+  view.setUint32(offset + 4, timestamps.begin, true);
+  view.setUint32(offset + 8, timestamps.end, true);
 }
 
 export class Handles {
@@ -204,69 +223,100 @@ export class CommandEncoder {
     const format = descriptor.format;
     if (typeof format !== 'string' || !/^[a-z0-9-]+$/.test(format)) throw new TypeError('Invalid texture format');
     const label = encodeUtf8(descriptor.label ?? '');
+    const values = [u32(handle, 'handle', true), u32(descriptor.width, 'texture field'), u32(descriptor.height, 'texture field'),
+      u32(descriptor.layers, 'texture field'), u32(descriptor.mips, 'texture field'), u32(descriptor.samples, 'texture field'),
+      u32(descriptor.usage, 'texture field'), format.length, label.length];
     const length = 36 + format.length + label.length;
     const at = this.#reserve(Opcode.CREATE_TEXTURE, length);
     const view = this.#view;
-    const values = [u32(handle, 'handle', true), descriptor.width, descriptor.height, descriptor.layers, descriptor.mips, descriptor.samples, descriptor.usage, format.length, label.length];
-    values.forEach((value, index) => view.setUint32(at + index * 4, u32(value, 'texture field'), true));
+    values.forEach((value, index) => view.setUint32(at + index * 4, value, true));
     for (let i = 0; i < format.length; i++) this.#buf[at + 36 + i] = format.charCodeAt(i);
     this.#buf.set(label, at + 36 + format.length);
     this.#commit(length);
   }
 
   createSampler(handle, descriptor) {
+    const values = [u32(handle, 'handle', true), u32(descriptor.addressU, 'sampler field'), u32(descriptor.addressV, 'sampler field'),
+      u32(descriptor.addressW, 'sampler field'), u32(descriptor.mag, 'sampler field'), u32(descriptor.min, 'sampler field'),
+      u32(descriptor.mipmap, 'sampler field')];
+    const lodMin = descriptor.lodMin, lodMax = descriptor.lodMax;
+    const compare = u32(descriptor.compare, 'sampler compare'), anisotropy = u32(descriptor.anisotropy, 'sampler anisotropy');
+    if (!Number.isFinite(lodMin) || !Number.isFinite(lodMax)) throw new RangeError('Invalid sampler LOD');
     const at = this.#reserve(Opcode.CREATE_SAMPLER, 44);
     const view = this.#view;
-    const values = [u32(handle, 'handle', true), descriptor.addressU, descriptor.addressV, descriptor.addressW, descriptor.mag, descriptor.min, descriptor.mipmap];
-    values.forEach((value, index) => view.setUint32(at + index * 4, u32(value, 'sampler field'), true));
-    if (!Number.isFinite(descriptor.lodMin) || !Number.isFinite(descriptor.lodMax)) throw new RangeError('Invalid sampler LOD');
-    view.setFloat32(at + 28, descriptor.lodMin, true);
-    view.setFloat32(at + 32, descriptor.lodMax, true);
-    view.setUint32(at + 36, u32(descriptor.compare, 'sampler compare'), true);
-    view.setUint32(at + 40, u32(descriptor.anisotropy, 'sampler anisotropy'), true);
+    values.forEach((value, index) => view.setUint32(at + index * 4, value, true));
+    view.setFloat32(at + 28, lodMin, true);
+    view.setFloat32(at + 32, lodMax, true);
+    view.setUint32(at + 36, compare, true);
+    view.setUint32(at + 40, anisotropy, true);
     this.#commit(44);
   }
 
   createBindGroupLayout(handle, entries) {
-    const length = 8 + entries.length * 32;
+    const count = entries.length;
+    const checked = new Array(count);
+    for (let index = 0; index < count; index++) {
+      if (!(index in entries)) continue;
+      const entry = entries[index];
+      checked[index] = [u32(entry.binding, 'layout entry'), u32(entry.visibility, 'layout entry'), u32(entry.kind, 'layout entry'),
+        u32(entry.type, 'layout entry'), u32(entry.dimension, 'layout entry'), u32(entry.flags, 'layout entry'),
+        u64Value(entry.minSize, 'minimum binding size')];
+    }
+    const length = 8 + count * 32;
     const at = this.#reserve(Opcode.CREATE_BIND_GROUP_LAYOUT, length);
+    this.#buf.fill(0, at, at + length);
     const view = this.#view;
     view.setUint32(at, u32(handle, 'handle', true), true);
-    view.setUint32(at + 4, u32(entries.length, 'entry count'), true);
-    entries.forEach((entry, index) => {
+    view.setUint32(at + 4, count, true);
+    checked.forEach((fields, index) => {
+      if (!fields) return;
       const offset = at + 8 + index * 32;
-      [entry.binding, entry.visibility, entry.kind, entry.type, entry.dimension, entry.flags].forEach((value, i) =>
-        view.setUint32(offset + i * 4, u32(value, 'layout entry'), true));
-      setU64(view, offset + 24, entry.minSize, 'minimum binding size');
+      for (let i = 0; i < 6; i++) view.setUint32(offset + i * 4, fields[i], true);
+      setU64(view, offset + 24, fields[6], 'minimum binding size');
     });
     this.#commit(length);
   }
 
   createBindGroup(handle, layout, entries) {
-    const length = 12 + entries.length * 28;
+    const count = entries.length;
+    const checked = new Array(count);
+    for (let index = 0; index < count; index++) {
+      if (!(index in entries)) continue;
+      const entry = entries[index];
+      checked[index] = [u32(entry.binding, 'binding'), u32(entry.kind, 'binding kind'), u32(entry.handle, 'resource handle', true),
+        u64Value(entry.offset, 'buffer offset'), u64Value(entry.size, 'buffer size')];
+    }
+    const length = 12 + count * 28;
     const at = this.#reserve(Opcode.CREATE_BIND_GROUP, length);
+    this.#buf.fill(0, at, at + length);
     const view = this.#view;
     view.setUint32(at, u32(handle, 'handle', true), true);
     view.setUint32(at + 4, u32(layout, 'layout', true), true);
-    view.setUint32(at + 8, u32(entries.length, 'entry count'), true);
-    entries.forEach((entry, index) => {
+    view.setUint32(at + 8, count, true);
+    checked.forEach((fields, index) => {
+      if (!fields) return;
       const offset = at + 12 + index * 28;
-      view.setUint32(offset, u32(entry.binding, 'binding'), true);
-      view.setUint32(offset + 4, u32(entry.kind, 'binding kind'), true);
-      view.setUint32(offset + 8, u32(entry.handle, 'resource handle', true), true);
-      setU64(view, offset + 12, entry.offset, 'buffer offset');
-      setU64(view, offset + 20, entry.size, 'buffer size');
+      for (let i = 0; i < 3; i++) view.setUint32(offset + i * 4, fields[i], true);
+      setU64(view, offset + 12, fields[3], 'buffer offset');
+      setU64(view, offset + 20, fields[4], 'buffer size');
     });
     this.#commit(length);
   }
 
   createPipelineLayout(handle, layouts) {
-    const length = 8 + layouts.length * 4;
+    const count = layouts.length;
+    const checked = new Array(count);
+    for (let index = 0; index < count; index++) {
+      if (!(index in layouts)) continue;
+      checked[index] = u32(layouts[index], 'layout handle', true);
+    }
+    const length = 8 + count * 4;
     const at = this.#reserve(Opcode.CREATE_PIPELINE_LAYOUT, length);
+    this.#buf.fill(0, at, at + length);
     const view = this.#view;
     view.setUint32(at, u32(handle, 'handle', true), true);
-    view.setUint32(at + 4, u32(layouts.length, 'layout count'), true);
-    layouts.forEach((layout, index) => view.setUint32(at + 8 + index * 4, u32(layout, 'layout handle', true), true));
+    view.setUint32(at + 4, count, true);
+    checked.forEach((layout, index) => view.setUint32(at + 8 + index * 4, layout, true));
     this.#commit(length);
   }
 
@@ -292,12 +342,13 @@ export class CommandEncoder {
 
   // A copy between a buffer and a texture, as COPY_BUFFER_TO_TEXTURE or COPY_TEXTURE_TO_BUFFER.
   bufferTextureCopy(opcode, buffer, texture, extent) {
+    const values = [buffer.handle, buffer.bytesPerRow, buffer.rowsPerImage, texture.handle, texture.mip, texture.x, texture.y, texture.layer,
+      texture.aspect, extent.width, extent.height, extent.layers].map(value => u32(value, 'copy field'));
+    const offset = u64Value(buffer.offset, 'buffer offset');
     const at = this.#reserve(opcode, 56);
     const view = this.#view;
-    [buffer.handle, buffer.bytesPerRow, buffer.rowsPerImage, texture.handle, texture.mip, texture.x, texture.y, texture.layer,
-      texture.aspect, extent.width, extent.height, extent.layers]
-      .forEach((value, index) => view.setUint32(at + index * 4, u32(value, 'copy field'), true));
-    setU64(view, at + 48, buffer.offset, 'buffer offset');
+    values.forEach((value, index) => view.setUint32(at + index * 4, value, true));
+    setU64(view, at + 48, offset, 'buffer offset');
     this.#commit(56);
   }
 
@@ -325,58 +376,92 @@ export class CommandEncoder {
 
   // `timestamps` is a pass's timestampWrites as { querySet, begin, end } handles and indexes, or null.
   beginRenderPass(colors, depth, timestamps = null) {
-    const length = 4 + colors.length * 52 + 44;
+    const count = colors.length;
+    const attachments = new Array(count);
+    for (let index = 0; index < count; index++) {
+      if (!(index in colors)) continue;
+      const color = colors[index];
+      if (color === null) continue;
+      const clear = new Float64Array(4);
+      if (color.clear.length !== 4) throw new RangeError('Invalid clear color');
+      for (let i = 0; i < 4; i++) {
+        if (!(i in color.clear)) continue;
+        const component = color.clear[i];
+        if (!Number.isFinite(component)) throw new RangeError('Invalid clear color');
+        clear[i] = component;
+      }
+      attachments[index] = {
+        flags: 1 | (color.resolve === null ? 0 : 2),
+        view: u32(color.view, 'view handle'),
+        resolve: u32(color.resolve ?? 0, 'resolve handle'),
+        load: u32(color.load, 'load operation'),
+        store: u32(color.store, 'store operation'),
+        clear,
+      };
+    }
+    let depthValues = null;
+    if (depth !== null) {
+      depthValues = {
+        view: u32(depth.view, 'depth view', true),
+        flags: u32(depth.flags, 'depth flags'),
+        depthLoad: u32(depth.depthLoad, 'depth load'),
+        depthStore: u32(depth.depthStore, 'depth store'),
+        depthClear: depth.depthClear,
+        stencilLoad: u32(depth.stencilLoad, 'stencil load'),
+        stencilStore: u32(depth.stencilStore, 'stencil store'),
+        stencilClear: u32(depth.stencilClear, 'stencil clear'),
+      };
+      if (!Number.isFinite(depthValues.depthClear)) throw new RangeError('Invalid depth clear value');
+    }
+    const stamp = readTimestampWrites(timestamps);
+    const length = 4 + count * 52 + 44;
     const at = this.#reserve(Opcode.BEGIN_RENDER_PASS, length);
     const view = this.#view;
-    // A null attachment, an absent depth block and absent timestamps record as zero bytes, as the
-    // fresh payload this used to allocate left them.
+    // A null or absent attachment, an absent depth block and absent timestamps record as zero bytes,
+    // as the fresh payload this used to allocate left them.
     this.#buf.fill(0, at, at + length);
-    view.setUint32(at, u32(colors.length, 'color attachment count'), true);
-    colors.forEach((color, index) => {
+    view.setUint32(at, count, true);
+    attachments.forEach((color, index) => {
+      if (!color) return;
       const offset = at + 4 + index * 52;
-      if (color === null) return;
-      view.setUint32(offset, 1 | (color.resolve === null ? 0 : 2), true);
-      view.setUint32(offset + 4, u32(color.view, 'view handle'), true);
-      view.setUint32(offset + 8, u32(color.resolve ?? 0, 'resolve handle'), true);
-      view.setUint32(offset + 12, u32(color.load, 'load operation'), true);
-      view.setUint32(offset + 16, u32(color.store, 'store operation'), true);
-      if (color.clear.length !== 4) throw new RangeError('Invalid clear color');
-      color.clear.forEach((component, i) => {
-        if (!Number.isFinite(component)) throw new RangeError('Invalid clear color');
-        view.setFloat64(offset + 20 + i * 8, component, true);
-      });
+      view.setUint32(offset, color.flags, true);
+      view.setUint32(offset + 4, color.view, true);
+      view.setUint32(offset + 8, color.resolve, true);
+      view.setUint32(offset + 12, color.load, true);
+      view.setUint32(offset + 16, color.store, true);
+      for (let i = 0; i < 4; i++) view.setFloat64(offset + 20 + i * 8, color.clear[i], true);
     });
-    if (depth !== null) {
-      const offset = at + 4 + colors.length * 52;
-      view.setUint32(offset, u32(depth.view, 'depth view', true), true);
-      view.setUint32(offset + 4, u32(depth.flags, 'depth flags'), true);
-      view.setUint32(offset + 8, u32(depth.depthLoad, 'depth load'), true);
-      view.setUint32(offset + 12, u32(depth.depthStore, 'depth store'), true);
-      if (!Number.isFinite(depth.depthClear)) throw new RangeError('Invalid depth clear value');
-      view.setFloat32(offset + 16, depth.depthClear, true);
-      view.setUint32(offset + 20, u32(depth.stencilLoad, 'stencil load'), true);
-      view.setUint32(offset + 24, u32(depth.stencilStore, 'stencil store'), true);
-      view.setUint32(offset + 28, u32(depth.stencilClear, 'stencil clear'), true);
+    if (depthValues !== null) {
+      const offset = at + 4 + count * 52;
+      view.setUint32(offset, depthValues.view, true);
+      view.setUint32(offset + 4, depthValues.flags, true);
+      view.setUint32(offset + 8, depthValues.depthLoad, true);
+      view.setUint32(offset + 12, depthValues.depthStore, true);
+      view.setFloat32(offset + 16, depthValues.depthClear, true);
+      view.setUint32(offset + 20, depthValues.stencilLoad, true);
+      view.setUint32(offset + 24, depthValues.stencilStore, true);
+      view.setUint32(offset + 28, depthValues.stencilClear, true);
     }
-    timestampWrites(view, at + 4 + colors.length * 52 + 32, timestamps);
+    timestampWrites(view, at + 4 + count * 52 + 32, stamp);
     this.#commit(length);
   }
 
   beginComputePass(timestamps = null) {
+    const stamp = readTimestampWrites(timestamps);
     const at = this.#reserve(Opcode.BEGIN_COMPUTE_PASS, 12);
     this.#buf.fill(0, at, at + 12);
-    timestampWrites(this.#view, at, timestamps);
+    timestampWrites(this.#view, at, stamp);
     this.#commit(12);
   }
 
   createComputePipeline(handle, descriptor) {
     const label = encodeUtf8(descriptor.label);
     const entry = encodeUtf8(descriptor.entryPoint ?? '');
+    const values = [u32(handle, 'handle', true), u32(descriptor.layout, 'layout'), u32(descriptor.module, 'shader', true), label.length, entry.length];
     const length = 20 + label.length + entry.length;
     const at = this.#reserve(Opcode.CREATE_COMPUTE_PIPELINE, length);
     const view = this.#view;
-    [u32(handle, 'handle', true), u32(descriptor.layout, 'layout'), u32(descriptor.module, 'shader', true), label.length, entry.length]
-      .forEach((value, index) => view.setUint32(at + index * 4, value, true));
+    values.forEach((value, index) => view.setUint32(at + index * 4, value, true));
     this.#buf.set(label, at + 20);
     this.#buf.set(entry, at + 20 + label.length);
     this.#commit(length);
@@ -419,24 +504,10 @@ export class CommandEncoder {
   }
 
   // Records sit contiguously in the flat buffer, so a copy is one splice of already-encoded bytes.
-  // A bundle's copy of CommandEncoder can differ from the host shim's, so splice via a registered symbol
-  // or fall back to public append() if an older encoder does not expose it.
+  // A bundle carries its own copy of CommandEncoder, so the splice goes through a registered symbol both copies share.
   copyTo(destination) {
     if (this.#count === 0) return;
-    const raw = this.#buf.subarray(HEADER_SIZE, this.#offset);
-    if (typeof destination[APPEND_RAW] === 'function') {
-      destination[APPEND_RAW](raw, this.#count);
-      return;
-    }
-    const view = this.#view;
-    let offset = HEADER_SIZE;
-    for (let i = 0; i < this.#count; i++) {
-      const opcode = view.getUint16(offset, true);
-      const length = view.getUint32(offset + 4, true);
-      offset += RECORD_SIZE;
-      destination.append(opcode, this.#buf.subarray(offset, offset + length));
-      offset += length;
-    }
+    destination[APPEND_RAW](this.#buf.subarray(HEADER_SIZE, this.#offset), this.#count);
   }
 
   drainTo(destination) {
@@ -446,25 +517,37 @@ export class CommandEncoder {
   }
 
   words(opcode, values) {
-    const length = values.length * 4;
-    const at = this.#reserve(opcode, length);
-    const view = this.#view;
-    for (let index = 0; index < values.length; index++) {
-      view.setUint32(at + index * 4, u32(values[index], 'command field'), true);
+    const count = values.length;
+    const checked = new Array(count);
+    for (let index = 0; index < count; index++) {
+      if (!(index in values)) continue;
+      checked[index] = u32(values[index], 'command field');
     }
+    const length = count * 4;
+    const at = this.#reserve(opcode, length);
+    this.#buf.fill(0, at, at + length);
+    const view = this.#view;
+    checked.forEach((value, index) => view.setUint32(at + index * 4, value, true));
     this.#commit(length);
   }
 
   floats(opcode, values, size) {
-    const length = values.length * size;
-    const at = this.#reserve(opcode, length);
-    const view = this.#view;
-    for (let index = 0; index < values.length; index++) {
+    const count = values.length;
+    const checked = new Array(count);
+    for (let index = 0; index < count; index++) {
+      if (!(index in values)) continue;
       const value = values[index];
       if (!Number.isFinite(value)) throw new RangeError('Invalid command float');
+      checked[index] = value;
+    }
+    const length = count * size;
+    const at = this.#reserve(opcode, length);
+    this.#buf.fill(0, at, at + length);
+    const view = this.#view;
+    checked.forEach((value, index) => {
       if (size === 4) view.setFloat32(at + index * size, value, true);
       else view.setFloat64(at + index * size, value, true);
-    }
+    });
     this.#commit(length);
   }
 
@@ -487,13 +570,20 @@ export class CommandEncoder {
   }
 
   setBindGroup(index, handle, offsets) {
-    const length = 12 + offsets.length * 4;
+    const count = offsets.length;
+    const checked = new Array(count);
+    for (let i = 0; i < count; i++) {
+      if (!(i in offsets)) continue;
+      checked[i] = u32(offsets[i], 'command field');
+    }
+    const length = 12 + count * 4;
     const at = this.#reserve(Opcode.SET_BIND_GROUP, length);
+    this.#buf.fill(0, at, at + length);
     const view = this.#view;
     view.setUint32(at, u32(index, 'command field'), true);
     view.setUint32(at + 4, u32(handle, 'command field'), true);
-    view.setUint32(at + 8, u32(offsets.length, 'command field'), true);
-    for (let i = 0; i < offsets.length; i++) view.setUint32(at + 12 + i * 4, u32(offsets[i], 'command field'), true);
+    view.setUint32(at + 8, count, true);
+    checked.forEach((offset, i) => view.setUint32(at + 12 + i * 4, offset, true));
     this.#commit(length);
   }
 
@@ -556,29 +646,36 @@ export class CommandEncoder {
   }
 
   createTextureView(handle, texture, descriptor) {
+    const values = [u32(handle, 'handle', true), u32(texture, 'texture', true), u32(descriptor.baseMip, 'view field'),
+      u32(descriptor.mips, 'view field'), u32(descriptor.baseLayer, 'view field'), u32(descriptor.layers, 'view field'),
+      u32(descriptor.dimension, 'view field'), u32(descriptor.aspect, 'view field'), u32(descriptor.usage, 'view field')];
     const at = this.#reserve(Opcode.CREATE_TEXTURE_VIEW, 36);
     const view = this.#view;
-    const values = [u32(handle, 'handle', true), u32(texture, 'texture', true), descriptor.baseMip, descriptor.mips, descriptor.baseLayer, descriptor.layers, descriptor.dimension, descriptor.aspect, descriptor.usage];
-    values.forEach((value, index) => view.setUint32(at + index * 4, u32(value, 'view field'), true));
+    values.forEach((value, index) => view.setUint32(at + index * 4, value, true));
     this.#commit(36);
   }
 
   writeTexture(handle, descriptor, data) {
     if (!(data instanceof Uint8Array)) throw new TypeError('Texture data must be a Uint8Array');
+    const values = [u32(handle, 'handle', true), u32(descriptor.mip, 'texture field'), u32(descriptor.x, 'texture field'),
+      u32(descriptor.y, 'texture field'), u32(descriptor.layer, 'texture field'), u32(descriptor.bytesPerRow, 'texture field'),
+      u32(descriptor.rowsPerImage, 'texture field'), u32(descriptor.width, 'texture field'), u32(descriptor.height, 'texture field'),
+      u32(descriptor.layers, 'texture field')];
     const length = 40 + data.length;
     const at = this.#reserve(Opcode.WRITE_TEXTURE, length);
     const view = this.#view;
-    const values = [u32(handle, 'handle', true), descriptor.mip, descriptor.x, descriptor.y, descriptor.layer, descriptor.bytesPerRow, descriptor.rowsPerImage, descriptor.width, descriptor.height, descriptor.layers];
-    values.forEach((value, index) => view.setUint32(at + index * 4, u32(value, 'texture field'), true));
+    values.forEach((value, index) => view.setUint32(at + index * 4, value, true));
     this.#buf.set(data, at + 40);
     this.#commit(length);
   }
 
   readTexture(request, handle, descriptor) {
+    const values = [u32(request, 'request', true), u32(handle, 'handle', true), u32(descriptor.mip, 'texture field'),
+      u32(descriptor.x, 'texture field'), u32(descriptor.y, 'texture field'), u32(descriptor.layer, 'texture field'),
+      u32(descriptor.width, 'texture field'), u32(descriptor.height, 'texture field')];
     const at = this.#reserve(Opcode.READ_TEXTURE, 32);
     const view = this.#view;
-    const values = [u32(request, 'request', true), u32(handle, 'handle', true), descriptor.mip, descriptor.x, descriptor.y, descriptor.layer, descriptor.width, descriptor.height];
-    values.forEach((value, index) => view.setUint32(at + index * 4, u32(value, 'texture field'), true));
+    values.forEach((value, index) => view.setUint32(at + index * 4, value, true));
     this.#commit(32);
   }
 

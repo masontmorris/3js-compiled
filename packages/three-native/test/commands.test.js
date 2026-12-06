@@ -184,10 +184,9 @@ test('copyTo and drainTo keep record order and own the bytes they copied', () =>
   assert.deepEqual(decodeCommands(drained.finish()), []);
 });
 
-test('copyTo reaches an encoder from a second copy of the module, and an older encoder through append', async () => {
+test('copyTo reaches an encoder from a second copy of the module', async () => {
   // A game bundle can carry its own copy of CommandEncoder, whose private fields another copy cannot
-  // touch. copyTo copies through the shared symbol instead, and falls back to the public append() for a
-  // destination that predates it.
+  // touch. copyTo copies through the shared symbol both copies define.
   const other = await import('../src/commands.js?second-copy');
   const source = new CommandEncoder();
   source.draw(1, 1, 0, 0);
@@ -196,13 +195,36 @@ test('copyTo reaches an encoder from a second copy of the module, and an older e
   source.copyTo(destination);
   assert.deepEqual(other.decodeCommands(destination.finish()).map(record => record.opcode),
     [Opcode.DRAW, Opcode.DRAW]);
+});
 
-  const legacy = new CommandEncoder();
-  source.copyTo({ append: (opcode, payload) => legacy.append(opcode, payload) });
-  const expected = new CommandEncoder();
-  expected.draw(1, 1, 0, 0);
-  expected.draw(2, 1, 0, 0);
-  assert.deepEqual(legacy.finish(), expected.finish());
+test('an argument getter that records another command keeps both records intact', () => {
+  // setBlendConstant reads its color array; a getter there must not land inside the record being written.
+  const encoder = new CommandEncoder();
+  const color = [0, 0, 0, 0];
+  Object.defineProperty(color, 0, {
+    get() {
+      encoder.draw(7, 1, 0, 0);
+      return 0.25;
+    },
+  });
+  encoder.floats(Opcode.SET_BLEND_CONSTANT, color, 8);
+  const records = decodeCommands(encoder.finish());
+  assert.deepEqual(records.map(record => record.opcode), [Opcode.DRAW, Opcode.SET_BLEND_CONSTANT]);
+  assert.equal(new DataView(records[0].payload.buffer).getUint32(0, true), 7);
+  const blend = new DataView(records[1].payload.buffer);
+  assert.deepEqual([0, 1, 2, 3].map(index => blend.getFloat64(index * 8, true)), [0.25, 0, 0, 0]);
+});
+
+test('a hole in a layout list records a zero handle, not the previous frame handle', () => {
+  const encoder = new CommandEncoder();
+  encoder.createPipelineLayout(1, [11, 12]);
+  encoder.finish();
+  const layouts = [21];
+  layouts[2] = 23;
+  encoder.createPipelineLayout(2, layouts);
+  const records = decodeCommands(encoder.finish());
+  const view = new DataView(records[0].payload.buffer);
+  assert.deepEqual([0, 1, 2, 3].map(index => view.getUint32(index * 4, true)), [2, 3, 21, 0]);
 });
 
 test('a rejected command leaves earlier records and the stream exactly as they were', () => {
