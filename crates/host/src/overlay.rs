@@ -759,6 +759,100 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a software adapter (WARP)"]
+    fn overlay_texture_matches_a_full_repaint_through_compaction_a_skip_and_a_resize() {
+        use threejsc_gpu::{GPU_TIMEOUT, map_buffer};
+        use wgpu::TextureFormat;
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))
+        .expect("a DX12 software adapter is required for overlay uploads");
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let mut compositor = Compositor::new(&device, TextureFormat::Rgba8Unorm);
+        // Every pixel the compositor's texture holds, as tightly packed rows.
+        let readback = |texture: &wgpu::Texture, size: (u32, u32)| {
+            let stride: u32 = 256;
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: u64::from(stride) * u64::from(size.1),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                texture.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(stride),
+                        rows_per_image: None,
+                    },
+                },
+                wgpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit([encoder.finish()]);
+            let slice = buffer.slice(..);
+            map_buffer(
+                &device,
+                slice,
+                wgpu::MapMode::Read,
+                Instant::now() + GPU_TIMEOUT,
+            )
+            .unwrap();
+            let bytes = slice.get_mapped_range().unwrap();
+            let row = size.0 as usize * 4;
+            let mut pixels = Vec::with_capacity(row * size.1 as usize);
+            for at in 0..size.1 as usize {
+                pixels.extend_from_slice(&bytes[at * stride as usize..][..row]);
+            }
+            pixels
+        };
+        let size = (8, 4);
+        let mut frame = OverlayFrame::new(size.0, size.1, &[10; 128]).unwrap();
+        let mut expected = vec![10u8; 128];
+        let mut encoder = device.create_command_encoder(&Default::default());
+        compositor.encode(&device, &queue, &mut encoder, [], &frame, None);
+        for step in 1..=8u32 {
+            let rect = [(step * 3) % 6, (step * 2) % 3, 3, 2];
+            let value = step as u8 * 9;
+            frame.patch(&rect, &canvas(size, rect, value, 0)).unwrap();
+            paint(&mut expected, size.0, rect, value);
+            // Step 5 has no overlay, so the compositor keeps a texture that the next encode resumes.
+            if step != 5 {
+                compositor.encode(&device, &queue, &mut encoder, [], &frame, None);
+            }
+        }
+        assert!(frame.earlier.is_some(), "no compaction ran");
+        assert_eq!(frame.premultiplied_rgba().as_ref(), expected);
+        assert_eq!(readback(compositor.texture(), size), expected);
+        // A resized overlay recreates the texture and uploads the full image again.
+        let size = (5, 3);
+        let mut frame = OverlayFrame::new(size.0, size.1, &[3; 60]).unwrap();
+        let mut expected = vec![3u8; 60];
+        compositor.encode(&device, &queue, &mut encoder, [], &frame, None);
+        frame
+            .patch(&[1, 1, 3, 2], &canvas(size, [1, 1, 3, 2], 77, 0))
+            .unwrap();
+        paint(&mut expected, size.0, [1, 1, 3, 2], 77);
+        compositor.encode(&device, &queue, &mut encoder, [], &frame, None);
+        assert_eq!(frame.premultiplied_rgba().as_ref(), expected);
+        assert_eq!(readback(compositor.texture(), size), expected);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires a Vulkan software adapter (Mesa lavapipe)"]

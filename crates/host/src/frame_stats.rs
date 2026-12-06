@@ -138,6 +138,8 @@ impl FrameStats {
                 writeln!(out, "  {stage}: n/a")?;
             }
         }
+        // Submits run on game order while blocks write on render-completion order, so a block can count
+        // a submit whose frame the next block records; the totals stay exact over the run, which is what this line reports.
         let [full, patched] = self.overlay.take();
         writeln!(out, "  overlay frames: {full} full, {patched} patched")
     }
