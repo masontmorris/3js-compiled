@@ -1067,6 +1067,22 @@ function patchedHud() {
   };
 }
 
+test('a color edit preserves an angled oblique label font', () => {
+  const hud = patchedHud();
+  hud.document.body.innerHTML = '<div style="position:fixed;width:50px;height:30px;top:10px;font:12px serif">A</div>'
+    + '<div id="label" style="position:fixed;width:50px;height:30px;top:70px;font-size:20px;font-style:oblique 12deg;color:red">B</div>'
+    + '<div id="last" style="position:fixed;width:50px;height:30px;top:140px;font:40px serif">C</div>';
+  hud.paint();
+  hud.document.getElementById('last').style.color = 'green';
+  hud.paint();
+  const label = hud.document.getElementById('label');
+  const sizes = [], text = hud.host.text;
+  hud.host.text = (...args) => { if (args[3].text === 'B') sizes.push(args[3].font.size); text(...args); };
+  const frames = hud.check(() => { label.style.color = 'blue'; });
+  assert.equal(frames[0].full, undefined);
+  assert.deepEqual(sizes, [20, 20]);
+});
+
 test('an overlay repaints only the dirty rectangles and matches a full repaint', () => {
   const hud = patchedHud();
   const { panel, timer, speed, records, port, row, wide, ghost, document } = hud;
