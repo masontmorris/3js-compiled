@@ -86,6 +86,7 @@ function textInk(ctx, font, text, cache) {
 // The disjoint device rectangles, as [x, y, width, height], that cover `boxes`, or null when they cover too
 // much of the surface to be worth patching.
 export function dirtyRects(boxes, width, height) {
+  boxes = boxes.filter(Boolean);
   if (boxes.length > 64) return null;
   const absorb = (rects, box) => {
     let [x0, y0, x1, y1] = box;
@@ -94,6 +95,7 @@ export function dirtyRects(boxes, width, height) {
       if (x0 > other[2] + DIRTY_GAP || x1 < other[0] - DIRTY_GAP || y0 > other[3] + DIRTY_GAP || y1 < other[1] - DIRTY_GAP) continue;
       [x0, y0, x1, y1] = [Math.min(x0, other[0]), Math.min(y0, other[1]), Math.max(x1, other[2]), Math.max(y1, other[3])];
       rects.splice(i, 1);
+      i = rects.length;
     }
     rects.push([x0, y0, x1, y1]);
   };

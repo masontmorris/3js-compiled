@@ -1225,6 +1225,9 @@ test('an element stops making the overlay dirty when its animation ends', async 
 
 test('dirty rectangles merge what touches and stay apart otherwise', () => {
   assert.deepEqual(dirtyRects([[0, 0, 10, 10], [12, 0, 20, 10], [100, 100, 110, 110]], 200, 100), [[0, 0, 20, 10], [100, 100, 10, 10]]);
+  const bridge = [[0, 0, 40, 5], [0, 20, 10, 30], [35, 4, 45, 35]];
+  assert.deepEqual(dirtyRects(bridge, 200, 100), [[0, 0, 45, 35]]);
+  assert.deepEqual(dirtyRects(bridge, 100, 40), [[0, 0, 45, 35]]);
   // Too many rectangles merge in pairs until few remain, and never overlap.
   const many = Array.from({ length: 40 }, (_, i) => [(i % 8) * 20, Math.floor(i / 8) * 20, (i % 8) * 20 + 5, Math.floor(i / 8) * 20 + 5]);
   const merged = dirtyRects(many, 200, 100);
@@ -1238,6 +1241,20 @@ test('dirty rectangles merge what touches and stay apart otherwise', () => {
   // A rectangle past two fifths of the surface, or too many boxes to merge, repaints in full.
   assert.equal(dirtyRects([[0, 0, 200, 60]], 200, 100), null);
   assert.equal(dirtyRects(Array.from({ length: 65 }, () => [0, 0, 1, 1]), 200, 100), null);
+});
+
+test('editing clipped rows submits no frame', () => {
+  const hud = patchedHud();
+  const { document, paint, frames } = hud;
+  const port = document.createElement('div');
+  port.style.cssText = 'position:fixed;left:300px;top:40px;width:100px;height:10px;overflow:hidden';
+  port.innerHTML = '<div style="height:20px"></div>' + Array.from({ length: 33 }, () => '<div style="height:5px;background:red"></div>').join('');
+  document.body.append(port);
+  paint();
+  const before = frames.length;
+  for (const row of [...port.children].slice(1)) row.style.background = 'blue';
+  paint();
+  assert.equal(frames.length, before);
 });
 
 test('a background image that finishes decoding while scrolled out still paints when it scrolls back', async () => {
