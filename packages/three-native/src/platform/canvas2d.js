@@ -402,6 +402,17 @@ export class FontFaceSet extends EventTarget {
 
 defineHandlers(FontFaceSet.prototype, ['loading', 'loadingdone', 'loadingerror']);
 
+// The faces of a font set and the descriptors that choose fonts for text, as one array per set. The array keeps
+// its identity until one of them changes, so layout and paint compare identities instead of reading every face.
+const fontStates = new WeakMap();
+export function fontState(fonts) {
+  const state = [...fonts].map(face => [face.family, face.style, face.weightRange[0], face.weightRange[1], face.unicodeRange, face.status, face.faceId]);
+  const previous = fontStates.get(fonts);
+  if (previous && state.length === previous.length && state.every((field, i) => field.every((value, j) => value === previous[i][j]))) return previous;
+  fontStates.set(fonts, state);
+  return state;
+}
+
 export class CanvasGradient {
   constructor(geometry) {
     this.geometry = geometry;

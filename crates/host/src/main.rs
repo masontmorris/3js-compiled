@@ -733,7 +733,7 @@ fn run(
     let interval = forced.unwrap_or_else(|| display_interval(&window));
     log(log_file, &format!("display interval {interval:.4} ms"))?;
     game.set_display_interval(interval)?;
-    game.set_vsync(options.vsync)?;
+    game.set_display_paces(options.vsync)?;
     if let Some(ms) = forced {
         game.set_frame_pacing(ms)?;
     }

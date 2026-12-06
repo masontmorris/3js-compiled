@@ -84,6 +84,288 @@ test('buffer operations preserve their binary fields and reject invalid handles'
   assert.throws(() => encoder.writeBuffer(7, 0, [1, 2, 3, 4]));
 });
 
+// The wire format the executor reads, built independently of the encoder.
+function referenceStream(frame, records) {
+  let size = 20;
+  for (const { payload } of records) size += 8 + payload.length;
+  const bytes = new Uint8Array(size);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(0, 0x43534a33, true);
+  view.setUint16(4, 10, true);
+  view.setUint32(8, size, true);
+  view.setUint32(12, frame, true);
+  view.setUint32(16, records.length, true);
+  let offset = 20;
+  for (const { opcode, payload } of records) {
+    view.setUint16(offset, opcode, true);
+    view.setUint32(offset + 4, payload.length, true);
+    bytes.set(payload, offset + 8);
+    offset += 8 + payload.length;
+  }
+  return bytes;
+}
+
+function wordPayload(...values) {
+  const payload = new Uint8Array(values.length * 4);
+  const view = new DataView(payload.buffer);
+  values.forEach((value, index) => view.setUint32(index * 4, value, true));
+  return payload;
+}
+
+function bufferRangePayload(slot, handle, offset, size) {
+  const payload = new Uint8Array(24);
+  const view = new DataView(payload.buffer);
+  view.setUint32(0, slot, true);
+  view.setUint32(4, handle, true);
+  view.setBigUint64(8, BigInt(offset), true);
+  view.setBigUint64(16, BigInt(size), true);
+  return payload;
+}
+
+test('a frame over the starting buffer size encodes byte for byte', () => {
+  const encoder = new CommandEncoder();
+  const expected = [];
+  for (let i = 0; i < 300; i++) {
+    encoder.setPipeline(3 + (i % 5));
+    expected.push({ opcode: Opcode.SET_PIPELINE, payload: wordPayload(3 + (i % 5)) });
+
+    encoder.setBindGroup(i % 4, 100, [i, 2 * i]);
+    expected.push({ opcode: Opcode.SET_BIND_GROUP, payload: wordPayload(i % 4, 100, 2, i, 2 * i) });
+
+    encoder.bufferRange(Opcode.SET_VERTEX_BUFFER, 0, 7, 4 * i, 64);
+    expected.push({ opcode: Opcode.SET_VERTEX_BUFFER, payload: bufferRangePayload(0, 7, 4 * i, 64) });
+
+    encoder.draw(i, 1, 0, 0);
+    expected.push({ opcode: Opcode.DRAW, payload: wordPayload(i, 1, 0, 0) });
+
+    encoder.drawIndexed(i, 2, 3, 0xffffffff, 0);
+    expected.push({ opcode: Opcode.DRAW_INDEXED, payload: wordPayload(i, 2, 3, 0xffffffff, 0) });
+
+    encoder.setScissor(0, 0, i + 1, i + 1);
+    expected.push({ opcode: Opcode.SET_SCISSOR, payload: wordPayload(0, 0, i + 1, i + 1) });
+  }
+  const upload = new Uint8Array(6000).fill(9);
+  encoder.writeBuffer(9, 32, upload);
+  const uploadPayload = new Uint8Array(12 + upload.length);
+  new DataView(uploadPayload.buffer).setUint32(0, 9, true);
+  new DataView(uploadPayload.buffer).setBigUint64(4, 32n, true);
+  uploadPayload.set(upload, 12);
+  expected.push({ opcode: Opcode.WRITE_BUFFER, payload: uploadPayload });
+
+  const stream = encoder.finish(7);
+  assert.deepEqual(stream, referenceStream(7, expected));
+  assert.equal(decodeCommands(stream).length, expected.length);
+});
+
+test('copyTo and drainTo keep record order and own the bytes they copied', () => {
+  const source = new CommandEncoder();
+  source.draw(1, 1, 0, 0);
+  source.draw(2, 1, 0, 0);
+  const destination = new CommandEncoder();
+  destination.setScissor(0, 0, 4, 4);
+  source.copyTo(destination);
+  assert.deepEqual(decodeCommands(source.finish()).map(record => record.opcode),
+    [Opcode.DRAW, Opcode.DRAW], 'copying leaves the source records in place');
+  // Reuse the source buffer before the destination is finished: a copy that shared the
+  // source's bytes would now hold the new draw instead of the two it copied.
+  source.draw(9, 9, 9, 9);
+  const copied = destination.finish();
+  assert.deepEqual(decodeCommands(copied).map(record => record.opcode),
+    [Opcode.SET_SCISSOR, Opcode.DRAW, Opcode.DRAW]);
+  const values = decodeCommands(copied).slice(1).map(record => new DataView(record.payload.buffer).getUint32(0, true));
+  assert.deepEqual(values, [1, 2], 'the destination holds its own copy of the source records');
+  assert.deepEqual(decodeCommands(source.finish()).map(record => record.opcode), [Opcode.DRAW]);
+
+  const drained = new CommandEncoder();
+  drained.draw(5, 1, 0, 0);
+  const target = new CommandEncoder();
+  drained.drainTo(target);
+  assert.equal(drained.empty, true);
+  assert.deepEqual(decodeCommands(target.finish()).map(record => record.opcode), [Opcode.DRAW]);
+  assert.deepEqual(decodeCommands(drained.finish()), []);
+});
+
+test('drainTo releases a backing buffer grown past the retained capacity', () => {
+  const capacity = encoder => encoder[Symbol.for('threejsc.commandEncoder.capacity')]();
+  const upload = new Uint8Array(5 * 1024 * 1024).fill(9);
+  const source = new CommandEncoder();
+  source.writeBuffer(1, 0, upload);
+  const grown = capacity(source);
+  const finished = new CommandEncoder();
+  finished.writeBuffer(1, 0, upload);
+  finished.finish();
+  assert.ok(grown > capacity(finished), 'the upload grows the buffer past what finish retains');
+  const destination = new CommandEncoder();
+  source.drainTo(destination);
+  assert.equal(source.empty, true);
+  assert.ok(grown > capacity(source), 'a drained encoder releases its oversize buffer');
+  assert.equal(capacity(source), capacity(finished), 'drainTo shrinks under the same rule finish uses');
+  const moved = decodeCommands(destination.finish());
+  assert.deepEqual(moved.map(record => record.opcode), [Opcode.WRITE_BUFFER]);
+  assert.equal(moved[0].payload.byteLength, 12 + upload.length);
+});
+
+test('copyTo reaches an encoder from a second copy of the module', async () => {
+  // A game bundle can carry its own copy of CommandEncoder, whose private fields another copy cannot
+  // touch. copyTo copies through the shared symbol both copies define.
+  const other = await import('../src/commands.js?second-copy');
+  const source = new CommandEncoder();
+  source.draw(1, 1, 0, 0);
+  source.draw(2, 1, 0, 0);
+  const destination = new other.CommandEncoder();
+  source.copyTo(destination);
+  assert.deepEqual(other.decodeCommands(destination.finish()).map(record => record.opcode),
+    [Opcode.DRAW, Opcode.DRAW]);
+});
+
+test('an argument getter that records another command keeps both records intact', () => {
+  // setBlendConstant reads its color array; a getter there must not land inside the record being written.
+  const encoder = new CommandEncoder();
+  const color = [0, 0, 0, 0];
+  Object.defineProperty(color, 0, {
+    get() {
+      encoder.draw(7, 1, 0, 0);
+      return 0.25;
+    },
+  });
+  encoder.floats(Opcode.SET_BLEND_CONSTANT, color, 8);
+  const records = decodeCommands(encoder.finish());
+  assert.deepEqual(records.map(record => record.opcode), [Opcode.DRAW, Opcode.SET_BLEND_CONSTANT]);
+  assert.equal(new DataView(records[0].payload.buffer).getUint32(0, true), 7);
+  const blend = new DataView(records[1].payload.buffer);
+  assert.deepEqual([0, 1, 2, 3].map(index => blend.getFloat64(index * 8, true)), [0.25, 0, 0, 0]);
+});
+
+test('a getter on a scalar argument that records another command keeps both records intact', () => {
+  // A scalar argument evaluates before the method runs, so a getter there records ahead of the draw.
+  const encoder = new CommandEncoder();
+  const holder = {};
+  Object.defineProperty(holder, 'vertices', { get() { encoder.setPipeline(9); return 3; } });
+  encoder.draw(holder.vertices, 1, 0, 0);
+  const records = decodeCommands(encoder.finish());
+  assert.deepEqual(records.map(record => record.opcode), [Opcode.SET_PIPELINE, Opcode.DRAW]);
+  assert.equal(new DataView(records[0].payload.buffer).getUint32(0, true), 9);
+  const args = new DataView(records[1].payload.buffer);
+  assert.deepEqual([0, 1, 2, 3].map(index => args.getUint32(index * 4, true)), [3, 1, 0, 0]);
+});
+
+test('beginRenderPass reads each attachment field once', () => {
+  // A resolve getter that answers differently on each read must not split the flag from the handle.
+  for (const [first, second] of [[null, 9], [9, null]]) {
+    const encoder = new CommandEncoder();
+    let reads = 0;
+    const color = { view: 7, load: 1, store: 1, clear: [0, 0, 0, 1] };
+    Object.defineProperty(color, 'resolve', { get() { reads++; return reads === 1 ? first : second; } });
+    encoder.beginRenderPass([color], null);
+    const view = new DataView(decodeCommands(encoder.finish())[0].payload.buffer);
+    assert.equal(view.getUint32(4, true), first === null ? 1 : 3);
+    assert.equal(view.getUint32(12, true), first ?? 0);
+  }
+  // A clear getter that answers a fresh array per read still records one array's components.
+  const encoder = new CommandEncoder();
+  let reads = 0;
+  const color = { view: 7, load: 1, store: 1, resolve: null };
+  Object.defineProperty(color, 'clear', { get() { reads++; return reads === 1 ? [1, 2, 3, 4] : [9, 9, 9, 9]; } });
+  encoder.beginRenderPass([color], null);
+  const view = new DataView(decodeCommands(encoder.finish())[0].payload.buffer);
+  assert.deepEqual([0, 1, 2, 3].map(index => view.getFloat64(24 + index * 8, true)), [1, 2, 3, 4]);
+});
+
+test('a hole in a layout list records a zero handle, not the previous frame handle', () => {
+  const encoder = new CommandEncoder();
+  encoder.createPipelineLayout(1, [11, 12]);
+  encoder.finish();
+  const layouts = [21];
+  layouts[2] = 23;
+  encoder.createPipelineLayout(2, layouts);
+  const records = decodeCommands(encoder.finish());
+  const view = new DataView(records[0].payload.buffer);
+  assert.deepEqual([0, 1, 2, 3].map(index => view.getUint32(index * 4, true)), [2, 3, 21, 0]);
+});
+
+test('a hole in dynamic offsets rejects, as the spread into words did', () => {
+  // At the base the offsets spread into words, so a hole arrived as undefined and u32 rejected it.
+  const encoder = new CommandEncoder();
+  assert.throws(() => encoder.setBindGroup(0, 5, [256, , 512]), { message: 'Invalid command field' });
+  assert.equal(encoder.empty, true);
+});
+
+test('dynamic offsets accept any iterable and record the same bytes', () => {
+  // WebGPU reads the offsets through their iterator, so a Set, a generator, or an array whose
+  // iterator yields other values records like a plain array.
+  function* generated() { yield 256; yield 512; }
+  const iterated = [0, 0];
+  iterated[Symbol.iterator] = generated;
+  const streams = [[256, 512], new Set([256, 512]), generated(), iterated].map(offsets => {
+    const encoder = new CommandEncoder();
+    encoder.setBindGroup(1, 7, offsets);
+    return encoder.finish();
+  });
+  for (const stream of streams.slice(1)) assert.deepEqual(stream, streams[0]);
+  const view = new DataView(decodeCommands(streams[0])[0].payload.buffer);
+  assert.deepEqual([0, 1, 2, 3, 4].map(index => view.getUint32(index * 4, true)), [1, 7, 2, 256, 512]);
+});
+
+test('a hole in a words or floats array records zero', () => {
+  // At the base forEach skipped holes over a fresh payload, so they recorded zero.
+  const encoder = new CommandEncoder();
+  encoder.words(Opcode.DRAW, [1, , 3]);
+  encoder.floats(Opcode.SET_BLEND_CONSTANT, [0.5, , 0.25], 8);
+  const records = decodeCommands(encoder.finish());
+  const words = new DataView(records[0].payload.buffer);
+  assert.deepEqual([0, 1, 2].map(index => words.getUint32(index * 4, true)), [1, 0, 3]);
+  const floats = new DataView(records[1].payload.buffer);
+  assert.deepEqual([0, 1, 2].map(index => floats.getFloat64(index * 8, true)), [0.5, 0, 0.25]);
+});
+
+test('a rejected command leaves earlier records and the stream exactly as they were', () => {
+  const encoder = new CommandEncoder();
+  encoder.draw(1, 1, 0, 0);
+  encoder.draw(2, 1, 0, 0);
+  assert.throws(() => encoder.bufferRange(Opcode.SET_VERTEX_BUFFER, 0, 5, -1, 0), RangeError);
+  assert.throws(() => encoder.writeBuffer(0, 0, new Uint8Array()), RangeError);
+  assert.throws(() => encoder.setBindGroup(0, 5, [1, -1]), RangeError);
+  assert.throws(() => encoder.append(Opcode.DRAW, []), TypeError);
+  encoder.draw(3, 1, 0, 0);
+
+  const expected = new CommandEncoder();
+  expected.draw(1, 1, 0, 0);
+  expected.draw(2, 1, 0, 0);
+  expected.draw(3, 1, 0, 0);
+  assert.deepEqual(encoder.finish(), expected.finish());
+
+  const fresh = new CommandEncoder();
+  assert.throws(() => fresh.draw(-1, 1, 0, 0), RangeError);
+  assert.equal(fresh.empty, true);
+  assert.deepEqual(fresh.finish(), new CommandEncoder().finish());
+});
+
+test('64-bit fields encode from safe integers and BigInts alike and reject the rest', () => {
+  const values = [0, 0xffffffff, 0x100000000, Number.MAX_SAFE_INTEGER, 0xffffffffffffffffn];
+  const encoder = new CommandEncoder();
+  for (const value of values) encoder.bufferRange(Opcode.SET_VERTEX_BUFFER, 0, 5, value, value);
+  const records = decodeCommands(encoder.finish());
+  values.forEach((value, index) => {
+    const view = new DataView(records[index].payload.buffer);
+    assert.equal(view.getBigUint64(8, true), BigInt(value));
+    assert.equal(view.getBigUint64(16, true), BigInt(value));
+  });
+  for (const value of [-1, 1.5, 0x10000000000000000n, Number.MAX_VALUE, '5']) {
+    assert.throws(() => encoder.bufferRange(Opcode.SET_VERTEX_BUFFER, 0, 5, value, 0), RangeError);
+  }
+  assert.equal(encoder.empty, true);
+});
+
+test('a finished stream keeps its bytes when the encoder encodes another frame', () => {
+  const encoder = new CommandEncoder();
+  encoder.draw(1, 1, 0, 0);
+  const first = encoder.finish();
+  const copy = first.slice();
+  encoder.draw(2, 1, 0, 0);
+  encoder.finish();
+  assert.deepEqual(first, copy);
+});
+
 test('compute, copy, timestamp and map records keep their binary fields', () => {
   const encoder = new CommandEncoder();
   encoder.createComputePipeline(3, { label: 'fill', layout: 0, module: 2, entryPoint: 'main' });

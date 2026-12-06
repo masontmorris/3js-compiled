@@ -1,6 +1,7 @@
-import { parseColor } from './canvas2d.js';
+import { fontState, parseColor } from './canvas2d.js';
 import { cssImageURL, splitCssList } from './css-values.js';
 import { hasScrollOffset, overlayScrollLayout, scrollAxes } from './overlay-scroll.js';
+import { overlayRevision, overlayStyleResolver } from './dom.js';
 
 export const OVERLAY_MEASURE = Symbol('overlayMeasure');
 const SKIP = new Set(['head', 'link', 'meta', 'script', 'style', 'template', 'title']);
@@ -84,34 +85,51 @@ function aspectRatio(value) {
   return Number.isFinite(ratio) && ratio > 0 ? ratio : 0;
 }
 
+// What one element's layout reads from its style. It depends on the style and the viewport alone, so it is parsed
+// once per style object, except for a percentage padding or gap, which resolves against the size of its box.
+const computedCache = new WeakMap();
+const PADDING = ['paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft'];
 function computed(style, relativeTo, view) {
-  const visibility = style.visibility || 'visible';
-  const pointerEvents = style.pointerEvents || 'auto';
-  const text = {
-    fontSize: length(style.fontSize, INITIAL_TEXT.fontSize, view) ?? INITIAL_TEXT.fontSize,
-    fontFamily: style.fontFamily || INITIAL_TEXT.fontFamily,
-    fontStyle: style.fontStyle || INITIAL_TEXT.fontStyle,
-    fontWeight: style.fontWeight || INITIAL_TEXT.fontWeight,
-    color: parseColor(style.color) && style.color !== 'currentcolor' ? style.color : INITIAL_TEXT.color,
-  };
-  const font = `${text.fontStyle} ${text.fontWeight} ${text.fontSize}px ${text.fontFamily}`;
-  const lineHeight = /^\d*\.?\d+$/.test(style.lineHeight) ? Number(style.lineHeight) * text.fontSize
-    : length(style.lineHeight, text.fontSize, view) ?? text.fontSize * 1.2;
-  const borderStyle = style.borderStyle.toLowerCase();
-  const color = value => value.toLowerCase() === 'currentcolor' ? text.color : value;
-  const borderColor = color(style.borderColor) || text.color;
-  const padding = [style.paddingTop, style.paddingRight, style.paddingBottom, style.paddingLeft]
-    .map(value => nonnegative(length(value, relativeTo.width, view)));
-  const borders = [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth]
-    .map(value => borderStyle && borderStyle !== 'none' && borderStyle !== 'hidden' ? nonnegative(length(value, 0, view)) : 0);
-  const background = color(style.backgroundColor);
+  let cached = computedCache.get(style);
+  if (!cached || cached.view.width !== view.width || cached.view.height !== view.height) {
+    const visibility = style.visibility || 'visible';
+    const pointerEvents = style.pointerEvents || 'auto';
+    const text = {
+      fontSize: length(style.fontSize, INITIAL_TEXT.fontSize, view) ?? INITIAL_TEXT.fontSize,
+      fontFamily: style.fontFamily || INITIAL_TEXT.fontFamily,
+      fontStyle: style.fontStyle || INITIAL_TEXT.fontStyle,
+      fontWeight: style.fontWeight || INITIAL_TEXT.fontWeight,
+      color: parseColor(style.color) && style.color !== 'currentcolor' ? style.color : INITIAL_TEXT.color,
+    };
+    const font = `${text.fontStyle} ${text.fontWeight} ${text.fontSize}px ${text.fontFamily}`;
+    const lineHeight = /^\d*\.?\d+$/.test(style.lineHeight) ? Number(style.lineHeight) * text.fontSize
+      : length(style.lineHeight, text.fontSize, view) ?? text.fontSize * 1.2;
+    const borderStyle = style.borderStyle.toLowerCase();
+    const color = value => value.toLowerCase() === 'currentcolor' ? text.color : value;
+    const borderColor = color(style.borderColor) || text.color;
+    const borders = [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth]
+      .map(value => borderStyle && borderStyle !== 'none' && borderStyle !== 'hidden' ? nonnegative(length(value, 0, view)) : 0);
+    const background = color(style.backgroundColor);
+    const sources = [PADDING.map(name => style[name]), style.rowGap, style.columnGap];
+    cached = {
+      view, sources, style, visibility, pointerEvents, text, font, lineHeight, borders,
+      percentages: sources.flat().some(value => value.includes('%')),
+      background: parseColor(background)?.[3] ? background : null,
+      backgroundImage: cssImageURL(style.backgroundImage),
+      borderColor: parseColor(borderColor)?.[3] ? borderColor : null,
+    };
+    if (!cached.percentages) Object.assign(cached, insets(sources, 0, 0, view));
+    computedCache.set(style, cached);
+  }
+  return cached.percentages ? { ...cached, ...insets(cached.sources, relativeTo.width, relativeTo.height, view) } : cached;
+}
+
+// Padding and gaps against the width of a box's basis, except the row gap, against its height.
+function insets([padding, rowGap, columnGap], width, height, view) {
   return {
-    style, visibility, pointerEvents, text, font, lineHeight, padding, borders,
-    background: parseColor(background)?.[3] ? background : null,
-    backgroundImage: cssImageURL(style.backgroundImage),
-    borderColor: parseColor(borderColor)?.[3] ? borderColor : null,
-    rowGap: nonnegative(length(style.rowGap, relativeTo.height, view)),
-    columnGap: nonnegative(length(style.columnGap, relativeTo.width, view)),
+    padding: padding.map(value => nonnegative(length(value, width, view))),
+    rowGap: nonnegative(length(rowGap, height, view)),
+    columnGap: nonnegative(length(columnGap, width, view)),
   };
 }
 
@@ -139,7 +157,7 @@ function alignment(self, items) {
   return self && self !== 'auto' ? self : items || 'normal';
 }
 
-export function layoutOverlay(document, styleFor, measureScroll = false, measureText = document[OVERLAY_MEASURE]) {
+export function layoutOverlay(document, styleFor, measureText = document[OVERLAY_MEASURE]) {
   const view = viewport(document);
   const boxes = new Map();
   const canvases = new Set();
@@ -330,15 +348,37 @@ export function layoutOverlay(document, styleFor, measureScroll = false, measure
   }
   discover(document.documentElement, view.y);
   flatten(layers);
-  const scrollports = measureScroll || hasScrollports || hasScrollOffset(document.documentElement)
+  const scrollports = hasScrollports || hasScrollOffset(document.documentElement)
     ? overlayScrollLayout(document, view, paintOrder, styleFor) : null;
   return { boxes, paintOrder, canvases, scrollports };
 }
 
-export function overlayHit(document, x, y, styleFor) {
+// The document's layout, computed once for each state of the DOM, the viewport and the fonts, and shared by
+// rectangle reads, scroll reads, hit testing and the overlay painter. A layout without scroll ports gets them
+// when a read first asks for them, which moves no box.
+const layouts = new WeakMap();
+export function overlayLayout(document, scroll = false) {
+  const view = viewport(document);
+  const revision = overlayRevision(document), ratio = document.defaultView?.devicePixelRatio;
+  const fonts = fontState(document.fonts);
+  let entry = layouts.get(document);
+  if (!entry || entry.revision !== revision || entry.width !== view.width || entry.height !== view.height
+      || entry.ratio !== ratio || entry.fonts !== fonts) {
+    const layout = layoutOverlay(document, overlayStyleResolver(document));
+    entry = { revision, width: view.width, height: view.height, ratio, fonts, layout };
+    layouts.set(document, entry);
+  }
+  const { layout } = entry;
+  if (scroll && !layout.scrollports) {
+    layout.scrollports = overlayScrollLayout(document, view, layout.paintOrder, overlayStyleResolver(document));
+  }
+  return layout;
+}
+
+export function overlayHit(document, x, y) {
   const view = viewport(document);
   if (!(x >= 0 && x < view.width && y >= 0 && y < view.height)) return null;
-  const { paintOrder, canvases } = layoutOverlay(document, styleFor);
+  const { paintOrder, canvases } = overlayLayout(document);
   for (let i = paintOrder.length - 1; i >= 0; i--) {
     const { element, computed, rect, clip } = paintOrder[i];
     if (element && computed.pointerEvents !== 'none' && computed.visibility === 'visible'

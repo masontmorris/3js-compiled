@@ -271,15 +271,15 @@ impl RenderProgress {
     }
 }
 
-/// Whether the render thread has rendered every frame handed to it. A host with no render
-/// thread, as in the unit tests, never reports a frame due.
+/// The render thread's state: 0 when the host has none, as in `run_paced`, `run_cycled` and
+/// `--headless`; 1 while it renders a frame; 2 once it has rendered every frame handed to it.
 #[op2(fast)]
-fn op_frame_due(state: &mut OpState) -> bool {
+fn op_render_state(state: &mut OpState) -> u8 {
     state
         .borrow::<State>()
         .render
         .as_ref()
-        .is_some_and(|render| render.caught_up())
+        .map_or(0, |render| if render.caught_up() { 2 } else { 1 })
 }
 
 /// The latest display refresh the render thread waited for, in ms on the page's clock, or NaN if
@@ -467,7 +467,7 @@ extension!(
         op_gpu_submit,
         op_gpu_carry,
         op_gpu_submitted,
-        op_frame_due,
+        op_render_state,
         op_refreshed,
         op_wait,
         op_host_alive,
@@ -508,8 +508,8 @@ struct WindowState {
     features: Option<wgpu::Features>,
     gpu_frame_limits: FrameLimits,
     display_interval: Option<f64>,
-    vsync: Option<bool>,
     frame_pacing: Option<f64>,
+    display_paces: bool,
     render: Option<Arc<RenderProgress>>,
 }
 /// What the page's platform shims start from: `location.hash`, the `localStorage` file, the window's device
@@ -606,8 +606,8 @@ impl<'a> Game<'a> {
             features: adapter.map(|(_, features)| features),
             gpu_frame_limits: page.gpu_frame_limits,
             display_interval: None,
-            vsync: None,
             frame_pacing: None,
+            display_paces: true,
             render: None,
         };
         let mut storage = Vec::new();
@@ -740,7 +740,6 @@ impl<'a> Game<'a> {
             ),
         )?;
         for (property, value) in [
-            ("__vsync", window.vsync.map(|value| value.to_string())),
             (
                 "__framePacing",
                 window.frame_pacing.map(|value| value.to_string()),
@@ -749,6 +748,7 @@ impl<'a> Game<'a> {
                 "__displayInterval",
                 window.display_interval.map(|value| value.to_string()),
             ),
+            ("__displayPaces", Some(window.display_paces.to_string())),
         ] {
             if let Some(value) = value {
                 js.execute_script("host:window", format!("globalThis.{property} = {value};"))?;
@@ -800,19 +800,19 @@ impl<'a> Game<'a> {
             .context("load entry module")?;
         Ok((js, Box::pin(evaluation)))
     }
+    /// Tells the page's frames whether the display paces them, as with vsync on.
+    pub fn set_display_paces(&mut self, on: bool) -> Result<()> {
+        self.js
+            .execute_script("host:paces", format!("globalThis.__displayPaces = {on};"))?;
+        self.window.display_paces = on;
+        Ok(())
+    }
     /// Starts each frame no sooner than `ms` after the frame before began its callbacks, as on a
     /// display of that interval, for testing a slower display than the one at hand.
     pub fn set_frame_pacing(&mut self, ms: f64) -> Result<()> {
         self.js
             .execute_script("host:pacing", format!("globalThis.__framePacing = {ms};"))?;
         self.window.frame_pacing = Some(ms);
-        Ok(())
-    }
-    /// Tells the page's frames whether the display paces them, as with vsync on.
-    pub fn set_vsync(&mut self, on: bool) -> Result<()> {
-        self.js
-            .execute_script("host:vsync", format!("globalThis.__vsync = {on};"))?;
-        self.window.vsync = Some(on);
         Ok(())
     }
     /// Lets the frame's turn of timers end once the render thread has caught up with `render`.
@@ -1329,6 +1329,52 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_timers_overlay_change_waits_for_the_next_frame() -> Result<()> {
+        // The idle wait before the handover runs timers that fall due while the render thread draws
+        // the frame before. A timer's DOM change must not join the overlay of the frame whose
+        // callbacks have already run; it belongs to the next frame, with the commands it records.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let log = Rc::new(RefCell::new(None));
+        let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/overlay-timer.js");
+        let mut game = Game::new(entry, log, &runtime, None, (32, 32), None)?;
+        finish_entry(&mut game)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let red = [255, 0, 0, 255];
+        loop {
+            game.frame()?;
+            let overlay = game.take_overlay().context("no HUD pixels")?;
+            if overlay.premultiplied_rgba()[..4] == red {
+                break;
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "the frame never painted the panel red"
+            );
+        }
+        game.idle(Duration::from_millis(20))?;
+        assert_eq!(
+            &game
+                .take_overlay()
+                .context("no HUD pixels")?
+                .premultiplied_rgba()[..4],
+            &red,
+            "a timer's DOM change joined the overlay of the frame whose callbacks had already run"
+        );
+        game.frame()?;
+        assert_eq!(
+            &game
+                .take_overlay()
+                .context("no HUD pixels")?
+                .premultiplied_rgba()[..4],
+            &[0, 128, 0, 255],
+            "the timer's change should paint in the next frame"
+        );
+        Ok(())
+    }
+
     #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn dom_overlay_paints_responsive_grid_and_system_font_text() -> Result<()> {
@@ -1807,10 +1853,16 @@ mod tests {
     }
 
     /// Runs the frame-rate page with frames that each work `work` ms, behind render jobs that each
-    /// take `render`, with vsync off: nothing records a display refresh. Returns the gap between
-    /// frames, in ms after the first 20, that a quarter of the gaps are under: other work on the PC
-    /// preempts some frames, which the faster ones are clear of.
-    fn run_unpaced(work: &str, render: std::time::Duration) -> Result<f64> {
+    /// take `render`, on a display of `display` ms that the render thread never waits for, so
+    /// nothing records a refresh. `display_paces` says whether the display paces frames, as with
+    /// vsync on. Returns the gap between frames, in ms after the first 20, that a quarter of the
+    /// gaps are under: other work on the PC preempts some frames, which the faster ones are clear of.
+    fn run_unpaced(
+        work: &str,
+        render: std::time::Duration,
+        display: f64,
+        display_paces: bool,
+    ) -> Result<f64> {
         let _timing = timing();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1823,8 +1875,8 @@ mod tests {
         let log = Rc::new(RefCell::new(Some(File::create(&log_path)?)));
         let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/frame-rate.js");
         let mut game = Game::new(entry, log, &runtime, Some(work), (1280, 720), None)?;
-        game.set_display_interval(1000.0 / 60.0)?;
-        game.set_vsync(false)?;
+        game.set_display_interval(display)?;
+        game.set_display_paces(display_paces)?;
         let progress = Arc::new(RenderProgress::default());
         game.set_render_progress(progress.clone())?;
         let started = Instant::now();
@@ -1870,7 +1922,12 @@ mod tests {
         // the render thread finished, drew 1,502 (C:\3jsc\swarm\e3-r18\kit\out\runs\perf). Here
         // each render job takes 0.5 ms and the page's frames do no work, so frames begin about
         // 0.5 ms apart, where a 0.25 ms sleep after the job puts even the fastest past 0.75.
-        let quarter = run_unpaced("0", std::time::Duration::from_micros(500))?;
+        let quarter = run_unpaced(
+            "0",
+            std::time::Duration::from_micros(500),
+            1000.0 / 60.0,
+            false,
+        )?;
         assert!(
             quarter <= 0.75,
             "a quarter of the frames under {quarter:.3} ms apart behind a 0.5 ms render job"
@@ -1881,15 +1938,81 @@ mod tests {
     #[test]
     fn with_vsync_off_a_frame_runs_while_the_render_thread_draws_the_one_before() -> Result<()> {
         // The game thread records a frame while the render thread draws the one before, so with
-        // vsync off frames follow the slower of the two, as 9638647's did. A turn that waits for
-        // the render thread before the frame callbacks makes them take turns: the 2,000-mesh scene
-        // drew at 1,123 fps where 9638647 drew 1,491 (C:\3jsc\swarm\e3-r18\kit\out\runs\perf). Here
-        // each render job takes 2 ms and each frame works 1 ms, so frames begin about 2 ms apart,
-        // not 3.
-        let quarter = run_unpaced("1", std::time::Duration::from_millis(2))?;
+        // nothing pacing frames they follow the slower of the two, as 9638647's did. A turn that
+        // waited for the render thread before the frame callbacks makes them take turns: the
+        // 2,000-mesh scene drew at 1,123 fps where 9638647 drew 1,491
+        // (C:\3jsc\swarm\e3-r18\kit\out\runs\perf). Here each render job takes 2 ms and each frame
+        // works 1 ms, so frames begin about 2 ms apart, not 3.
+        let quarter = run_unpaced(
+            "1",
+            std::time::Duration::from_millis(2),
+            1000.0 / 60.0,
+            false,
+        )?;
         assert!(
             quarter <= 2.5,
             "a quarter of the frames under {quarter:.3} ms apart: 1 ms of frame work and a 2 ms render job"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn with_no_display_pacing_a_frame_runs_behind_a_long_render_job() -> Result<()> {
+        // A display whose swap chain never blocks the render thread records no refresh. With
+        // nothing pacing frames, each render job at 4 ms and each frame callback at 6 ms leaves
+        // frames following the slower of the two, about 6 ms apart. A turn that waited for the
+        // render thread first would take 6 + 4 = 10 ms.
+        let quarter = run_unpaced(
+            "6",
+            std::time::Duration::from_millis(4),
+            1000.0 / 170.0,
+            false,
+        )?;
+        assert!(
+            quarter <= 7.5,
+            "a quarter of the frames under {quarter:.3} ms apart: 6 ms of frame work and a 4 ms render job"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn before_the_first_refresh_a_frame_waits_for_the_display_interval() -> Result<()> {
+        // A paced display records its first refresh only once the render thread waits for one.
+        // Until then the first refresh after the frame before began is one display interval away,
+        // so the next frame's callbacks wait for it rather than beginning at once while the render
+        // thread is merely busy. The frame-rate page's first frame ran already, so the turn here
+        // has no timer to run and returns as soon as the frame is due. The interval is long and the
+        // floor is half of it, so a run that begins at once or that waits only for the 5 ms render
+        // job fails, while a slow machine only adds to the wait rather than shrinking it below the
+        // floor. The setter clamps to real display rates, so the long interval is set on the page
+        // directly; the clamp has its own test.
+        let _timing = timing();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let _entered = runtime.enter();
+        let log = Rc::new(RefCell::new(None));
+        let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/frame-rate.js");
+        let mut game = Game::new(entry, log, &runtime, Some("0"), (1280, 720), None)?;
+        game.js
+            .execute_script("host:display", "globalThis.__displayInterval = 200;")?;
+        game.set_display_paces(true)?;
+        let progress = Arc::new(RenderProgress::default());
+        game.set_render_progress(progress.clone())?;
+        game.frame()?;
+        progress.submitted.fetch_add(1, Ordering::Release);
+        let render = progress.clone();
+        let rendering = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            render.finish();
+        });
+        let started = Instant::now();
+        game.frame()?;
+        let elapsed = started.elapsed();
+        rendering.join().expect("the render thread finishes");
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "the frame's callbacks began after {elapsed:?} without waiting for the display interval"
         );
         Ok(())
     }

@@ -3,7 +3,7 @@
 // the main thread. A decoded image keeps straight-alpha RGBA8 rows, top row first, under a registered symbol, so
 // every copy of NativeBackend in a bundle can upload it.
 import { Event } from './events.js';
-import { ATTRIBUTE_CHANGED, HTMLElement, ELEMENT_CLASSES, logOnce } from './dom.js';
+import { ATTRIBUTE_CHANGED, HTMLElement, ELEMENT_CLASSES, invalidateOverlay, logOnce } from './dom.js';
 import { platformError } from './errors.js';
 
 export const PIXELS = Symbol.for('threejsc.pixels');
@@ -526,11 +526,13 @@ export class HTMLImageElement extends HTMLElement {
         this.naturalWidth = pixels.width;
         this.naturalHeight = pixels.height;
         this.complete = true;
+        invalidateOverlay(this);
         this.dispatchEvent(new Event('load'));
       },
       () => {
         if (generation !== this.generation) return;
         this.complete = true;
+        invalidateOverlay(this);
         this.dispatchEvent(new Event('error'));
         throw platformError('The source image cannot be decoded.', 'EncodingError');
       },

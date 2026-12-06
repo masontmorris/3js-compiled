@@ -6,7 +6,7 @@ import { platformError } from './errors.js';
 import { queueAttribute, queueCharacterData, queueChildList } from './observers.js';
 import { CanvasRenderingContext2D, CONTEXT_2D, CONTEXT_GPU, FontFaceSet, RESIZE, encodeCanvasPNG, parseColor, parseFont, webgpuContext } from './canvas2d.js';
 import { parseMarkup, VOID } from './dom-markup.js';
-import { layoutOverlay, overlayHit, viewport } from './overlay-layout.js';
+import { overlayHit, overlayLayout, viewport } from './overlay-layout.js';
 import { clampOverlayScroll, hasScrollOffset, scrollDelta, setOverlayScroll } from './overlay-scroll.js';
 import { evaluateMedia } from './media.js';
 import { cssDelimiters, cssImageURL, splitCssList } from './css-values.js';
@@ -601,9 +601,38 @@ export function overlayStyleResolver(document) {
   return cache.resolve;
 }
 
+// The style resolver that shares its cache with layout and paint. A detached element's mutations invalidate
+// nothing, so its style resolves afresh on every read.
+function sharedStyleResolver(element) {
+  return element.getRootNode() === element.ownerDocument
+    ? overlayStyleResolver(element.ownerDocument) : createStyleResolver(element.ownerDocument);
+}
+
+// The declarations a live computed style reads through. Every read resolves the element's current style, so a held
+// object follows later changes. Every write throws, and reads hand out copies, so no caller can reach the resolver's
+// shared map through the object's symbols and change what the next call or the overlay paint sees.
+class LiveComputedDeclarations {
+  #element;
+  constructor(element) { this.#element = element; }
+  #current() { return sharedStyleResolver(this.#element)(this.#element)[DECLARATIONS]; }
+  #readOnly() { throw platformError("The computed style is read-only.", 'NoModificationAllowedError'); }
+  get(name) { const found = this.#current().get(name); return found && { ...found }; }
+  has(name) { return this.#current().has(name); }
+  get size() { return this.#current().size; }
+  keys() { return this.#current().keys(); }
+  *[Symbol.iterator]() {
+    for (const [name, declaration] of this.#current()) yield [name, { ...declaration }];
+  }
+  set() { this.#readOnly(); }
+  delete() { this.#readOnly(); }
+  clear() { this.#readOnly(); }
+}
+
+// CSSOM gives each `getComputedStyle` call its own live object, so a property added to one does not appear on the
+// next, and each object reads the element's current computed values. Repeat reads share the resolver's cached work.
 export function getComputedStyle(element) {
   if (!(element instanceof Element)) throw new TypeError("Failed to execute 'getComputedStyle': parameter 1 is not an Element.");
-  return createStyleResolver(element.ownerDocument)(element);
+  return new CSSStyleDeclaration(null, new LiveComputedDeclarations(element), true);
 }
 
 // DOM's insert, remove and replace steps. A fragment moves its children in order, leaves itself empty, and queues one
@@ -1025,8 +1054,8 @@ export class Element extends Node {
   set innerText(value) { this.textContent = value; }
   #layoutRect() {
     if (!this.isConnected) return null;
-    const styleFor = createStyleResolver(this.ownerDocument);
-    const box = layoutOverlay(this.ownerDocument, styleFor).boxes.get(this);
+    const styleFor = overlayStyleResolver(this.ownerDocument);
+    const box = overlayLayout(this.ownerDocument).boxes.get(this);
     if (box) return new DOMRect(box.x, box.y, box.width, box.height);
     if (!['canvas', 'body', 'html'].includes(this.localName)) return null;
     for (let element = this; element; element = element.parentElement) {
@@ -1053,7 +1082,7 @@ export class Element extends Node {
   get offsetTop() { return 0; }
   get offsetParent() { return null; }
   #scrollLayout() {
-    return this.isConnected ? layoutOverlay(this.ownerDocument, createStyleResolver(this.ownerDocument), true) : null;
+    return this.isConnected ? overlayLayout(this.ownerDocument, true) : null;
   }
   #scrollPort() { return this.#scrollLayout()?.scrollports.get(this); }
   get scrollWidth() {
@@ -1474,7 +1503,7 @@ export class Document extends Node {
     this.activeNode = null;
   }
   get nodeType() { return 9; }
-  [OVERLAY_HIT](x, y) { return overlayHit(this, x, y, createStyleResolver(this)); }
+  [OVERLAY_HIT](x, y) { return overlayHit(this, x, y); }
   setLinkedStylesheet(link, text, base) {
     if (link.ownerDocument !== this || link.localName !== 'link') throw new TypeError('Expected a link element owned by this document.');
     if (text === null) this[LINKED_SHEETS].delete(link);

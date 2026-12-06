@@ -16,7 +16,7 @@ use std::collections::HashMap;
 pub type Ranges = Vec<[u32; 2]>;
 
 /// A face the page loaded with `FontFace`, with the weight range its descriptor declares.
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct LoadedFace {
     pub id: FaceId,
     pub weight: [f32; 2],
@@ -26,7 +26,7 @@ pub struct LoadedFace {
 }
 
 /// One family of a CSS font list, as the page's script resolved it.
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub enum Family {
     Face(LoadedFace),
@@ -36,7 +36,7 @@ pub enum Family {
     Generic(String),
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct FontSpec {
     pub families: Vec<Family>,
     pub size: f32,

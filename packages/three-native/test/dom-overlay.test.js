@@ -2,7 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
-import { Document, getComputedStyle, overlayStyleResolver } from '../src/platform/dom.js';
+import { Document, createStyleResolver, getComputedStyle, overlayStyleResolver } from '../src/platform/dom.js';
+import { FontFace, setCanvasHost } from '../src/platform/canvas2d.js';
+import { layoutOverlay, overlayLayout, viewport } from '../src/platform/overlay-layout.js';
+import { overlayScrollLayout } from '../src/platform/overlay-scroll.js';
+import { createOverlayPainter } from '../src/platform/overlay-paint.js';
+import { Blob as ShimBlob, URL as ShimURL, setHost } from '../src/platform/images.js';
 import { applyDocumentMarkup } from '../src/platform/dom-markup.js';
 import { InputRouter, OVERLAY_HIT, addEventListener, dispatchEvent } from '../src/platform/events.js';
 
@@ -38,8 +43,10 @@ test('overlay styles reuse text-only mutations and invalidate selector and casca
   const [before, item, other, button, select] = parent.children;
   const check = () => {
     const resolve = overlayStyleResolver(document);
+    const fresh = createStyleResolver(document);
     for (const el of document.querySelectorAll('*')) {
       assert.equal(resolve(el).cssText, getComputedStyle(el).cssText, el.outerHTML);
+      assert.equal(getComputedStyle(el).cssText, fresh(el).cssText, el.outerHTML);
     }
     return resolve;
   };
@@ -681,4 +688,265 @@ test('inline style assignment and setProperty trim z-index before hit testing', 
   high.style.setProperty('z-index', '\t 6 ');
   assert.equal(high.style.getPropertyValue('z-index'), '6');
   assert.equal(router.hit(5, 5), high);
+});
+
+test('computed styles stay fresh for connected and detached elements across every kind of change', () => {
+  const { window, document } = page();
+  const sheet = document.createElement('style');
+  const css = `
+    .item { color: navy; }
+    .hot .item { color: red; }
+    .item[data-on] { color: blue; }
+    button.item:focus { color: lime; }
+    @media (min-width: 200px) { .item { font-size: 22px; } }
+  `;
+  sheet.textContent = css;
+  document.head.append(sheet);
+  document.body.innerHTML = '<section class="hot"><div id="connected" class="item"></div><button id="focus" class="item"></button></section>';
+  const [connected, button] = document.body.firstElementChild.children;
+  const detached = document.createElement('div');
+  const subtree = document.createElement('div');
+  const child = document.createElement('span');
+  subtree.append(child);
+  // Reading first leaves a cached style behind, which each later read must replace or reuse correctly.
+  const color = element => { getComputedStyle(element); return getComputedStyle(element).color; };
+  const size = element => { getComputedStyle(element); return getComputedStyle(element).fontSize; };
+
+  assert.equal(color(connected), 'red');
+  assert.equal(color(detached), '');
+  assert.equal(color(child), '');
+  document.body.firstElementChild.className = '';
+  assert.equal(color(connected), 'navy');
+  document.body.firstElementChild.className = 'hot';
+  assert.equal(color(connected), 'red');
+  connected.style.color = 'green';
+  assert.equal(color(connected), 'green');
+  connected.style.setProperty('color', 'blue', 'important');
+  assert.equal(color(connected), 'blue');
+  connected.style.removeProperty('color');
+  assert.equal(color(connected), 'red');
+  connected.style.cssText = 'color: black; padding: 2px';
+  assert.equal(color(connected), 'black');
+  assert.deepEqual([getComputedStyle(connected).paddingTop, connected.style.padding], ['2px', '2px']);
+  connected.removeAttribute('style');
+  assert.equal(color(connected), 'red');
+  connected.toggleAttribute('data-on');
+  assert.equal(color(connected), 'blue');
+  connected.removeAttribute('data-on');
+  assert.equal(color(connected), 'red');
+  assert.equal(size(connected), '22px');
+  window.innerWidth = 150;
+  assert.equal(size(connected), '');
+  window.innerWidth = 250;
+  assert.equal(size(connected), '22px');
+  button.focus();
+  assert.equal(color(button), 'lime');
+  assert.equal(color(connected), 'red');
+  button.blur();
+  assert.equal(color(button), 'red');
+  sheet.textContent += '.item { background-color: black; }';
+  assert.equal(getComputedStyle(connected).backgroundColor, 'black');
+  sheet.textContent = css;
+  assert.equal(getComputedStyle(connected).backgroundColor, '');
+
+  detached.style.color = 'purple';
+  assert.equal(color(detached), 'purple');
+  detached.style.color = 'pink';
+  assert.equal(color(detached), 'pink');
+  detached.style.setProperty('color', 'orange', 'important');
+  assert.equal(color(detached), 'orange');
+  detached.style.removeProperty('color');
+  assert.equal(color(detached), '');
+  subtree.style.color = 'olive';
+  assert.equal(color(child), 'olive');
+  subtree.style.color = 'gray';
+  assert.equal(color(child), 'gray');
+  subtree.style.removeProperty('color');
+  assert.equal(color(child), '');
+  // A detached element matches no rule until it joins the document.
+  detached.className = 'item';
+  assert.equal(color(detached), '');
+  document.body.firstElementChild.append(detached, subtree);
+  assert.equal(color(child), '');
+  assert.equal(color(detached), 'red');
+  detached.setAttribute('data-on', '');
+  assert.equal(color(detached), 'blue');
+});
+
+test('getComputedStyle returns a new object per call over the same resolved values', () => {
+  const { document } = page();
+  document.body.innerHTML = '<div id="item" style="color: navy"></div>';
+  const element = document.getElementById('item');
+  const first = getComputedStyle(element);
+  const second = getComputedStyle(element);
+  assert.notEqual(first, second);
+  first.addedByCaller = 'first';
+  assert.equal(second.addedByCaller, undefined);
+  assert.equal(first.color, 'navy');
+  assert.equal(second.color, 'navy');
+  assert.equal(overlayStyleResolver(document)(element).color, 'navy');
+});
+
+test("a held computed style reads the element's current values", () => {
+  const { document } = page();
+  document.body.innerHTML = '<div id="item" style="color: navy"></div>';
+  const element = document.getElementById('item');
+  const style = getComputedStyle(element);
+  assert.equal(style.color, 'navy');
+  element.style.color = 'red';
+  assert.equal(style.color, 'red');
+  assert.equal(style.getPropertyValue('color'), 'red');
+  assert.equal(style.cssText, getComputedStyle(element).cssText);
+});
+
+test("a change through a computed style's own symbols does not reach the next call", () => {
+  const { document } = page();
+  document.body.innerHTML = '<div id="item" style="color: navy"></div>';
+  const element = document.getElementById('item');
+  const style = getComputedStyle(element);
+  let storages = 0;
+  for (const symbol of Object.getOwnPropertySymbols(style)) {
+    const storage = style[symbol];
+    if (storage && typeof storage.set === 'function') {
+      storages++;
+      assert.throws(() => storage.set('color', { value: 'POISONED', priority: '' }));
+      assert.throws(() => storage.delete('color'));
+      assert.throws(() => storage.clear());
+    }
+  }
+  assert.equal(storages, 1);
+  assert.equal(getComputedStyle(element).color, 'navy');
+  assert.equal(style.color, 'navy');
+});
+
+// A fixed panel with a label, a button and a tall scrollable row, over a host that counts text measurements.
+function hud() {
+  let measures = 0;
+  setCanvasHost({
+    measure: request => { measures++; return { width: request.text.length * 6 }; },
+    text() {},
+    fillRect() {},
+    drawImage() {},
+    unpremultiply: (from, to) => to.set(from),
+    fontLoad: () => 1,
+  });
+  const { window, document } = page();
+  document.head.innerHTML = `<style>
+    #panel { position: fixed; left: 10px; top: 20px; width: 200px; height: 60px; padding: 4px; overflow: auto; }
+    #panel > .row { height: 30px; }
+    #tall { height: 90px; width: 50vw; }
+    button { position: absolute; left: 20px; top: 5px; width: 30px; height: 10px; }
+    button:focus { width: 40px !important; }
+    button.wide { width: 90px; }
+    @media (min-width: 200px) { button { height: 14px; } }
+    #label { position: absolute; left: 0; top: 0; }
+  </style>`;
+  document.body.innerHTML = `<div id="panel"><div class="row"><span id="label">Speed</span><button id="target"></button></div>
+    <div id="tall"></div></div>`;
+  const paint = createOverlayPainter(document, () => {});
+  const elements = [...document.querySelectorAll('body *')];
+  const rect = box => box && [box.x, box.y, box.width, box.height];
+  // Each read answers as a layout built with no cache does.
+  const check = () => {
+    const styleFor = createStyleResolver(document);
+    const fresh = layoutOverlay(document, styleFor);
+    const ports = fresh.scrollports ?? overlayScrollLayout(document, viewport(document), fresh.paintOrder, styleFor);
+    const layout = overlayLayout(document, true);
+    for (const element of elements) {
+      assert.deepEqual(rect(layout.boxes.get(element)), rect(fresh.boxes.get(element)), element.outerHTML);
+      assert.deepEqual(layout.scrollports.get(element)?.position, ports.get(element)?.position, element.id);
+      assert.deepEqual(layout.scrollports.get(element)?.max, ports.get(element)?.max, element.id);
+    }
+    return measures;
+  };
+  const byId = id => document.getElementById(id);
+  return { window, document, paint, check, measures: () => measures,
+    panel: byId('panel'), label: byId('label'), target: byId('target'), tall: byId('tall') };
+}
+
+test('rectangle, size, scroll and hit reads share one layout, and the overlay paints that same layout', () => {
+  const { window, document, paint, check, measures, panel, label, target, tall } = hud();
+  document.body.append(document.createElement('canvas'));
+  const canvas = document.querySelector('canvas');
+  const reads = () => [bounds(panel), bounds(label), bounds(target), bounds(tall), bounds(canvas),
+    panel.clientWidth, panel.scrollHeight, panel.scrollTop, label.offsetWidth, document[OVERLAY_HIT](11, 21)];
+  const first = reads();
+  assert.deepEqual(first, [[10, 20, 208, 68], [10, 20, 30, 19.2], [30, 25, 30, 14], [14, 54, 100, 90],
+    [0, 0, 200, 120], 208, 124, 0, 30, label]);
+  const before = measures();
+  for (let i = 0; i < 3; i++) assert.deepEqual(reads(), first);
+  paint();
+  assert.deepEqual(reads(), first);
+  // The document's one text measures once, and nothing measures again until something changes.
+  assert.equal(measures(), before);
+  panel.scrollTop = 30;
+  let measured = check();
+  assert.equal(panel.scrollTop, 30);
+  assert.deepEqual(bounds(label), [10, -10, 30, 19.2]);
+  label.textContent = 'Speedometer';
+  check();
+  assert.deepEqual(bounds(label), [10, -10, 66, 19.2]);
+  assert.equal(measures(), measured + 1);
+  target.focus();
+  check();
+  assert.deepEqual(bounds(target), [30, -5, 40, 14]);
+  target.blur();
+  target.classList.toggle('wide');
+  check();
+  assert.deepEqual(bounds(target), [30, -5, 90, 14]);
+  window.innerWidth = 150;
+  check();
+  assert.deepEqual([bounds(tall), bounds(target)], [[14, 24, 75, 90], [30, -5, 90, 10]]);
+  window.innerWidth = 200;
+  document.querySelector('style').textContent += '#panel { width: 120px; }';
+  check();
+  assert.deepEqual(bounds(panel), [10, 20, 128, 68]);
+  document.querySelector('style').remove();
+  check();
+  assert.deepEqual(bounds(panel), [0, 0, 0, 0]);
+});
+
+test('a layout refreshes when the fonts or an image it measures change', async () => {
+  const { document, label, panel, measures } = hud();
+  const measured = measures();
+  assert.deepEqual(bounds(label), [10, 20, 30, 19.2]);
+  document.fonts.add(new FontFace('Label', new Uint8Array(4)));
+  assert.deepEqual(bounds(label), [10, 20, 30, 19.2]);
+  assert.ok(measures() > measured);
+  document.fonts.delete([...document.fonts][0]);
+  assert.deepEqual(bounds(label), [10, 20, 30, 19.2]);
+
+  setHost({ readFile: async () => null, decode: async () => ({ width: 20, height: 10, data: new Uint8Array(800) }) });
+  globalThis.location = { href: 'file:///C:/game/index.js', origin: 'null' };
+  const image = document.createElement('img');
+  panel.append(image);
+  assert.deepEqual(bounds(image), [14, 144, 0, 0]);
+  const loaded = new Promise(resolve => image.addEventListener('load', resolve));
+  image.src = ShimURL.createObjectURL(new ShimBlob([new Uint8Array([1])]));
+  await loaded;
+  assert.deepEqual(bounds(image), [14, 144, 20, 10]);
+});
+
+test('percentage padding and gaps follow the box they resolve against', () => {
+  const { document } = page();
+  document.body.innerHTML = `<div id="outer" style="position:fixed;width:200px">
+    <div id="inner" style="position:relative;padding:10%;display:flex;gap:10%">
+      <span id="a" style="width:10px;height:10px"></span><span id="b" style="width:10px;height:10px"></span>
+    </div></div>`;
+  const [outer, inner, a, b] = document.querySelectorAll('body *');
+  // A percentage padding and a flex gap are of the width the box is laid out in, here the fixed panel's.
+  const state = () => [bounds(inner)[2], bounds(a)[0], bounds(a)[1], bounds(b)[0] - bounds(a)[0] - bounds(a)[2]];
+  assert.deepEqual([state(), bounds(inner)[3]], [[200, 20, 20, 20], 50]);
+  outer.style.width = '100px';
+  assert.deepEqual(state(), [100, 10, 10, 10]);
+  inner.style.padding = '4px';
+  assert.deepEqual(state(), [100, 4, 4, 10]);
+  inner.style.gap = 'calc(50% * 2)';
+  assert.deepEqual(state(), [100, 4, 4, 100]);
+  inner.style.gap = '2px 3%';
+  assert.deepEqual(state(), [100, 4, 4, 3]);
+  inner.style.columnGap = '1px';
+  assert.deepEqual(state(), [100, 4, 4, 1]);
+  inner.style.padding = '';
+  assert.deepEqual(bounds(a), [0, 0, 10, 10]);
 });
