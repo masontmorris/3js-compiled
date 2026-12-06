@@ -519,11 +519,24 @@ function indexStyleRules(document) {
   };
 }
 
-export function createStyleResolver(document) {
+export function createStyleResolver(document, reusable = new WeakMap()) {
   const candidates = indexStyleRules(document);
   const styles = new WeakMap();
   function resolve(element) {
     if (styles.has(element)) return styles.get(element);
+    const parentStyle = element.parentElement && resolve(element.parentElement);
+    const matches = [];
+    if (element.isConnected) for (const rule of candidates(element)) {
+      const specificity = rule.compiled.matchingSpecificity(element);
+      if (specificity) matches.push(rule.declarations, specificity, rule.base);
+    }
+    const inline = element.getAttribute('style');
+    const previous = reusable.get(element);
+    if (previous && previous.parent === parentStyle && previous.inline === inline
+        && previous.matches.length === matches.length && matches.every((part, i) => part === previous.matches[i])) {
+      styles.set(element, previous.style);
+      return previous.style;
+    }
     const winners = new Map();
     function apply(declarations, specificity, base) {
       for (const [name, declaration] of declarations) {
@@ -534,12 +547,9 @@ export function createStyleResolver(document) {
         winners.set(name, { ...declaration, specificity, base });
       }
     }
-    if (element.isConnected) for (const rule of candidates(element)) {
-      const specificity = rule.compiled.matchingSpecificity(element);
-      if (specificity) apply(rule.declarations, specificity, rule.base);
-    }
+    for (let i = 0; i < matches.length; i += 3) apply(matches[i], matches[i + 1], matches[i + 2]);
     if (element[STYLE]) apply(expandedDeclarations(element[STYLE][DECLARATIONS]), INLINE_SPECIFICITY);
-    const parent = element.parentElement && resolve(element.parentElement)[DECLARATIONS];
+    const parent = parentStyle?.[DECLARATIONS];
     const declarations = new Map();
     for (const [name, declaration] of parent ?? []) if (isInherited(name)) declarations.set(name, declaration);
     const resolved = new Map(), resolving = new Set(), cyclic = new Set();
@@ -583,6 +593,7 @@ export function createStyleResolver(document) {
     }
     const style = new CSSStyleDeclaration(null, declarations, true);
     styles.set(element, style);
+    reusable.set(element, { parent: parentStyle, inline, matches, style });
     return style;
   }
   return resolve;
@@ -595,7 +606,9 @@ export function overlayStyleResolver(document) {
   const revision = styleRevisions.get(document);
   let cache = overlayStyles.get(document);
   if (!cache || cache.revision !== revision || cache.width !== width || cache.height !== height || cache.ratio !== ratio) {
-    cache = { width, height, ratio, revision, resolve: createStyleResolver(document) };
+    const reusable = cache && cache.width === width && cache.height === height && cache.ratio === ratio
+      ? cache.reusable : new WeakMap();
+    cache = { width, height, ratio, revision, reusable, resolve: createStyleResolver(document, reusable) };
     overlayStyles.set(document, cache);
   }
   return cache.resolve;

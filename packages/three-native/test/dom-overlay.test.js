@@ -110,6 +110,48 @@ const bounds = element => {
   return [x, y, width, height];
 };
 
+test('reused styles and layout agree with a full rebuild after cascade and tree changes', () => {
+  let glyphWidth = 6;
+  setCanvasHost({ measure: request => ({ width: request.text.length * glyphWidth }), fontLoad: () => 1 });
+  const { window, document } = page();
+  document.head.innerHTML = '<style>.item { padding: var(--pad); width: 20vw } .active { color: red } article > .item:first-child { background-color: blue }</style>';
+  document.body.innerHTML = '<main style="position: fixed; --pad: 1px"><section><article><div class="item">a</div><p>old</p></article></section></main>';
+  const main = document.querySelector('main'), section = document.querySelector('section');
+  const article = document.querySelector('article'), item = document.querySelector('.item');
+  const check = () => {
+    const freshStyle = createStyleResolver(document);
+    const fresh = layoutOverlay(document, freshStyle);
+    const actual = overlayLayout(document, true);
+    const reusedStyle = overlayStyleResolver(document);
+    for (const element of document.querySelectorAll('*')) {
+      assert.equal(reusedStyle(element).cssText, freshStyle(element).cssText, element.outerHTML);
+      const rect = box => box && [box.x, box.y, box.width, box.height];
+      assert.deepEqual(rect(actual.boxes.get(element)), rect(fresh.boxes.get(element)), element.outerHTML);
+    }
+  };
+  check();
+  item.style.padding = '2px'; check();
+  article.querySelector('p').textContent = 'new message'; check();
+  item.style.padding = ''; main.style.setProperty('--pad', '3px'); check();
+  assert.equal(getComputedStyle(item).paddingTop, '3px');
+  section.style.setProperty('--pad', '4px'); check();
+  assert.equal(getComputedStyle(item).paddingTop, '4px');
+  article.style.setProperty('--pad', '5px'); check();
+  assert.equal(getComputedStyle(item).paddingTop, '5px');
+  document.querySelector('style').textContent += '.item { height: 17px }'; check();
+  assert.equal(getComputedStyle(item).height, '17px');
+  glyphWidth = 9;
+  document.fonts.add(new FontFace('Test', new Uint8Array([0]))); check();
+  window.innerWidth = 300; check();
+  assert.equal(bounds(item)[2], 70);
+  const added = document.createElement('div'); article.prepend(added); check();
+  assert.equal(getComputedStyle(item).backgroundColor, '');
+  added.remove(); check();
+  assert.equal(getComputedStyle(item).backgroundColor, 'blue');
+  item.classList.add('active'); check();
+  assert.equal(getComputedStyle(item).color, 'red');
+});
+
 test('overflow clips hit targets even when the scroll offset is zero', () => {
   const { document } = page();
   document.body.innerHTML = '<section style="width:50px;max-height:30px;overflow:auto">'
