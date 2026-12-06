@@ -1005,7 +1005,7 @@ function rasterHost() {
     },
     fillRect: (pixels, width, height, draw) => blend(pixels, width, height, boxOf(draw.style.transform, draw.rect), open(draw), colorOf(draw)),
     clearRect() {},
-    drawImage: (pixels, width, height, image, draw) => blend(pixels, width, height, boxOf(draw.style.transform, draw.dest), open(draw), colorOf(draw)),
+    drawImage: (pixels, width, height, image, draw) => blend(pixels, width, height, boxOf(draw.style.transform, draw.dest), open(draw), [...image.slice(0, 4)]),
     text: (pixels, width, height, draw) => {
       const [left, top, right, bottom] = ink(draw.text, draw.font, draw.baseline);
       const box = boxOf(draw.style.transform, [draw.x + left, draw.y + top, right - left, bottom - top]);
@@ -1350,9 +1350,9 @@ test('swapping an image and a background while both load patches what a full rep
   const releases = new Map();
   const images = {
     A: { width: 2, height: 2, data: new Uint8Array(16).fill(1) },
-    A2: { width: 2, height: 2, data: new Uint8Array(16).fill(2) },
+    A2: { width: 2, height: 2, data: new Uint8Array([255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255]) },
     B1: { width: 4, height: 4, data: new Uint8Array(64).fill(3) },
-    B2: { width: 12, height: 8, data: new Uint8Array(384).fill(4) },
+    B2: { width: 12, height: 8, data: Uint8Array.from({ length: 384 }, (_, i) => i % 4 === 3 ? 255 : i % 4 === 2 ? 255 : 0) },
   };
   setHost({
     readFile: async () => null,
@@ -1411,6 +1411,7 @@ test('swapping an image and a background while both load patches what a full rep
     if (!a.every((value, i) => value === b[i])) differing.push(`${at / 4 % 640},${Math.floor(at / 4 / 640)}: ${a} vs ${b}`);
   }
   assert.equal(differing.length, 0, `${differing.length} pixels differ from a full repaint: ${differing.slice(0, 6).join('; ')}`);
+  assert.deepEqual([...pixels.subarray((205 * 640 + 305) * 4, (205 * 640 + 305) * 4 + 4)], [255, 0, 0, 255]);
   // Inside the 12 by 8 replacement but outside the 4 by 4 image it replaced.
-  assert.deepEqual([...pixels.subarray((102 * 640 + 405) * 4, (102 * 640 + 405) * 4 + 4)], [0, 0, 0, 255]);
+  assert.deepEqual([...pixels.subarray((102 * 640 + 405) * 4, (102 * 640 + 405) * 4 + 4)], [0, 0, 255, 255]);
 });
