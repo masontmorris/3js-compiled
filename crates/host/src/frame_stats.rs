@@ -3,6 +3,7 @@ use std::{
     io::{self, Write},
     time::{Duration, Instant},
 };
+use threejsc_host::overlay::OverlayCounter;
 
 const WINDOW: Duration = Duration::from_secs(5);
 const CAPACITY: usize = 2048;
@@ -51,12 +52,14 @@ pub struct FrameStats {
     sorted: Vec<Duration>,
     first: Option<Instant>,
     last: Option<Instant>,
+    overlay: OverlayCounter,
 }
 
 impl FrameStats {
-    pub fn new(log: &Log) -> Option<Self> {
+    pub fn new(log: &Log, overlay: OverlayCounter) -> Option<Self> {
         log.borrow().as_ref()?;
         Some(Self {
+            overlay,
             log: log.clone(),
             frames: Vec::with_capacity(CAPACITY),
             intervals: Vec::with_capacity(CAPACITY),
@@ -135,7 +138,8 @@ impl FrameStats {
                 writeln!(out, "  {stage}: n/a")?;
             }
         }
-        Ok(())
+        let [full, patched] = self.overlay.take();
+        writeln!(out, "  overlay frames: {full} full, {patched} patched")
     }
 }
 
@@ -172,9 +176,9 @@ mod tests {
     fn flushes_windows_and_preserves_the_boundary_interval() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("frame.log");
-        assert!(FrameStats::new(&Rc::new(RefCell::new(None))).is_none());
+        assert!(FrameStats::new(&Rc::new(RefCell::new(None)), OverlayCounter::default()).is_none());
         let log = Rc::new(RefCell::new(Some(File::create(&path)?)));
-        let mut stats = FrameStats::new(&log).unwrap();
+        let mut stats = FrameStats::new(&log, OverlayCounter::default()).unwrap();
         let start = Instant::now();
         for (offset, wall) in [(Duration::ZERO, 10), (WINDOW, 20), (WINDOW * 2, 30)] {
             stats.record(

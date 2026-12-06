@@ -1144,6 +1144,85 @@ test('an overlay repaints only the dirty rectangles and matches a full repaint',
   assert.equal(hud.clears(), 1);
 });
 
+test('an element that animates over static content patches a small rectangle each frame and matches a full repaint', async () => {
+  const hud = patchedHud();
+  const { panel, timer, document } = hud;
+  document.head.innerHTML = `<style>@keyframes drift { to { left: 200px; top: 60px } }
+    #panel { animation: drift 2s linear infinite; transition: background-color 40ms, left 40ms }</style>`;
+  // The panel declares a running animation and a transition. Its declaration moves no pixel, so a change
+  // elsewhere is a patch.
+  let frames = hud.check(() => { timer.textContent = '00:14.849'; });
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].full, undefined, 'a timer change must be a patch while the panel declares an animation');
+  // The panel then moves across the records text, as a game moves a panel, for 120 frames. Real time
+  // passes past the end of the declared 40 ms transition between frames.
+  for (let frame = 1; frame <= 120; frame++) {
+    frames = hud.check(() => {
+      panel.style.left = `${4 + frame * 1.2}px`;
+      panel.style.top = `${4 + frame * 0.5}px`;
+      panel.style.background = `rgba(${frame * 2},64,96,.6)`;
+    });
+    assert.equal(frames.length, 1, `frame ${frame} submitted ${frames.length} frames`);
+    assert.equal(frames[0].full, undefined, `frame ${frame} repainted in full`);
+    assert.equal(frames[0].rects.length, 1, `frame ${frame} patched ${frames[0].rects.length} rectangles`);
+    const area = frames[0].rects.reduce((sum, [, , width, height]) => sum + width * height, 0);
+    assert.ok(area < 640 * 360 * 0.05, `frame ${frame} patched ${area} pixels`);
+    if (frame % 10 === 0) await new Promise(resolve => setTimeout(resolve, 15));
+  }
+});
+
+test('declared animations on every element keep the patch path, and a change on every element repaints in full', () => {
+  const hud = patchedHud();
+  const { document, timer } = hud;
+  // No element declares an animation, so a timer change is a patch.
+  let frames = hud.check(() => { timer.textContent = '00:14.849'; });
+  assert.equal(frames[0].full, undefined);
+  // Every element now declares a running animation and a transition. The host runs neither, so the timer
+  // change is still a patch.
+  document.head.innerHTML = `<style>@keyframes blink { 50% { opacity: 0 } }
+    body * { animation: blink 1s steps(2, end) infinite; transition: opacity 300ms, background-color 300ms }</style>`;
+  frames = hud.check(() => { timer.textContent = '00:14.999'; });
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].full, undefined, 'declared animations alone must not repaint the overlay in full');
+  // Four cells cover the whole viewport and all change on every frame, so each frame repaints in full.
+  document.body.innerHTML = Array.from({ length: 4 }, (_, cell) => `<div class="cell" style="position:fixed;
+    left:${cell % 2 * 320}px;top:${cell >> 1 * 180}px;width:320px;height:180px;background:rgb(${cell * 40},0,0)"></div>`).join('');
+  hud.paint();
+  for (let frame = 1; frame <= 5; frame++) {
+    frames = hud.check(() => {
+      for (const cell of document.querySelectorAll('.cell')) cell.style.background = `rgb(${frame * 30},20,40)`;
+    });
+    assert.deepEqual(frames.map(item => item.full), [true], `frame ${frame}`);
+  }
+});
+
+test('an element stops making the overlay dirty when its animation ends', async () => {
+  const hud = patchedHud();
+  const { window, speed, document } = hud;
+  document.head.innerHTML = `<style>@keyframes leave { to { opacity: 0 } }
+    #speed { animation: leave 60ms ease-out forwards; transition: left 60ms }</style>`;
+  // A script moves the speed readout on each animation frame for 25 frames, then stops.
+  const callbacks = [];
+  window.requestAnimationFrame = callback => callbacks.push(callback);
+  let frame = 0;
+  const move = () => {
+    speed.style.left = `${300 + frame * 3}px`;
+    if (++frame < 25) window.requestAnimationFrame(move);
+  };
+  window.requestAnimationFrame(move);
+  hud.frames.length = 0;
+  const tick = () => { callbacks.shift()?.(0); hud.paint(); };
+  for (let frame = 0; frame < 25; frame++) {
+    tick();
+    assert.equal(hud.frames.length, frame + 1, `moving frame ${frame} submitted ${hud.frames.length} frames`);
+    assert.equal(hud.frames[frame].full, undefined);
+  }
+  for (let frame = 0; frame < 10; frame++) tick();
+  await new Promise(resolve => setTimeout(resolve, 150));
+  tick();
+  assert.equal(hud.frames.length, 25, 'a stopped animation must submit no overlay frame');
+});
+
 test('dirty rectangles merge what touches and stay apart otherwise', () => {
   assert.deepEqual(dirtyRects([[0, 0, 10, 10], [12, 0, 20, 10], [100, 100, 110, 110]], 200, 100), [[0, 0, 20, 10], [100, 100, 10, 10]]);
   // Too many rectangles merge in pairs until few remain, and never overlap.

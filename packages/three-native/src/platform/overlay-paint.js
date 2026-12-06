@@ -116,7 +116,7 @@ export function dirtyRects(boxes, width, height) {
 export function createOverlayPainter(document, submit, clear = () => {}, patch = null) {
   let canvas, context;
   let backgrounds = new Map();
-  let previous, animated = false, transitionUntil = 0, transitionDuration = 0;
+  let previous;
   const textWidths = new Map();
   let measuredFonts;
   function drawingContext() {
@@ -146,25 +146,13 @@ export function createOverlayPainter(document, submit, clear = () => {}, patch =
     const revision = overlayRevision(document);
     const changed = !previous || previous.revision !== revision || previous.width !== view.width
       || previous.height !== view.height || previous.ratio !== ratio || previous.fonts !== fonts;
-    const now = performance.now();
-    if (!changed && !animated && now >= transitionUntil) return previous.pending;
+    // A declared CSS animation or transition moves no pixels here. The host applies no keyframes and
+    // interpolates no value, so an element is dirty only when its own values change, frame by frame.
+    if (!changed) return previous.pending;
     const current = { revision, width: view.width, height: view.height, ratio, fonts };
     if (!(view.width > 0 && view.height > 0)) { clear(); previous = current; return; }
     const styleFor = overlayStyleResolver(document);
     const { paintOrder } = overlayLayout(document);
-    if (changed) {
-      let duration = 0;
-      animated = false;
-      for (const { element, computed: { style } } of paintOrder) {
-        if (!element) continue;
-        animated ||= [style.animation, style.animationName].some(value => value && value !== 'none');
-        const times = [style.transition, style.transitionDuration, style.transitionDelay]
-          .flatMap(value => [...(value ?? '').matchAll(/(\d*\.?\d+)(ms|s)\b/g)]);
-        duration = Math.max(duration, times.reduce((total, [, time, unit]) => total + Number(time) * (unit === 's' ? 1000 : 1), 0));
-      }
-      transitionUntil = now + Math.max(duration, transitionDuration);
-      transitionDuration = duration;
-    }
     const transparent = new Map();
     function isTransparent(element) {
       if (!element) return false;
@@ -211,9 +199,9 @@ export function createOverlayPainter(document, submit, clear = () => {}, patch =
     const scale = Math.min(ratio, MAX_DIMENSION / Math.max(view.width, view.height));
     const width = Math.max(1, Math.round(view.width * scale)), height = Math.max(1, Math.round(view.height * scale));
     const ctx = drawingContext();
-    // The canvas keeps its pixels when its size, fonts, and animation state are unchanged and a patch
-    // callback exists, so only what changed repaints. Any other frame starts from a cleared canvas.
-    const kept = !!patch && !animated && now >= transitionUntil
+    // The canvas keeps its pixels when its size and fonts are unchanged and a patch callback exists, so
+    // only what changed repaints. Any other frame starts from a cleared canvas.
+    const kept = !!patch
       && !!previous?.items && previous.width === view.width && previous.height === view.height
       && previous.fonts === fonts && canvas.width === width && canvas.height === height;
     if (canvas.width !== width) canvas.width = width;

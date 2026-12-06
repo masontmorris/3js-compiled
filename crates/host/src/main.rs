@@ -485,7 +485,7 @@ fn headless(
     let start = Instant::now();
     let mut saw_activity = false;
     let mut gpu_frame = 0u64;
-    let mut stats = FrameStats::new(log_file);
+    let mut stats = FrameStats::new(log_file, game.overlay_counter());
     while !game.evaluated() {
         let started = stats.as_ref().map(|_| Instant::now());
         let clear = game.frame()?;
@@ -771,7 +771,7 @@ fn run(
     let mut frame = 0u64;
     let mut last = Instant::now();
     let mut row = None;
-    let mut stats = FrameStats::new(log_file);
+    let mut stats = FrameStats::new(log_file, game.overlay_counter());
     'running: loop {
         let started = Instant::now();
         let scale = css_scale(window.pixel_density(), ratio);

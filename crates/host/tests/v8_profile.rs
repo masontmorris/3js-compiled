@@ -60,6 +60,13 @@ fn unchanged_clear_example_runs_in_both_v8_profiles() {
                 "{expected}: expected {stage} in frame stats: {log}"
             );
         }
+        // The clear example paints no overlay, so the block's last line counts no overlay frame.
+        assert!(
+            lines
+                .next()
+                .is_some_and(|line| line == "  overlay frames: 0 full, 0 patched"),
+            "{expected}: expected the overlay frame counts in frame stats: {log}"
+        );
         assert!(
             lines.next().is_none(),
             "{expected}: unexpected page output: {log}"

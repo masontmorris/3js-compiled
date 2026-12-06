@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use deno_core::{OpState, op2};
@@ -11,6 +12,18 @@ const MAX_DIMENSION: u32 = 8192;
 /// list on every submit, so a cap keeps that work bounded however many one-pixel changes a long-running
 /// HUD makes, without waiting for their bytes to reach half the image.
 const MAX_PATCHES: usize = 512;
+
+/// How many overlay frames one game submitted as a full image and as patches. It lives in the game's
+/// op state, so games in one process, such as tests that run in parallel, never count each other's frames.
+#[derive(Clone, Default)]
+pub struct OverlayCounter(Arc<[AtomicU64; 2]>);
+
+impl OverlayCounter {
+    /// The full and the patched frames submitted since the last call.
+    pub fn take(&self) -> [u64; 2] {
+        [self.0[0].swap(0, Relaxed), self.0[1].swap(0, Relaxed)]
+    }
+}
 
 /// The pixels of one rectangle of the overlay, tightly packed, premultiplied RGBA8.
 #[derive(Clone)]
@@ -234,6 +247,9 @@ fn op_overlay_frame(
     #[buffer] pixels: &[u8],
 ) -> Result<(), JsErrorBox> {
     state.put(OverlayFrame::new(width, height, pixels)?);
+    if let Some(counter) = state.try_borrow::<OverlayCounter>() {
+        counter.0[0].fetch_add(1, Relaxed);
+    }
     Ok(())
 }
 
@@ -253,7 +269,11 @@ fn op_overlay_patches(
             "overlay patches do not match the frame's size",
         ));
     }
-    frame.patch(rects, pixels)
+    frame.patch(rects, pixels)?;
+    if let Some(counter) = state.try_borrow::<OverlayCounter>() {
+        counter.0[1].fetch_add(1, Relaxed);
+    }
+    Ok(())
 }
 
 #[op2(fast)]
