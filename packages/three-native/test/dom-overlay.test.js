@@ -6,7 +6,7 @@ import { Document, createStyleResolver, getComputedStyle, overlayStyleResolver }
 import { FontFace, setCanvasHost } from '../src/platform/canvas2d.js';
 import { layoutOverlay, overlayLayout, viewport } from '../src/platform/overlay-layout.js';
 import { overlayScrollLayout } from '../src/platform/overlay-scroll.js';
-import { createOverlayPainter } from '../src/platform/overlay-paint.js';
+import { createOverlayPainter, dirtyRects } from '../src/platform/overlay-paint.js';
 import { Blob as ShimBlob, URL as ShimURL, setHost } from '../src/platform/images.js';
 import { applyDocumentMarkup } from '../src/platform/dom-markup.js';
 import { InputRouter, OVERLAY_HIT, addEventListener, dispatchEvent } from '../src/platform/events.js';
@@ -949,4 +949,201 @@ test('percentage padding and gaps follow the box they resolve against', () => {
   assert.deepEqual(state(), [100, 4, 4, 1]);
   inner.style.padding = '';
   assert.deepEqual(bounds(a), [0, 0, 10, 10]);
+});
+
+// A canvas host that rasterizes with whole-pixel coverage: a pixel takes a draw when its center lies
+// inside the geometry and every clip. Its glyphs paint outside their line box. It shows stale pixels,
+// missed repaints and pixels blended twice.
+function rasterHost() {
+  const draws = { count: 0 };
+  const em = font => Number(/(\d+(?:\.\d+)?)px/.exec(font)?.[1] ?? 16);
+  // The ink of `text` around its anchor point on that baseline: left, top, right, bottom.
+  const ink = (text, font, baseline) => {
+    const size = em(font), color = /[^\x00-\x7f]/.test(text) ? size : 0;
+    const descent = /[gjpqy]/.test(text) ? size * 0.45 : size * 0.1;
+    const top = baseline === 'middle' ? size * 0.9 + color : size * 1.2 + color;
+    return [-size * 0.1 - color, -top, text.length * size * 0.5 + (/italic/.test(font) ? size * 0.25 : 0), descent + color];
+  };
+  const boxOf = ([a, , , d, e, f], [x, y, width, height]) => [a * x + e, d * y + f, a * (x + width) + e, d * (y + height) + f];
+  // The rectangle a draw's rectilinear clips leave open, or null for none.
+  const open = draw => {
+    let open = null;
+    for (const { path } of draw.style.clips) {
+      const points = path.filter(command => command.length === 3).map(([, x, y]) => [x, y]);
+      const [xs, ys] = [points.map(p => p[0]), points.map(p => p[1])];
+      const box = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+      open = open ? [Math.max(open[0], box[0]), Math.max(open[1], box[1]), Math.min(open[2], box[2]), Math.min(open[3], box[3])] : box;
+    }
+    return open;
+  };
+  const inside = (x, y, box) => x + 0.5 >= box[0] && x + 0.5 < box[2] && y + 0.5 >= box[1] && y + 0.5 < box[3];
+  const blend = (pixels, width, height, box, clip, color, coverage = () => 255) => {
+    draws.count++;
+    for (let y = Math.max(0, Math.floor(box[1])); y < Math.min(height, Math.ceil(box[3])); y++) {
+      for (let x = Math.max(0, Math.floor(box[0])); x < Math.min(width, Math.ceil(box[2])); x++) {
+        if (!inside(x, y, box) || (clip && !inside(x, y, clip))) continue;
+        const cover = coverage(x, y), at = (y * width + x) * 4;
+        for (let c = 0; c < 4; c++) {
+          const source = Math.round(color[c] * cover / 255);
+          pixels[at + c] = Math.min(255, source + Math.round(pixels[at + c] * (1 - color[3] * cover / 255 / 255)));
+        }
+      }
+    }
+  };
+  // A straight-alpha color and the global alpha, as premultiplied bytes.
+  const colorOf = draw => draw.style.paint.rgba.map(value => Math.round(value * 255 * draw.style.paint.rgba[3] * draw.style.alpha));
+  return {
+    draws,
+    fontLoad: () => 1,
+    unpremultiply: (from, to) => to.set(from),
+    measure: request => {
+      const [left, top, right, bottom] = ink(request.text, request.font, request.baseline);
+      return {
+        width: request.text.length * em(request.font) * 0.5, actualBoundingBoxLeft: -left, actualBoundingBoxRight: right,
+        actualBoundingBoxAscent: -top, actualBoundingBoxDescent: bottom, fontBoundingBoxAscent: em(request.font), fontBoundingBoxDescent: em(request.font) * 0.3,
+      };
+    },
+    fillRect: (pixels, width, height, draw) => blend(pixels, width, height, boxOf(draw.style.transform, draw.rect), open(draw), colorOf(draw)),
+    clearRect() {},
+    drawImage: (pixels, width, height, image, draw) => blend(pixels, width, height, boxOf(draw.style.transform, draw.dest), open(draw), colorOf(draw)),
+    text: (pixels, width, height, draw) => {
+      const [left, top, right, bottom] = ink(draw.text, draw.font, draw.baseline);
+      const box = boxOf(draw.style.transform, [draw.x + left, draw.y + top, right - left, bottom - top]);
+      blend(pixels, width, height, box, open(draw), colorOf(draw),
+        (x, y) => ((x * 7 + y * 13) % 5 ? 255 : 0) * ((x + y) % 3 ? 1 : 0.5));
+    },
+  };
+}
+
+// A HUD like a racing game's on a 640 by 360 viewport. `paint` repaints only what changed and `check`
+// paints the same change with a painter that starts from a cleared canvas, and requires equal pixels.
+function patchedHud() {
+  const host = rasterHost();
+  setCanvasHost(host);
+  const { window, document } = page();
+  Object.assign(window, { innerWidth: 640, innerHeight: 360, devicePixelRatio: 1 });
+  document.body.innerHTML = `<div id="panel" style="position:fixed;left:4px;top:4px;width:150px;height:44px;background:rgba(32,64,96,.6);
+      border:3px solid rgba(255,0,0,.5)"></div>
+    <div id="timer" style="position:fixed;left:170px;bottom:6px;width:120px;height:30px;font:36px serif;color:white">00:14.832</div>
+    <div id="speed" style="position:fixed;right:4px;bottom:4px;width:60px;height:30px;font:italic 20px serif;color:#0f0">128</div>
+    <div id="records" style="position:fixed;left:8px;top:52px;width:80px;font:16px serif;color:yellow">Lap 3</div>
+    <div id="port" style="position:fixed;left:100.5px;top:50.25px;width:60px;height:30px;overflow:auto;background:rgba(0,255,255,.3)">
+      <div id="row" style="height:24px;font:18px serif;color:#fff">gjpqy</div><div style="height:40px;background:blue"></div></div>
+    <div id="wide" style="position:fixed;left:200px;top:60px;width:30px;height:12px;font:14px serif;color:white">A long name overflows</div>
+    <div id="ghost" style="display:none;font:20px serif;color:red">hidden</div>`;
+  const canvases = [], createElement = document.createElement.bind(document);
+  document.createElement = tag => {
+    const element = createElement(tag);
+    if (tag === 'canvas') canvases.push(element);
+    return element;
+  };
+  const frames = [];
+  let clears = 0;
+  const paint = createOverlayPainter(document,
+    (width, height, pixels) => frames.push({ full: true, width, height }),
+    () => { clears++; },
+    (width, height, rects) => frames.push({ rects: rects.reduce((list, value, i) => { (list[i >> 2] ??= []).push(value); return list; }, []), width, height }));
+  paint();
+  const hud = Object.fromEntries(['panel', 'timer', 'speed', 'records', 'port', 'row', 'wide', 'ghost'].map(id => [id, document.getElementById(id)]));
+  return {
+    ...hud, window, document, frames, paint, host, clears: () => clears,
+    check(change) {
+      frames.length = 0;
+      host.draws.count = 0;
+      change(hud);
+      paint();
+      const draws = host.draws.count;
+      let full;
+      createOverlayPainter(document, (width, height, pixels) => { full = pixels.slice(); })();
+      const patched = canvases[0].getContext('2d').premultipliedPixels().data;
+      const differing = [];
+      for (let at = 0; at < patched.length; at += 4) {
+        const [a, b] = [patched.subarray(at, at + 4), full.subarray(at, at + 4)];
+        if (!a.every((value, i) => value === b[i])) differing.push(`${at / 4 % 640},${Math.floor(at / 4 / 640)}: ${a} vs ${b}`);
+      }
+      assert.equal(differing.length, 0, `${differing.length} pixels differ from a full repaint after ${change}: ${differing.slice(0, 6).join('; ')}`);
+      return Object.assign(frames, { draws });
+    },
+  };
+}
+
+test('an overlay repaints only the dirty rectangles and matches a full repaint', () => {
+  const hud = patchedHud();
+  const { panel, timer, speed, records, port, row, wide, ghost, document } = hud;
+  assert.deepEqual(hud.frames.map(frame => frame.full), [true]);
+  // A ticking timer patches a rectangle far smaller than the canvas, and draws only its own pixels.
+  for (const text of ['00:14.849', '00:14.999', '0:00.000', '9:59.999']) {
+    const frames = hud.check(() => { timer.textContent = text; });
+    assert.equal(frames.length, 1);
+    const area = frames[0].rects.reduce((sum, [, , w, h]) => sum + w * h, 0);
+    assert.ok(area < 640 * 360 * 0.05, `a timer patch covers ${area} pixels`);
+    assert.equal(frames.draws, 1, 'a timer change redrew pixels another item owns');
+  }
+  // Two far-apart elements that change together stay two rectangles, not their bounding box.
+  let frames = hud.check(() => { timer.textContent = '1:23.456'; speed.textContent = '99'; });
+  assert.equal(frames[0].rects.length, 2);
+  assert.ok(frames[0].rects.every(([x, , w]) => x + w < 340 || x > 300), 'a rectangle spans the gap between them');
+  // A change inside a hidden node repaints nothing and submits nothing.
+  frames = hud.check(() => { ghost.textContent = 'changed while hidden'; });
+  assert.equal(frames.length, 0);
+  assert.equal(frames.draws, 0);
+  // A translucent panel that moves over text blends once in the pixels it leaves and in those it enters.
+  hud.check(() => { panel.style.left = '30px'; panel.style.top = '40px'; });
+  hud.check(() => { panel.style.background = 'rgba(255,0,0,.4)'; panel.style.borderWidth = '6px'; });
+  hud.check(() => { records.style.zIndex = '3'; records.textContent = 'Lap 4/12 best 0:31.207'; });
+  hud.check(() => { speed.style.opacity = '0'; });
+  hud.check(() => { speed.style.opacity = ''; speed.remove(); });
+  hud.check(() => { document.body.append(speed); speed.style.zIndex = '7'; });
+  hud.check(() => { wide.textContent = 'g'; wide.style.width = '70px'; });
+  hud.check(() => { row.textContent = 'flat'; row.style.color = 'rgba(0,0,0,.5)'; });
+  // A scrollport's content repaints inside its clip, and past it once the clip goes.
+  hud.check(() => { port.scrollTop = 20; });
+  hud.check(() => { port.scrollTop = 0; port.style.overflow = 'visible'; });
+  hud.check(() => { port.style.overflow = 'auto'; });
+  // Elements that appear and disappear.
+  hud.check(() => { timer.style.display = 'none'; });
+  hud.check(() => { timer.style.display = ''; });
+  hud.check(() => {
+    const badge = document.createElement('div');
+    badge.style.cssText = 'position:fixed;left:300px;top:300px;width:20px;height:20px;background:lime';
+    document.body.append(badge);
+  });
+  hud.check(() => { document.body.lastElementChild.remove(); });
+  // A wider or pixel ratio change repaints in full.
+  frames = hud.check(() => { hud.window.innerWidth = 641; });
+  assert.deepEqual(frames.map(frame => frame.full), [true]);
+  frames = hud.check(() => { hud.window.devicePixelRatio = 2; });
+  assert.deepEqual(frames.map(frame => frame.full), [true]);
+  assert.equal(frames[0].width, 1282);
+  // Change covering past two fifths of the surface repaints in full, instead of as many patches.
+  frames = hud.check(() => {
+    const backdrop = document.createElement('div');
+    backdrop.style.cssText = 'position:fixed;left:0;top:0;width:500px;height:260px;background:rgba(0,0,0,.2)';
+    document.body.append(backdrop);
+  });
+  assert.deepEqual(frames.map(frame => frame.full), [true]);
+  // Removing the last element in paint order must still clear its pixels.
+  frames = hud.check(() => { document.body.lastElementChild.remove(); });
+  assert.deepEqual(frames.map(frame => frame.full), [true]);
+  // Removing everything clears the overlay.
+  for (const element of document.body.children) element.remove();
+  hud.paint();
+  assert.equal(hud.clears(), 1);
+});
+
+test('dirty rectangles merge what touches and stay apart otherwise', () => {
+  assert.deepEqual(dirtyRects([[0, 0, 10, 10], [12, 0, 20, 10], [100, 100, 110, 110]], 200, 100), [[0, 0, 20, 10], [100, 100, 10, 10]]);
+  // Too many rectangles merge in pairs until few remain, and never overlap.
+  const many = Array.from({ length: 40 }, (_, i) => [(i % 8) * 20, Math.floor(i / 8) * 20, (i % 8) * 20 + 5, Math.floor(i / 8) * 20 + 5]);
+  const merged = dirtyRects(many, 200, 100);
+  assert.ok(merged.length <= 8);
+  for (let i = 0; i < merged.length; i++) {
+    for (let j = i + 1; j < merged.length; j++) {
+      const [a, b] = [merged[i], merged[j]];
+      assert.ok(a[0] + a[2] <= b[0] || b[0] + b[2] <= a[0] || a[1] + a[3] <= b[1] || b[1] + b[3] <= a[1], 'dirty rectangles overlap');
+    }
+  }
+  // A rectangle past two fifths of the surface, or too many boxes to merge, repaints in full.
+  assert.equal(dirtyRects([[0, 0, 200, 60]], 200, 100), null);
+  assert.equal(dirtyRects(Array.from({ length: 65 }, () => [0, 0, 1, 1]), 200, 100), null);
 });

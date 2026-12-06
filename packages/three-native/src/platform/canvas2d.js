@@ -15,6 +15,8 @@ export const CONTEXT_GPU = Symbol('threejsc.contextWebgpu');
 export const RESIZE = Symbol('threejsc.resize');
 export const DRAW_IMAGE_PATTERN = Symbol('threejsc.drawImagePattern');
 export const OVERLAY_TEXT_WIDTH = Symbol('threejsc.overlayTextWidth');
+export const CLEAR_DEVICE_RECT = Symbol('threejsc.clearDeviceRect');
+export const REPAINT_RECT = Symbol('threejsc.repaintRect');
 
 let CanvasWebGPUContext;
 export function setCanvasWebGPU(Context) { CanvasWebGPUContext = Context; }
@@ -496,7 +498,7 @@ function fillRule(value = 'nonzero') {
 function defaultState() {
   return {
     fillStyle: [0, 0, 0, 255], strokeStyle: [0, 0, 0, 255], globalAlpha: 1, lineWidth: 1, lineJoin: 'miter', lineCap: 'butt', miterLimit: 10,
-    font: DEFAULT_FONT, textAlign: 'start', textBaseline: 'alphabetic', direction: 'inherit', transform: IDENTITY, clips: [],
+    font: DEFAULT_FONT, textAlign: 'start', textBaseline: 'alphabetic', direction: 'inherit', transform: IDENTITY, clips: [], repaint: null,
     imageSmoothingEnabled: true, imageSmoothingQuality: 'low', globalCompositeOperation: 'source-over',
     shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)', shadowOffsetX: 0, shadowOffsetY: 0, filter: 'none',
     letterSpacing: '0px', wordSpacing: '0px', fontKerning: 'auto', fontStretch: 'normal', fontVariantCaps: 'normal', textRendering: 'auto',
@@ -686,7 +688,7 @@ export class CanvasRenderingContext2D {
   #style(key) {
     const value = this.#state[key];
     const paint = value instanceof CanvasGradient ? value.paint() : { kind: 'color', rgba: value.map(v => v / 255) };
-    return { paint, alpha: this.#state.globalAlpha, transform: this.#state.transform, clips: this.#state.clips };
+    return { paint, alpha: this.#state.globalAlpha, transform: this.#state.transform, clips: this.#state.clips, repaint: this.#state.repaint };
   }
   #drawable() { return this.#width > 0 && this.#height > 0; }
 
@@ -781,6 +783,17 @@ export class CanvasRenderingContext2D {
     host.fillRect(this.#pixels, this.#width, this.#height, { rect: [x, y, w, h], style: this.#style('fillStyle') });
     this.#changed();
   }
+  // Names the device rectangle a partial repaint is held to. With that rectangle as a draw's only
+  // clip, whole-pixel rectangle fills keep the pixels of a full repaint.
+  [REPAINT_RECT](rect) { this.#state.repaint = rect; }
+
+  // Zeroes a rectangle of device pixels. The transform and clips do not apply.
+  [CLEAR_DEVICE_RECT](x, y, w, h) {
+    const stride = this.#width * 4, row = w * 4;
+    for (let at = y * stride + x * 4; h > 0; h--, at += stride) this.#pixels.fill(0, at, at + row);
+    this.#changed();
+  }
+
   clearRect(x, y, w, h) {
     if (!finite(x, y, w, h) || !w || !h || !this.#drawable()) return;
     host.clearRect(this.#pixels, this.#width, this.#height, { rect: [x, y, w, h], style: this.#style('fillStyle') });
@@ -840,12 +853,12 @@ export class CanvasRenderingContext2D {
     }
     const parsed = parseFont(font);
     if (parsed) this.#state.font = parsed;
-    const { width } = this.measureText(text);
+    const metrics = this.measureText(text);
     if (parsed && key !== null) {
       if (cache.size >= 256) cache.delete(cache.keys().next().value);
-      cache.set(key, { font: parsed, width });
+      cache.set(key, { font: parsed, width: metrics.width, metrics });
     }
-    return width;
+    return metrics.width;
   }
 
   drawImage(image, ...args) {
@@ -887,7 +900,8 @@ export class CanvasRenderingContext2D {
   #drawPixels(pixels, source, dest, pattern) {
     host.drawImage(this.#pixels, this.#width, this.#height, pixels.data, {
       width: pixels.width, height: pixels.height, premultiplied: !!pixels.premultiplied, source, dest, pattern,
-      smoothing: this.#state.imageSmoothingEnabled, style: { paint: { kind: 'color', rgba: [0, 0, 0, 1] }, alpha: this.#state.globalAlpha, transform: this.#state.transform, clips: this.#state.clips },
+      smoothing: this.#state.imageSmoothingEnabled,
+      style: { paint: { kind: 'color', rgba: [0, 0, 0, 1] }, alpha: this.#state.globalAlpha, transform: this.#state.transform, clips: this.#state.clips, repaint: this.#state.repaint },
     });
     this.#changed();
   }

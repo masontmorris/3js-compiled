@@ -1279,7 +1279,7 @@ mod tests {
         assert_eq!(overlay.dimensions(), (96, 72));
         let pixel = |x: usize, y: usize| {
             let start = (y * 96 + x) * 4;
-            &overlay.premultiplied_rgba()[start..start + 4]
+            overlay.premultiplied_rgba()[start..start + 4].to_vec()
         };
         assert_eq!(pixel(7, 10), [0, 0, 0, 0]);
         assert_eq!(pixel(8, 10), [255, 0, 0, 255]);
@@ -1395,7 +1395,7 @@ mod tests {
         let overlay = game.take_overlay().context("no menu pixels")?;
         let pixel = |x: usize, y: usize| {
             let i = (y * 240 + x) * 4;
-            &overlay.premultiplied_rgba()[i..i + 4]
+            overlay.premultiplied_rgba()[i..i + 4].to_vec()
         };
         assert_eq!(pixel(128, 12), [16, 32, 48, 255]);
         assert_eq!(pixel(130, 12), [0, 0, 0, 0]);
@@ -1408,6 +1408,74 @@ mod tests {
             "expected styled system-font text pixels above the grid"
         );
         assert!((18..42).all(|y| (18..45).all(|x| pixel(x, y)[1] < 160)));
+        Ok(())
+    }
+
+    fn overlay_pixels(game: &mut Game<'_>) -> Result<Vec<u8>> {
+        game.frame()?;
+        let overlay = game.take_overlay().context("the HUD painted no overlay")?;
+        Ok(overlay.premultiplied_rgba().into_owned())
+    }
+
+    #[test]
+    fn dom_overlay_patches_match_a_full_repaint_of_the_same_hud() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let entry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/dom-overlay-patch.js");
+        let mut game = Game::new(
+            entry,
+            Rc::new(RefCell::new(None)),
+            &runtime,
+            None,
+            (320, 200),
+            None,
+        )?;
+        finish_entry(&mut game)?;
+        let size = 320 * 200 * 4;
+        overlay_pixels(&mut game)?;
+        // Each mutation repaints only what changed. A resize away and back empties the painter's canvas,
+        // so the frame after it shows what a full repaint of the same document produces.
+        let full_repaint = |game: &mut Game<'_>, patch: &[u8], step: usize| -> Result<()> {
+            game.event(&serde_json::json!({"type": "resize", "width": 320, "height": 201}))?;
+            overlay_pixels(game)?;
+            game.event(&serde_json::json!({"type": "resize", "width": 320, "height": 200}))?;
+            let full = overlay_pixels(game)?;
+            anyhow::ensure!(full.len() == size, "overlay is {} bytes", full.len());
+            fn pixel(pixels: &[u8], at: usize) -> &[u8] {
+                &pixels[at * 4..at * 4 + 4]
+            }
+            let differing = (0..size / 4)
+                .filter(|at| pixel(patch, *at) != pixel(&full, *at))
+                .map(|at| {
+                    (
+                        at % 320,
+                        at / 320,
+                        pixel(patch, at).to_vec(),
+                        pixel(&full, at).to_vec(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            anyhow::ensure!(
+                differing.is_empty(),
+                "pixels differ between a patch and a full repaint of step {step}; each is x, y, patched, full: {differing:?}"
+            );
+            Ok(())
+        };
+        for step in 0..36 {
+            game.event(&serde_json::json!({"type": "patch", "step": step}))?;
+            let patch = overlay_pixels(&mut game)?;
+            full_repaint(&mut game, &patch, step)?;
+        }
+        // Patches fold into a new full image once they outgrow half of it, so a long run of them
+        // crosses that fold.
+        for step in 0..400 {
+            game.event(&serde_json::json!({"type": "patch", "step": step}))?;
+            let patch = overlay_pixels(&mut game)?;
+            if step % 64 == 63 || step == 399 {
+                full_repaint(&mut game, &patch, step)?;
+            }
+        }
         Ok(())
     }
 

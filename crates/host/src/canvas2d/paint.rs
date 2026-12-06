@@ -55,6 +55,10 @@ pub struct Style {
     pub transform: [f64; 6],
     #[serde(default)]
     pub clips: Vec<Clip>,
+    /// The device rectangle a partial repaint is held to, `[x, y, width, height]`. It is the draw's last
+    /// clip, or its only one.
+    #[serde(default)]
+    pub repaint: Option<[u16; 4]>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -405,6 +409,24 @@ fn visible_box(
     Some((left, top, right - left, bottom - top))
 }
 
+/// The clips that decide where a draw renders: every clip but the rectangle a partial repaint is held to,
+/// which is the last one and only limits what the draw writes back.
+fn rendering_clips(style: &Style) -> &[Clip] {
+    &style.clips[..style.clips.len() - usize::from(style.repaint.is_some())]
+}
+
+/// `area` narrowed to the repaint rectangle `[x, y, width, height]`, or None when they do not overlap.
+fn narrowed(
+    (x, y, width, height): (u16, u16, u16, u16),
+    [rx, ry, rw, rh]: [u16; 4],
+) -> Option<(u16, u16, u16, u16)> {
+    let x0 = u32::from(x.max(rx));
+    let y0 = u32::from(y.max(ry));
+    let x1 = (u32::from(x) + u32::from(width)).min(u32::from(rx) + u32::from(rw));
+    let y1 = (u32::from(y) + u32::from(height)).min(u32::from(ry) + u32::from(rh));
+    (x1 > x0 && y1 > y0).then(|| (x0 as u16, y0 as u16, (x1 - x0) as u16, (y1 - y0) as u16))
+}
+
 /// Sets every pixel of the surface's box to `pixel`.
 fn fill_area(surface: &mut Surface, (x, y, w, h): (u16, u16, u16, u16), pixel: [u8; 4]) {
     for row in y as usize..(y + h) as usize {
@@ -589,8 +611,10 @@ impl Painter {
     }
 
     /// Renders a draw cropped to a tile-aligned box of the surface, compositing over the pixels already there.
-    /// `draw` gets the device-to-box offset to apply to the scene's transform and clips. Coverage and paints are
-    /// derived again at the box origin, so a channel can differ from the full-surface draw by one step.
+    /// `draw` gets the device-to-box offset to apply to the scene's transform and clips. Coverage and paints
+    /// are derived again at the box origin, so a channel can differ from the full-surface draw by one step.
+    /// A partial repaint keeps the box a full repaint renders, so it leaves the same pixels, and writes back
+    /// only what lies inside its rectangle.
     fn draw_cropped(
         &mut self,
         surface: &mut Surface,
@@ -600,46 +624,87 @@ impl Painter {
     ) {
         let stride = usize::from(surface.width) * 4;
         let row_len = usize::from(width) * 4;
-        if width == surface.width {
-            // A full-width band renders in place, so cropping costs nothing beyond the shape's own rows.
-            let mut rows = Surface {
-                data: &mut surface.data[usize::from(y) * stride..usize::from(y + height) * stride],
-                width: surface.width,
-                height,
-            };
-            self.render_cropped(
-                &mut rows,
-                style,
-                Affine::translate((0.0, -(f64::from(y)))),
-                draw,
-            );
-            return;
+        // The part of the box a partial repaint writes back.
+        let (bx, by, bw, bh) = match style.repaint {
+            None => (x, y, width, height),
+            Some(repaint) => match narrowed((x, y, width, height), repaint) {
+                Some(part) => part,
+                None => return,
+            },
+        };
+        let full_width = width == surface.width;
+        let too_large = u64::from(width) * u64::from(height) * 2
+            >= u64::from(surface.width) * u64::from(surface.height);
+        if style.repaint.is_none() {
+            if full_width {
+                // A full-width band renders in place, so cropping costs nothing beyond the shape's own rows.
+                let mut rows = Surface {
+                    data: &mut surface.data
+                        [usize::from(y) * stride..usize::from(y + height) * stride],
+                    width: surface.width,
+                    height,
+                };
+                self.render_cropped(
+                    &mut rows,
+                    style,
+                    Affine::translate((0.0, -(f64::from(y)))),
+                    draw,
+                );
+                return;
+            }
+            if too_large {
+                // Copying a box this large out and back costs more than rasterizing the whole surface.
+                self.render_cropped(surface, style, Affine::IDENTITY, draw);
+                return;
+            }
         }
-        if u64::from(width) * u64::from(height) * 2
-            >= u64::from(surface.width) * u64::from(surface.height)
-        {
-            // Copying a box this large out and back costs more than rasterizing the whole surface.
-            self.render_cropped(surface, style, Affine::IDENTITY, draw);
-            return;
-        }
+        // A partial repaint renders into a copy, so that pixels outside its rectangle keep theirs.
         let mut buffer = std::mem::take(&mut self.scratch);
-        buffer.resize(row_len * usize::from(height), 0);
-        for row in 0..usize::from(height) {
-            let start = (usize::from(y) + row) * stride + usize::from(x) * 4;
-            buffer[row * row_len..][..row_len].copy_from_slice(&surface.data[start..][..row_len]);
-        }
+        buffer.clear();
+        // The surface point the buffer's first pixel stands for, and the buffer's rows.
+        let (origin_x, origin_y, buffer_width, offset) = if full_width {
+            buffer.extend_from_slice(
+                &surface.data[usize::from(y) * stride..usize::from(y + height) * stride],
+            );
+            (
+                0,
+                y,
+                surface.width,
+                Affine::translate((0.0, -(f64::from(y)))),
+            )
+        } else if style.repaint.is_some() && too_large {
+            buffer.extend_from_slice(surface.data);
+            (0, 0, surface.width, Affine::IDENTITY)
+        } else {
+            buffer.resize(row_len * usize::from(height), 0);
+            for row in 0..usize::from(height) {
+                let start = (usize::from(y) + row) * stride + usize::from(x) * 4;
+                buffer[row * row_len..][..row_len]
+                    .copy_from_slice(&surface.data[start..][..row_len]);
+            }
+            (
+                x,
+                y,
+                width,
+                Affine::translate((-(f64::from(x)), -(f64::from(y)))),
+            )
+        };
+        let buffer_height = (buffer.len() / (buffer_width as usize * 4)) as u16;
         {
             let mut local = Surface {
                 data: &mut buffer,
-                width,
-                height,
+                width: buffer_width,
+                height: buffer_height,
             };
-            let offset = Affine::translate((-(f64::from(x)), -(f64::from(y))));
             self.render_cropped(&mut local, style, offset, draw);
         }
-        for row in 0..usize::from(height) {
-            let start = (usize::from(y) + row) * stride + usize::from(x) * 4;
-            surface.data[start..][..row_len].copy_from_slice(&buffer[row * row_len..][..row_len]);
+        let part = usize::from(bw) * 4;
+        for row in usize::from(by)..usize::from(by + bh) {
+            let from = ((row - usize::from(origin_y)) * buffer_width as usize
+                + usize::from(bx - origin_x))
+                * 4;
+            let start = row * stride + usize::from(bx) * 4;
+            surface.data[start..][..part].copy_from_slice(&buffer[from..][..part]);
         }
         self.scratch = buffer;
     }
@@ -652,12 +717,12 @@ impl Painter {
         draw: impl FnOnce(&mut Self, Affine),
     ) {
         self.begin(surface.width, surface.height);
-        self.push_clips(&style.clips, offset);
+        self.push_clips(rendering_clips(style), offset);
         if style.alpha < 1.0 {
             self.context.push_opacity_layer(style.alpha);
         }
         draw(self, offset);
-        self.pop_layers(style.clips.len() + usize::from(style.alpha < 1.0));
+        self.pop_layers(rendering_clips(style).len() + usize::from(style.alpha < 1.0));
         self.finish(surface);
     }
 
@@ -675,7 +740,7 @@ impl Painter {
         }
         let Some(area) = visible_box(
             device_path.bounding_box(),
-            &style.clips,
+            rendering_clips(style),
             surface.width,
             surface.height,
         ) else {
@@ -707,7 +772,12 @@ impl Painter {
         let reach = stroke.width * stroke.miter_limit.max(2.0) / 2.0 + 1.0;
         let bounds = affine(style.transform)
             .transform_rect_bbox(user_path.bounding_box().inflate(reach, reach));
-        let Some(area) = visible_box(bounds, &style.clips, surface.width, surface.height) else {
+        let Some(area) = visible_box(
+            bounds,
+            rendering_clips(style),
+            surface.width,
+            surface.height,
+        ) else {
             return;
         };
         self.draw_cropped(surface, style, area, |painter, offset| {
@@ -722,7 +792,9 @@ impl Painter {
 
     pub fn fill_rect(&mut self, surface: &mut Surface, style: &Style, rect: Rect) {
         let rect = Rect::from_points((rect.x0, rect.y0), (rect.x1, rect.y1));
-        if style.clips.is_empty()
+        // Whole-pixel rectangles stay on the fast path inside a repaint rectangle, which is their one
+        // clip, so a partial repaint leaves the same bytes a full one does.
+        if style.clips.len() <= usize::from(style.repaint.is_some())
             && let (Paint::Color { rgba }, Some((tx, ty))) =
                 (&style.paint, translation(style.transform))
         {
@@ -732,6 +804,12 @@ impl Painter {
                 .all(|v| v.fract() == 0.0)
             {
                 let Some(area) = device_box(style.transform, rect, surface.width, surface.height)
+                else {
+                    return;
+                };
+                let Some(area) = style
+                    .repaint
+                    .map_or(Some(area), |repaint| narrowed(area, repaint))
                 else {
                     return;
                 };
@@ -748,7 +826,7 @@ impl Painter {
         }
         let Some(area) = visible_box(
             affine(style.transform).transform_rect_bbox(rect),
-            &style.clips,
+            rendering_clips(style),
             surface.width,
             surface.height,
         ) else {
@@ -826,7 +904,7 @@ impl Painter {
         // Clipped out or off screen: nothing to copy or premultiply.
         let Some(visible) = visible_box(
             affine(style.transform).transform_rect_bbox(area),
-            &style.clips,
+            rendering_clips(style),
             surface.width,
             surface.height,
         ) else {
@@ -1396,6 +1474,7 @@ mod tests {
             } else {
                 Vec::new()
             },
+            repaint: None,
         }
     }
 
@@ -1774,6 +1853,77 @@ mod tests {
     }
 
     #[test]
+    fn a_repaint_rectangle_leaves_whole_pixel_fills_equal_to_a_full_repaint() {
+        let mut painter = Painter::default();
+        let blue = Style {
+            paint: Paint::Color {
+                rgba: [0.0, 0.0, 1.0, 1.0],
+            },
+            alpha: 1.0,
+            transform: IDENTITY,
+            clips: vec![],
+            repaint: None,
+        };
+        let half_red = Style {
+            paint: Paint::Color {
+                rgba: [1.0, 0.0, 0.0, 0.5],
+            },
+            alpha: 1.0,
+            transform: IDENTITY,
+            clips: vec![],
+            repaint: None,
+        };
+        // A full repaint: blue, then translucent red over it.
+        let mut full = vec![0u8; 8 * 4 * 4];
+        painter.fill_rect(
+            &mut surface(&mut full, 8, 4),
+            &blue,
+            Rect::new(1.0, 1.0, 6.0, 3.0),
+        );
+        painter.fill_rect(
+            &mut surface(&mut full, 8, 4),
+            &half_red,
+            Rect::new(2.0, 0.0, 7.0, 4.0),
+        );
+        // A partial repaint clears the right half and draws both rectangles held to it.
+        let right_half = Path::try_from(vec![
+            vec![0.0, 4.0, 0.0],
+            vec![1.0, 8.0, 0.0],
+            vec![1.0, 8.0, 4.0],
+            vec![1.0, 4.0, 4.0],
+            vec![4.0],
+        ])
+        .unwrap();
+        let held = Clip {
+            path: right_half.clone(),
+            fill_rule: FillRule::NonZero,
+        };
+        let mut partial = full.clone();
+        for row in 0..4 {
+            partial[row * 32 + 16..row * 32 + 32].fill(0);
+        }
+        painter.fill_rect(
+            &mut surface(&mut partial, 8, 4),
+            &Style {
+                clips: vec![held.clone()],
+                repaint: Some([4, 0, 4, 4]),
+                ..blue.clone()
+            },
+            Rect::new(1.0, 1.0, 6.0, 3.0),
+        );
+        painter.fill_rect(
+            &mut surface(&mut partial, 8, 4),
+            &Style {
+                clips: vec![held],
+                repaint: Some([4, 0, 4, 4]),
+                ..half_red
+            },
+            Rect::new(2.0, 0.0, 7.0, 4.0),
+        );
+        assert_eq!(partial, full);
+    }
+
+    #[test]
     fn a_rectangle_blends_over_the_pixels_with_global_alpha() {
         let mut painter = Painter::default();
         let mut pixels = vec![0u8; 4 * 4 * 4];
@@ -1784,6 +1934,7 @@ mod tests {
             alpha: 1.0,
             transform: IDENTITY,
             clips: vec![],
+            repaint: None,
         };
         painter.fill_rect(
             &mut surface(&mut pixels, 4, 4),
@@ -1797,6 +1948,7 @@ mod tests {
             alpha: 0.5,
             transform: IDENTITY,
             clips: vec![],
+            repaint: None,
         };
         painter.fill_rect(
             &mut surface(&mut pixels, 4, 4),
@@ -1817,6 +1969,7 @@ mod tests {
             alpha: 1.0,
             transform: IDENTITY,
             clips: vec![],
+            repaint: None,
         };
         painter.fill_rect(
             &mut surface(&mut pixels, 4, 1),
@@ -1843,6 +1996,7 @@ mod tests {
                 alpha: 1.0,
                 transform: [2.0, 0.0, 0.0, 2.0, 2.0, 2.0],
                 clips: vec![],
+                repaint: None,
             },
             Rect::new(0.0, 0.0, 2.0, 2.0),
         );
@@ -1863,6 +2017,7 @@ mod tests {
             alpha: 0.5,
             transform: IDENTITY,
             clips: vec![],
+            repaint: None,
         };
         painter.draw_image(
             &mut surface(&mut pixels, 4, 4),
@@ -1892,6 +2047,7 @@ mod tests {
             alpha: 1.0,
             transform: IDENTITY,
             clips: vec![],
+            repaint: None,
         };
         let mut path = BezPath::new();
         path.move_to((0.0, 1.0));
@@ -1937,6 +2093,7 @@ mod tests {
             alpha: 1.0,
             transform: IDENTITY,
             clips: vec![],
+            repaint: None,
         };
         let mut path = BezPath::new();
         path.move_to((0.0, 2.0));
@@ -2006,6 +2163,7 @@ mod tests {
             alpha: 1.0,
             transform: IDENTITY,
             clips: vec![],
+            repaint: None,
         };
         painter.fill_rect(
             &mut surface(&mut pixels, 1, 16),
@@ -2039,6 +2197,7 @@ mod tests {
             alpha: 1.0,
             transform: IDENTITY,
             clips: vec![],
+            repaint: None,
         };
         painter.fill_rect(
             &mut surface(&mut pixels, 17, 1),
