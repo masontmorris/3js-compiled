@@ -148,6 +148,10 @@ export class CommandEncoder {
   #view = new DataView(this.#buf.buffer);
   #offset = HEADER_SIZE;
   #count = 0;
+  // Checked array values, reused by nesting depth so a draw-path call allocates nothing. A hole keeps the
+  // zero the fresh payload used to leave, and a getter that records another command uses the next depth.
+  #scratch = [];
+  #depth = 0;
 
   get empty() {
     return this.#count === 0;
@@ -192,6 +196,21 @@ export class CommandEncoder {
     buf.set(this.#buf.subarray(0, this.#offset));
     this.#buf = buf;
     this.#view = new DataView(buf.buffer);
+  }
+
+  // Reads `count` array entries through `read` before the record is reserved, into a reused array. A hole
+  // stays zero, as the fresh payload this used to allocate left it.
+  #readValues(count, read) {
+    const depth = this.#depth++;
+    try {
+      const values = this.#scratch[depth] ?? (this.#scratch[depth] = []);
+      if (values.length !== count) values.length = count;
+      values.fill(0, 0, count);
+      for (let index = 0; index < count; index++) read(index, values);
+      return values;
+    } finally {
+      this.#depth--;
+    }
   }
 
   [APPEND_RAW](bytes, count) {
@@ -518,36 +537,31 @@ export class CommandEncoder {
 
   words(opcode, values) {
     const count = values.length;
-    const checked = new Array(count);
-    for (let index = 0; index < count; index++) {
-      if (!(index in values)) continue;
-      checked[index] = u32(values[index], 'command field');
-    }
+    const checked = this.#readValues(count, (index, read) => {
+      if (index in values) read[index] = u32(values[index], 'command field');
+    });
     const length = count * 4;
     const at = this.#reserve(opcode, length);
-    this.#buf.fill(0, at, at + length);
     const view = this.#view;
-    checked.forEach((value, index) => view.setUint32(at + index * 4, value, true));
+    for (let index = 0; index < count; index++) view.setUint32(at + index * 4, checked[index], true);
     this.#commit(length);
   }
 
   floats(opcode, values, size) {
     const count = values.length;
-    const checked = new Array(count);
-    for (let index = 0; index < count; index++) {
-      if (!(index in values)) continue;
+    const checked = this.#readValues(count, (index, read) => {
+      if (!(index in values)) return;
       const value = values[index];
       if (!Number.isFinite(value)) throw new RangeError('Invalid command float');
-      checked[index] = value;
-    }
+      read[index] = value;
+    });
     const length = count * size;
     const at = this.#reserve(opcode, length);
-    this.#buf.fill(0, at, at + length);
     const view = this.#view;
-    checked.forEach((value, index) => {
-      if (size === 4) view.setFloat32(at + index * size, value, true);
-      else view.setFloat64(at + index * size, value, true);
-    });
+    for (let index = 0; index < count; index++) {
+      if (size === 4) view.setFloat32(at + index * size, checked[index], true);
+      else view.setFloat64(at + index * size, checked[index], true);
+    }
     this.#commit(length);
   }
 
@@ -571,19 +585,16 @@ export class CommandEncoder {
 
   setBindGroup(index, handle, offsets) {
     const count = offsets.length;
-    const checked = new Array(count);
-    for (let i = 0; i < count; i++) {
-      if (!(i in offsets)) continue;
-      checked[i] = u32(offsets[i], 'command field');
-    }
+    const checked = this.#readValues(count, (i, read) => {
+      if (i in offsets) read[i] = u32(offsets[i], 'command field');
+    });
     const length = 12 + count * 4;
     const at = this.#reserve(Opcode.SET_BIND_GROUP, length);
-    this.#buf.fill(0, at, at + length);
     const view = this.#view;
     view.setUint32(at, u32(index, 'command field'), true);
     view.setUint32(at + 4, u32(handle, 'command field'), true);
     view.setUint32(at + 8, count, true);
-    checked.forEach((offset, i) => view.setUint32(at + 12 + i * 4, offset, true));
+    for (let i = 0; i < count; i++) view.setUint32(at + 12 + i * 4, checked[i], true);
     this.#commit(length);
   }
 
