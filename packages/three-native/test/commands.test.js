@@ -164,16 +164,17 @@ test('copyTo and drainTo keep record order and own the bytes they copied', () =>
   const destination = new CommandEncoder();
   destination.setScissor(0, 0, 4, 4);
   source.copyTo(destination);
+  assert.deepEqual(decodeCommands(source.finish()).map(record => record.opcode),
+    [Opcode.DRAW, Opcode.DRAW], 'copying leaves the source records in place');
+  // Reuse the source buffer before the destination is finished: a copy that shared the
+  // source's bytes would now hold the new draw instead of the two it copied.
+  source.draw(9, 9, 9, 9);
   const copied = destination.finish();
   assert.deepEqual(decodeCommands(copied).map(record => record.opcode),
     [Opcode.SET_SCISSOR, Opcode.DRAW, Opcode.DRAW]);
   const values = decodeCommands(copied).slice(1).map(record => new DataView(record.payload.buffer).getUint32(0, true));
-  assert.deepEqual(values, [1, 2]);
-
-  source.draw(9, 9, 9, 9);
-  assert.deepEqual(decodeCommands(copied).slice(1).map(record => new DataView(record.payload.buffer).getUint32(0, true)),
-    [1, 2], 'the destination holds its own copy of the source records');
-  assert.deepEqual(decodeCommands(source.finish()).map(record => record.opcode), [Opcode.DRAW, Opcode.DRAW, Opcode.DRAW]);
+  assert.deepEqual(values, [1, 2], 'the destination holds its own copy of the source records');
+  assert.deepEqual(decodeCommands(source.finish()).map(record => record.opcode), [Opcode.DRAW]);
 
   const drained = new CommandEncoder();
   drained.draw(5, 1, 0, 0);
