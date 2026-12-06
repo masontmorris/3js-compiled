@@ -116,6 +116,9 @@ export function dirtyRects(boxes, width, height) {
 export function createOverlayPainter(document, submit, clear = () => {}, patch = null) {
   let canvas, context;
   let backgrounds = new Map();
+  // The background decodes still in flight, by URL. Each frame seeds its map from these, so a decode
+  // that finishes for an element the frame did not draw still invalidates the overlay.
+  const decoding = new Map();
   let previous;
   const textWidths = new Map();
   let measuredFonts;
@@ -174,7 +177,7 @@ export function createOverlayPainter(document, submit, clear = () => {}, patch =
         && rect.x + rect.width > 0 && rect.y + rect.height > 0;
     });
     const previousBackgrounds = backgrounds;
-    backgrounds = new Map();
+    backgrounds = decoding.size ? new Map(decoding) : new Map();
     if (!visible.length) { clear(); previous = { ...current, pending }; return pending; }
     mark?.();
 
@@ -187,9 +190,10 @@ export function createOverlayPainter(document, submit, clear = () => {}, patch =
       let entry = backgrounds.get(url) ?? previousBackgrounds.get(url);
       if (!entry) {
         entry = { pixels: null, pending: null };
+        decoding.set(url, entry);
         entry.pending = decodeURL(url).then(pixels => { entry.pixels = pixels; }, () => {})
           .then(() => { if (backgrounds.get(url) === entry) invalidateOverlay(document); })
-          .finally(() => { entry.pending = null; });
+          .finally(() => { decoding.delete(url); entry.pending = null; });
       }
       backgrounds.set(url, entry);
       if (entry.pending) pending.add(entry.pending);

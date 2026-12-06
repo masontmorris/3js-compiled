@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
-import { Document, createStyleResolver, getComputedStyle, overlayStyleResolver } from '../src/platform/dom.js';
+import { Document, createStyleResolver, getComputedStyle, overlayRevision, overlayStyleResolver } from '../src/platform/dom.js';
 import { FontFace, setCanvasHost } from '../src/platform/canvas2d.js';
 import { layoutOverlay, overlayLayout, viewport } from '../src/platform/overlay-layout.js';
 import { overlayScrollLayout } from '../src/platform/overlay-scroll.js';
@@ -1046,7 +1046,7 @@ function patchedHud() {
   paint();
   const hud = Object.fromEntries(['panel', 'timer', 'speed', 'records', 'port', 'row', 'wide', 'ghost'].map(id => [id, document.getElementById(id)]));
   return {
-    ...hud, window, document, frames, paint, host, clears: () => clears,
+    ...hud, window, document, frames, paint, host, canvases, clears: () => clears,
     check(change) {
       frames.length = 0;
       host.draws.count = 0;
@@ -1238,4 +1238,124 @@ test('dirty rectangles merge what touches and stay apart otherwise', () => {
   // A rectangle past two fifths of the surface, or too many boxes to merge, repaints in full.
   assert.equal(dirtyRects([[0, 0, 200, 60]], 200, 100), null);
   assert.equal(dirtyRects(Array.from({ length: 65 }, () => [0, 0, 1, 1]), 200, 100), null);
+});
+
+test('a background image that finishes decoding while scrolled out still paints when it scrolls back', async () => {
+  const decoded = { width: 6, height: 4, data: new Uint8Array(96).fill(7) };
+  let decodeCalls = 0, release;
+  setHost({
+    readFile: async () => null,
+    decode: () => { decodeCalls++; return new Promise(resolve => { release = () => resolve(decoded); }); },
+  });
+  const draws = [];
+  setCanvasHost({
+    measure: request => ({ width: request.text.length * 6 }),
+    text() {},
+    fillRect() {},
+    drawImage: (...args) => draws.push(args[3]),
+    unpremultiply: (from, to) => to.set(from),
+    fontLoad: () => 1,
+  });
+  const { window, document } = page();
+  document.body.innerHTML = '<div id="port" style="position:fixed;left:0;top:50px;width:100px;height:40px;overflow:auto">'
+    + '<div id="bg" style="height:20px;background-image:url(&quot;data:image/png;base64,AA==&quot;)"></div>'
+    + '<div style="height:60px"></div></div>';
+  const port = document.getElementById('port');
+  const paint = createOverlayPainter(document, () => {});
+  const settled = () => new Promise(resolve => setImmediate(resolve));
+  const loading = paint();
+  await settled();
+  assert.equal(decodeCalls, 1, 'the first paint starts the background decode');
+  // A resize forces a full frame with no item descriptions, and the scroll moves the background out
+  // of its scrollport but leaves it inside the viewport, so the frame skips its draw.
+  port.scrollTop = 40;
+  window.innerWidth = 210;
+  paint();
+  await settled();
+  const scrolledOut = document.getElementById('bg').getBoundingClientRect();
+  assert.ok(scrolledOut.y + scrolledOut.height > 0 && scrolledOut.y < 50,
+    `the background must be viewport-visible but above its scrollport, not ${scrolledOut.y}`);
+  const revision = overlayRevision(document);
+  release();
+  await Promise.all(loading);
+  assert.equal(overlayRevision(document), revision + 1, 'the finished decode invalidates the overlay');
+  // The element scrolls back with no other DOM change, and the repaint paints the decoded image
+  // without starting the decode again.
+  port.scrollTop = 0;
+  paint();
+  await settled();
+  assert.equal(decodeCalls, 1, 'scrolling back must reuse the finished decode');
+  assert.ok(draws.some(data => data === decoded.data), 'the repaint after scrolling back paints the image');
+});
+
+test('swapping an image and a background while both load patches what a full repaint paints', async () => {
+  const hud = patchedHud();
+  const { document, paint, canvases, frames } = hud;
+  // Each data URL decodes to pixels of its own size once the test releases it by name.
+  const releases = new Map();
+  const images = {
+    A: { width: 2, height: 2, data: new Uint8Array(16).fill(1) },
+    A2: { width: 2, height: 2, data: new Uint8Array(16).fill(2) },
+    B1: { width: 4, height: 4, data: new Uint8Array(64).fill(3) },
+    B2: { width: 12, height: 8, data: new Uint8Array(384).fill(4) },
+  };
+  setHost({
+    readFile: async () => null,
+    decode: async bytes => {
+      const key = new TextDecoder().decode(bytes);
+      await new Promise(resolve => releases.set(key, resolve));
+      return images[key];
+    },
+  });
+  const settled = () => new Promise(resolve => setImmediate(resolve));
+  const release = key => releases.get(key)();
+  const shot = document.createElement('img');
+  shot.style.cssText = 'position:fixed;left:300px;top:200px;width:40px;height:30px';
+  const skin = document.createElement('div');
+  skin.style.cssText = 'position:fixed;left:400px;top:100px;width:50px;height:40px;'
+    + 'background-repeat:no-repeat;background-image:url("data:,B1")';
+  document.body.append(shot);
+  document.body.append(skin);
+  shot.src = 'data:,A';
+  paint();
+  await settled();
+  assert.equal(frames.at(-1).full, undefined, 'loading images patch the overlay');
+  // Both swap while still loading. Nothing painted changes, so nothing submits.
+  shot.src = 'data:,A2';
+  skin.style.backgroundImage = 'url("data:,B2")';
+  const swapped = frames.length;
+  paint();
+  await settled();
+  assert.equal(frames.length, swapped, 'a swap between blank images submits nothing');
+  // The stale decodes finish first and change no painted pixel either.
+  release('A');
+  release('B1');
+  await settled();
+  paint();
+  assert.equal(frames.length, swapped, 'stale decodes submit nothing');
+  // The current decodes finish and patch both images in.
+  release('A2');
+  release('B2');
+  await settled();
+  paint();
+  const patched = frames.at(-1);
+  assert.equal(patched.full, undefined, 'loaded images patch the overlay');
+  assert.ok(patched.rects.length > 0);
+  // A painter that starts from a cleared canvas decodes the background itself, so it paints twice.
+  let full;
+  const fullPaint = createOverlayPainter(document, (width, height, pixels) => { full = pixels.slice(); });
+  fullPaint();
+  await settled();
+  release('B2');
+  await settled();
+  fullPaint();
+  const pixels = canvases[0].getContext('2d').premultipliedPixels().data;
+  const differing = [];
+  for (let at = 0; at < pixels.length; at += 4) {
+    const [a, b] = [pixels.subarray(at, at + 4), full.subarray(at, at + 4)];
+    if (!a.every((value, i) => value === b[i])) differing.push(`${at / 4 % 640},${Math.floor(at / 4 / 640)}: ${a} vs ${b}`);
+  }
+  assert.equal(differing.length, 0, `${differing.length} pixels differ from a full repaint: ${differing.slice(0, 6).join('; ')}`);
+  // Inside the 12 by 8 replacement but outside the 4 by 4 image it replaced.
+  assert.deepEqual([...pixels.subarray((102 * 640 + 405) * 4, (102 * 640 + 405) * 4 + 4)], [0, 0, 0, 255]);
 });
