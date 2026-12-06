@@ -36,13 +36,13 @@ pub struct OverlayPatch {
 }
 
 /// One upload into the overlay texture: the tightly packed rows of a rectangle.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Upload<'a> {
     x: u32,
     y: u32,
     width: u32,
     height: u32,
-    pixels: &'a [u8],
+    pixels: Cow<'a, [u8]>,
 }
 
 /// The overlay's pixels for one frame: a full image, then the patches that changed after it. Every frame
@@ -189,7 +189,7 @@ impl OverlayFrame {
                 y: patch.y,
                 width: patch.width,
                 height: patch.height,
-                pixels: &patch.pixels,
+                pixels: Cow::Borrowed(&patch.pixels),
             }
         }
         // The segments that make up the frame's pixels, newest first.
@@ -207,15 +207,13 @@ impl OverlayFrame {
         let (first, from) = match resumed {
             Some(resumed) => resumed,
             None => {
-                let oldest = segments[segments.len() - 1];
-                uploads.push(Upload {
+                return vec![Upload {
                     x: 0,
                     y: 0,
-                    width: oldest.width,
-                    height: oldest.height,
-                    pixels: &oldest.full,
-                });
-                (segments.len() - 1, 0)
+                    width: self.width,
+                    height: self.height,
+                    pixels: self.premultiplied_rgba(),
+                }];
             }
         };
         // The segment the texture holds catches up, then every segment after it plays in full.
@@ -400,7 +398,7 @@ impl Compositor {
                     },
                     ..image.as_image_copy()
                 },
-                upload.pixels,
+                &upload.pixels,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(upload.width * 4),
@@ -491,6 +489,29 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_texture_uploads_the_final_compacted_frame_once() {
+        let frame = compacted(0);
+        let uploads = frame.uploads(None);
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(
+            (
+                uploads[0].x,
+                uploads[0].y,
+                uploads[0].width,
+                uploads[0].height
+            ),
+            (0, 0, 4, 2)
+        );
+        assert_eq!(
+            uploads[0].pixels.as_ref(),
+            &[
+                1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0
+            ]
+        );
+    }
+
+    #[test]
     fn an_overlay_uploads_only_what_its_texture_lacks() {
         fn patch(patch: &OverlayPatch) -> Upload<'_> {
             Upload {
@@ -498,7 +519,7 @@ mod tests {
                 y: patch.y,
                 width: patch.width,
                 height: patch.height,
-                pixels: &patch.pixels,
+                pixels: Cow::Borrowed(&patch.pixels),
             }
         }
         fn image(frame: &OverlayFrame) -> Upload<'_> {
@@ -507,20 +528,18 @@ mod tests {
                 y: 0,
                 width: frame.width,
                 height: frame.height,
-                pixels: &frame.full,
+                pixels: Cow::Borrowed(&frame.full),
             }
         }
         let frame = compacted(2);
         let earlier = frame.earlier.as_ref().expect("a compacted frame");
         let missed: Vec<_> = earlier.patches.iter().map(patch).collect();
         let pending: Vec<_> = frame.patches.iter().map(patch).collect();
-        // A texture that never got a frame starts from the oldest image and replays every patch.
-        let fresh = [image(earlier)]
-            .iter()
-            .chain(&missed)
-            .chain(&pending)
-            .copied()
-            .collect::<Vec<_>>();
+        // A texture with no matching image starts with the complete current pixels.
+        let fresh = vec![Upload {
+            pixels: frame.premultiplied_rgba(),
+            ..image(&frame)
+        }];
         assert_eq!(frame.uploads(None), fresh);
         // So does one on a snapshot from before the oldest image, here another overlay's.
         let other = compacted(0);
@@ -649,7 +668,7 @@ mod tests {
         let uploads = second.uploads(Some((&recorded.0, recorded.1)));
         assert_eq!(uploads.len(), 1);
         assert_eq!(uploads[0].width, 4);
-        assert_eq!(uploads[0].pixels, &[7u8; 32]);
+        assert_eq!(uploads[0].pixels.as_ref(), &[7u8; 32]);
     }
 
     #[test]
@@ -680,7 +699,7 @@ mod tests {
                 y: 0,
                 width: 2,
                 height: 2,
-                pixels: &frame.full,
+                pixels: Cow::Borrowed(&frame.full),
             }]
         );
     }
