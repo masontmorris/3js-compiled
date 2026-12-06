@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
-import { Document, createStyleResolver, getComputedStyle, overlayRevision, overlayStyleResolver } from '../src/platform/dom.js';
+import { Document, createStyleResolver, declarationBase, getComputedStyle, overlayRevision, overlayStyleResolver } from '../src/platform/dom.js';
 import { FontFace, setCanvasHost } from '../src/platform/canvas2d.js';
 import { layoutOverlay, overlayLayout, viewport } from '../src/platform/overlay-layout.js';
 import { overlayScrollLayout } from '../src/platform/overlay-scroll.js';
@@ -109,6 +109,56 @@ const bounds = element => {
   const { x, y, width, height } = element.getBoundingClientRect();
   return [x, y, width, height];
 };
+
+test('reused styles and layout agree with a full rebuild after cascade and tree changes', () => {
+  let glyphWidth = 6;
+  setCanvasHost({ measure: request => ({ width: request.text.length * glyphWidth }), fontLoad: () => 1 });
+  const { window, document } = page();
+  document.head.innerHTML = '<style>.item { padding: var(--pad); width: 20vw } .active { color: red } article > .item:first-child { background-color: blue }</style>';
+  document.body.innerHTML = '<main style="position: fixed; --pad: 1px"><section><article><div class="item">a</div><p>old</p></article></section></main>';
+  const main = document.querySelector('main'), section = document.querySelector('section');
+  const article = document.querySelector('article'), item = document.querySelector('.item');
+  const check = () => {
+    const freshStyle = createStyleResolver(document);
+    const fresh = layoutOverlay(document, freshStyle);
+    const actual = overlayLayout(document, true);
+    const reusedStyle = overlayStyleResolver(document);
+    for (const element of document.querySelectorAll('*')) {
+      assert.equal(reusedStyle(element).cssText, freshStyle(element).cssText, element.outerHTML);
+      const rect = box => box && [box.x, box.y, box.width, box.height];
+      assert.deepEqual(rect(actual.boxes.get(element)), rect(fresh.boxes.get(element)), element.outerHTML);
+    }
+  };
+  check();
+  item.style.padding = '2px'; check();
+  article.querySelector('p').textContent = 'new message'; check();
+  item.style.padding = ''; main.style.setProperty('--pad', '3px'); check();
+  assert.equal(getComputedStyle(item).paddingTop, '3px');
+  section.style.setProperty('--pad', '4px'); check();
+  assert.equal(getComputedStyle(item).paddingTop, '4px');
+  article.style.setProperty('--pad', '5px'); check();
+  assert.equal(getComputedStyle(item).paddingTop, '5px');
+  document.querySelector('style').textContent += '.item { height: 17px }'; check();
+  assert.equal(getComputedStyle(item).height, '17px');
+  glyphWidth = 9;
+  document.fonts.add(new FontFace('Test', new Uint8Array([0]))); check();
+  window.innerWidth = 300; check();
+  assert.equal(bounds(item)[2], 70);
+  const added = document.createElement('div'); article.prepend(added); check();
+  assert.equal(getComputedStyle(item).backgroundColor, '');
+  added.remove(); check();
+  assert.equal(getComputedStyle(item).backgroundColor, 'blue');
+  item.classList.add('active'); check();
+  assert.equal(getComputedStyle(item).color, 'red');
+  const link = document.createElement('link');
+  link.setAttribute('rel', 'stylesheet');
+  document.head.append(link);
+  document.setLinkedStylesheet(link, '.item { background-image: url("tile.png") }', 'https://one.test/');
+  check();
+  document.setLinkedStylesheet(link, '.item { background-image: url("tile.png") }', 'https://two.test/');
+  check();
+  assert.equal(declarationBase(overlayStyleResolver(document)(item), 'background-image'), 'https://two.test/');
+});
 
 test('overflow clips hit targets even when the scroll offset is zero', () => {
   const { document } = page();
@@ -1414,4 +1464,16 @@ test('swapping an image and a background while both load patches what a full rep
   assert.deepEqual([...pixels.subarray((205 * 640 + 305) * 4, (205 * 640 + 305) * 4 + 4)], [255, 0, 0, 255]);
   // Inside the 12 by 8 replacement but outside the 4 by 4 image it replaced.
   assert.deepEqual([...pixels.subarray((102 * 640 + 405) * 4, (102 * 640 + 405) * 4 + 4)], [0, 0, 255, 255]);
+});
+
+test('a reused style follows the inline declarations a namespaced style attribute hides', () => {
+  const { document } = page();
+  const item = document.createElement('div');
+  document.body.append(item);
+  item.setAttributeNS('http://www.w3.org/2000/svg', 'style', 'color: blue');
+  item.setAttribute('style', 'color: red');
+  assert.equal(overlayStyleResolver(document)(item).cssText, 'color: red;');
+  item.setAttribute('style', 'color: green');
+  assert.equal(overlayStyleResolver(document)(item).cssText, createStyleResolver(document)(item).cssText);
+  assert.equal(getComputedStyle(item).color, 'green');
 });
