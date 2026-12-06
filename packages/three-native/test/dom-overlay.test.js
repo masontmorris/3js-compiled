@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
-import { Document, createStyleResolver, getComputedStyle, overlayRevision, overlayStyleResolver } from '../src/platform/dom.js';
+import { Document, createStyleResolver, declarationBase, getComputedStyle, overlayRevision, overlayStyleResolver } from '../src/platform/dom.js';
 import { FontFace, setCanvasHost } from '../src/platform/canvas2d.js';
 import { layoutOverlay, overlayLayout, viewport } from '../src/platform/overlay-layout.js';
 import { overlayScrollLayout } from '../src/platform/overlay-scroll.js';
@@ -150,6 +150,14 @@ test('reused styles and layout agree with a full rebuild after cascade and tree 
   assert.equal(getComputedStyle(item).backgroundColor, 'blue');
   item.classList.add('active'); check();
   assert.equal(getComputedStyle(item).color, 'red');
+  const link = document.createElement('link');
+  link.setAttribute('rel', 'stylesheet');
+  document.head.append(link);
+  document.setLinkedStylesheet(link, '.item { background-image: url("tile.png") }', 'https://one.test/');
+  check();
+  document.setLinkedStylesheet(link, '.item { background-image: url("tile.png") }', 'https://two.test/');
+  check();
+  assert.equal(declarationBase(overlayStyleResolver(document)(item), 'background-image'), 'https://two.test/');
 });
 
 test('overflow clips hit targets even when the scroll offset is zero', () => {
@@ -1456,4 +1464,16 @@ test('swapping an image and a background while both load patches what a full rep
   assert.deepEqual([...pixels.subarray((205 * 640 + 305) * 4, (205 * 640 + 305) * 4 + 4)], [255, 0, 0, 255]);
   // Inside the 12 by 8 replacement but outside the 4 by 4 image it replaced.
   assert.deepEqual([...pixels.subarray((102 * 640 + 405) * 4, (102 * 640 + 405) * 4 + 4)], [0, 0, 255, 255]);
+});
+
+test('a reused style follows the inline declarations a namespaced style attribute hides', () => {
+  const { document } = page();
+  const item = document.createElement('div');
+  document.body.append(item);
+  item.setAttributeNS('http://www.w3.org/2000/svg', 'style', 'color: blue');
+  item.setAttribute('style', 'color: red');
+  assert.equal(overlayStyleResolver(document)(item).cssText, 'color: red;');
+  item.setAttribute('style', 'color: green');
+  assert.equal(overlayStyleResolver(document)(item).cssText, createStyleResolver(document)(item).cssText);
+  assert.equal(getComputedStyle(item).color, 'green');
 });

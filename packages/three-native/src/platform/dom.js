@@ -530,7 +530,9 @@ export function createStyleResolver(document, reusable = new WeakMap()) {
       const specificity = rule.compiled.matchingSpecificity(element);
       if (specificity) matches.push(rule.declarations, specificity, rule.base);
     }
-    const inline = element.getAttribute('style');
+    // The style attribute in no namespace, whose value the inline declarations are parsed from. A
+    // namespaced attribute with the same qualified name hides it from getAttribute.
+    const inline = element[ATTRIBUTES].get(attributeKey(null, 'style'))?.value ?? '';
     const previous = reusable.get(element);
     if (previous && previous.parent === parentStyle && previous.inline === inline
         && previous.matches.length === matches.length && matches.every((part, i) => part === previous.matches[i])) {
