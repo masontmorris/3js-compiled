@@ -63,11 +63,12 @@ const VERSION = 10;
 const HEADER_SIZE = 20;
 const RECORD_SIZE = 8;
 const INITIAL_CAPACITY = 4096;
-// A one-off upload can grow the buffer past this; `finish` then shrinks it, so steady-state memory
-// stays at what an ordinary frame needs.
+// A one-off upload can grow the buffer past this; `finish` and `drainTo` then shrink it, so
+// steady-state memory stays at what an ordinary frame needs.
 const RETAINED_CAPACITY = 4 * 1024 * 1024;
 const EMPTY = new Uint8Array(0);
 const APPEND_RAW = Symbol.for('threejsc.commandEncoder.appendRaw');
+const ENCODER_CAPACITY = Symbol.for('threejsc.commandEncoder.capacity');
 const validOpcodes = new Set(Object.values(Opcode));
 
 function u32(value, name, nonzero = false) {
@@ -198,6 +199,14 @@ export class CommandEncoder {
     this.#view = new DataView(buf.buffer);
   }
 
+  // Drops a buffer one large frame grew, so a reset encoder holds no more than steady state needs.
+  #releaseOversizeBuffer() {
+    if (this.#buf.byteLength > RETAINED_CAPACITY) {
+      this.#buf = new Uint8Array(INITIAL_CAPACITY);
+      this.#view = new DataView(this.#buf.buffer);
+    }
+  }
+
   // Reads `count` array entries through `read` before the record is reserved, into a reused array. A hole
   // stays zero, as the fresh payload this used to allocate left it.
   #readValues(count, read) {
@@ -220,6 +229,11 @@ export class CommandEncoder {
     this.#buf.set(bytes, this.#offset);
     this.#offset = end;
     this.#count += count;
+  }
+
+  // Tests only: the backing buffer's capacity, so a test can observe a release.
+  [ENCODER_CAPACITY]() {
+    return this.#buf.byteLength;
   }
 
   createShader(handle, label, code, request = 0) {
@@ -557,6 +571,7 @@ export class CommandEncoder {
     this.copyTo(destination);
     this.#offset = HEADER_SIZE;
     this.#count = 0;
+    this.#releaseOversizeBuffer();
   }
 
   words(opcode, values) {
@@ -836,10 +851,7 @@ export class CommandEncoder {
     const bytes = this.#buf.slice(0, size);
     this.#offset = HEADER_SIZE;
     this.#count = 0;
-    if (this.#buf.byteLength > RETAINED_CAPACITY) {
-      this.#buf = new Uint8Array(INITIAL_CAPACITY);
-      this.#view = new DataView(this.#buf.buffer);
-    }
+    this.#releaseOversizeBuffer();
     return bytes;
   }
 }

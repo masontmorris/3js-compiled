@@ -185,6 +185,26 @@ test('copyTo and drainTo keep record order and own the bytes they copied', () =>
   assert.deepEqual(decodeCommands(drained.finish()), []);
 });
 
+test('drainTo releases a backing buffer grown past the retained capacity', () => {
+  const capacity = encoder => encoder[Symbol.for('threejsc.commandEncoder.capacity')]();
+  const upload = new Uint8Array(5 * 1024 * 1024).fill(9);
+  const source = new CommandEncoder();
+  source.writeBuffer(1, 0, upload);
+  const grown = capacity(source);
+  const finished = new CommandEncoder();
+  finished.writeBuffer(1, 0, upload);
+  finished.finish();
+  assert.ok(grown > capacity(finished), 'the upload grows the buffer past what finish retains');
+  const destination = new CommandEncoder();
+  source.drainTo(destination);
+  assert.equal(source.empty, true);
+  assert.ok(grown > capacity(source), 'a drained encoder releases its oversize buffer');
+  assert.equal(capacity(source), capacity(finished), 'drainTo shrinks under the same rule finish uses');
+  const moved = decodeCommands(destination.finish());
+  assert.deepEqual(moved.map(record => record.opcode), [Opcode.WRITE_BUFFER]);
+  assert.equal(moved[0].payload.byteLength, 12 + upload.length);
+});
+
 test('copyTo reaches an encoder from a second copy of the module', async () => {
   // A game bundle can carry its own copy of CommandEncoder, whose private fields another copy cannot
   // touch. copyTo copies through the shared symbol both copies define.
