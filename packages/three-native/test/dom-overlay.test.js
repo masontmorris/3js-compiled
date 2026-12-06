@@ -1257,6 +1257,28 @@ test('editing clipped rows submits no frame', () => {
   assert.equal(frames.length, before);
 });
 
+test('a clipped background starts no decode and keeps an existing decode pending', async () => {
+  let calls = 0, release;
+  setHost({ readFile: async () => null, decode: () => { calls++; return new Promise(resolve => { release = resolve; }); } });
+  setCanvasHost(rasterHost());
+  const { document } = page();
+  document.body.innerHTML = '<div id="port" style="position:fixed;top:50px;width:100px;height:20px;overflow:auto">'
+    + '<div id="bg" style="height:20px;background-image:url(data:,first)"></div><div style="height:80px"></div></div>';
+  const port = document.getElementById('port'), bg = document.getElementById('bg');
+  const paint = createOverlayPainter(document, () => {}, () => {}, () => {});
+  const initial = paint();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1);
+  port.scrollTop = 40;
+  bg.style.backgroundImage = 'url(data:,second)';
+  const pending = paint();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1, 'a clipped background must not start a decode');
+  assert.ok([...initial].every(promise => pending.has(promise)), 'an in-flight decode remains pending');
+  release({ width: 1, height: 1, data: new Uint8Array(4) });
+  await Promise.all(initial);
+});
+
 test('a background image that finishes decoding while scrolled out still paints when it scrolls back', async () => {
   const decoded = { width: 6, height: 4, data: new Uint8Array(96).fill(7) };
   let decodeCalls = 0, release;

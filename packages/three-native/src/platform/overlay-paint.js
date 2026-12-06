@@ -168,7 +168,7 @@ export function createOverlayPainter(document, submit, clear = () => {}, patch =
       }
       return transparent.get(element);
     }
-    const pending = new Set();
+    const pending = new Set([...decoding.values()].map(entry => entry.pending));
     const visible = paintOrder.filter(({ element, parent, text, computed, rect }) => {
       if (computed.visibility !== 'visible' || isTransparent(element ?? parent)) return false;
       const image = element?.localName === 'img' && element;
@@ -246,7 +246,7 @@ export function createOverlayPainter(document, submit, clear = () => {}, patch =
       const marks = clip ? [clip.left, clip.top, clip.right, clip.bottom] : [null];
       const box = shows(entry) ? bounds(reach, margin) : null;
       if (text) return { ...entry, box, marks: [text, x, y, w, h, ...marks, computed.text.color, computed.font] };
-      const background = backgroundPixels(computed);
+      const background = box ? backgroundPixels(computed) : null;
       const image = element.localName === 'img' && element[PIXELS];
       const { style, background: color, borderColor, borders, padding } = computed;
       return { ...entry, background, box, marks: [element, x, y, w, h, ...marks, color, borderColor, ...borders, ...padding,
