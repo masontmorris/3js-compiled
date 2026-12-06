@@ -950,79 +950,96 @@ mod boundary_tests {
 
 #[cfg(all(test, windows))]
 mod shaped_tests {
-    use super::*;
     use deno_core::{JsRuntime, RuntimeOptions};
 
-    fn shape(fonts: &mut Fonts, cache: &mut Lru<TextKey, Shaped>, text: &str) -> Arc<Layout> {
-        let font = FontSpec {
-            families: vec![text::Family::System("arial".into())],
-            size: 32.0,
-            weight: 400.0,
-            italic: false,
-        };
-        shaped(fonts, cache, font, text.into()).layout
+    // Draws `text` in `font` and returns the canvas's pixels, as a page painting a label sees them.
+    fn draw(runtime: &mut JsRuntime, font: &str, text: &str) -> Vec<u8> {
+        let script = format!(
+            r#"
+              (() => {{
+                const pixels = new Uint8Array(200 * 40 * 4);
+                Deno.core.ops.op_canvas2d_text(pixels, 200, 40, {{text: {text:?}, font: {font}, x: 4, y: 32, align: 'start',
+                  baseline: 'alphabetic', maxWidth: null, stroke: null,
+                  style: {{paint: {{kind: 'color', rgba: [0, 0, 0, 1]}}, alpha: 1, transform: [1, 0, 0, 1, 0, 0]}}}});
+                return JSON.stringify(Array.from(pixels));
+              }})();
+            "#
+        );
+        let value = runtime.execute_script("text", script).unwrap();
+        deno_core::scope!(scope, runtime);
+        let json = deno_core::v8::Local::new(scope, value).to_rust_string_lossy(scope);
+        serde_json::from_str(&json).unwrap()
+    }
+
+    fn runtime() -> JsRuntime {
+        JsRuntime::new(RuntimeOptions {
+            extensions: vec![super::extension::init()],
+            ..Default::default()
+        })
+    }
+
+    fn load_nunito(runtime: &mut JsRuntime) -> u32 {
+        let bytes = include_bytes!("../../../../examples/canvas2d/fonts/Nunito-wght.ttf");
+        let value = runtime
+            .execute_script(
+                "font",
+                format!("String(Deno.core.ops.op_canvas2d_font_load(new Uint8Array({bytes:?})))"),
+            )
+            .unwrap();
+        deno_core::scope!(scope, runtime);
+        deno_core::v8::Local::new(scope, value)
+            .to_rust_string_lossy(scope)
+            .parse()
+            .unwrap()
     }
 
     #[test]
-    fn a_shaped_text_is_reused_until_it_is_the_least_recent_one() {
-        let mut fonts = Fonts::default();
-        let mut cache = Lru::with_capacity(3);
-        let one = shape(&mut fonts, &mut cache, "one");
-        let two = shape(&mut fonts, &mut cache, "two");
-        let three = shape(&mut fonts, &mut cache, "three");
-        shape(&mut fonts, &mut cache, "one");
-        shape(&mut fonts, &mut cache, "four");
-        assert!(Arc::ptr_eq(&shape(&mut fonts, &mut cache, "one"), &one));
-        assert!(Arc::ptr_eq(&shape(&mut fonts, &mut cache, "three"), &three));
-        assert!(!Arc::ptr_eq(&shape(&mut fonts, &mut cache, "two"), &two));
-    }
-
-    #[test]
-    fn a_full_cache_of_shaped_texts_evicts_its_least_recent_text() {
-        let mut fonts = Fonts::default();
-        let mut cache = Lru::with_capacity(SHAPED_TEXTS);
-        let first = shape(&mut fonts, &mut cache, "text 0");
-        for i in 1..=SHAPED_TEXTS {
-            shape(&mut fonts, &mut cache, &format!("text {i}"));
-        }
-        let last = shape(&mut fonts, &mut cache, &format!("text {SHAPED_TEXTS}"));
-        assert!(!Arc::ptr_eq(
-            &shape(&mut fonts, &mut cache, "text 0"),
-            &first
-        ));
-        assert!(Arc::ptr_eq(
-            &shape(&mut fonts, &mut cache, &format!("text {SHAPED_TEXTS}")),
-            &last
-        ));
-    }
-
-    #[test]
-    fn a_loaded_font_drops_every_shaped_text() {
+    fn a_text_keeps_its_glyphs_when_drawn_again_beside_other_text() {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
             .block_on(async {
-                let mut runtime = JsRuntime::new(RuntimeOptions {
-                    extensions: vec![super::extension::init()],
-                    ..Default::default()
-                });
-                let shape_in = |runtime: &mut JsRuntime, text: &str| {
-                    let state = runtime.op_state();
-                    let mut state = state.borrow_mut();
-                    let canvas = &mut *state.borrow_mut::<Canvas2d>();
-                    shape(&mut canvas.fonts, &mut canvas.shaped_texts, text)
-                };
-                let one = shape_in(&mut runtime, "one");
-                assert!(Arc::ptr_eq(&shape_in(&mut runtime, "one"), &one));
-                let bytes = include_bytes!("../../../../examples/canvas2d/fonts/Nunito-wght.ttf");
-                runtime
-                    .execute_script(
-                        "font",
-                        format!("Deno.core.ops.op_canvas2d_font_load(new Uint8Array({bytes:?}))"),
-                    )
-                    .unwrap();
-                assert!(!Arc::ptr_eq(&shape_in(&mut runtime, "one"), &one));
+                let mut runtime = runtime();
+                let id = load_nunito(&mut runtime);
+                let font = format!(
+                    "{{families: [{{face: {{id: {id}, weight: [400, 400]}}}}], size: 32, weight: 400, italic: false}}"
+                );
+                let one = draw(&mut runtime, &font, "one");
+                let two = draw(&mut runtime, &font, "two");
+                assert!(one.iter().any(|&value| value != 0), "the text drew nothing");
+                assert_ne!(one, two, "different text drew the same pixels");
+                assert_eq!(
+                    draw(&mut runtime, &font, "one"),
+                    one,
+                    "the text drawn again between other draws changed"
+                );
+            });
+    }
+
+    #[test]
+    fn a_loaded_face_draws_text_the_standard_font_did_not() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut runtime = runtime();
+                let fallback = draw(
+                    &mut runtime,
+                    "{families: [{system: 'threejsc no such family'}], size: 32, weight: 400, italic: false}",
+                    "BEST",
+                );
+                let id = load_nunito(&mut runtime);
+                let loaded = draw(
+                    &mut runtime,
+                    &format!(
+                        "{{families: [{{face: {{id: {id}, weight: [100, 900]}}}}], size: 32, weight: 400, italic: false}}"
+                    ),
+                    "BEST",
+                );
+                assert!(loaded.iter().any(|&value| value != 0), "the text drew nothing");
+                assert_ne!(fallback, loaded, "the loaded face drew the fallback's pixels");
             });
     }
 }
