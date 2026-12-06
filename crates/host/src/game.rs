@@ -1976,13 +1976,12 @@ mod tests {
     }
 
     #[test]
-    fn before_the_first_refresh_a_frame_waits_for_the_render_thread() -> Result<()> {
+    fn before_the_first_refresh_a_frame_waits_for_the_display_interval() -> Result<()> {
         // A paced display records its first refresh only once the render thread waits for one.
-        // Until then nothing shows the frame when the next begins, so a frame's callbacks wait for
-        // the render thread to finish the one before, as they did before turns overlapped the
-        // render thread. The frame's turn here has no timer to run, so it returns as soon as the
-        // frame is due; a host that begins a frame while the render thread is merely busy returns
-        // at once.
+        // Until then the first refresh after the frame before began is one display interval away,
+        // so the next frame's callbacks wait for it rather than beginning at once while the render
+        // thread is merely busy. The frame-rate page's first frame ran already, so the turn here
+        // has no timer to run and returns as soon as the frame is due.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -2007,7 +2006,7 @@ mod tests {
         rendering.join().expect("the render thread finishes");
         assert!(
             elapsed >= Duration::from_millis(4),
-            "the frame's callbacks began after {elapsed:?} without waiting for the render thread"
+            "the frame's callbacks began after {elapsed:?} without waiting for the display interval"
         );
         Ok(())
     }

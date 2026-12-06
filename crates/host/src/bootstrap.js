@@ -121,18 +121,16 @@ globalThis.clearTimeout = globalThis.clearInterval = id => { timers.delete(id | 
 // render thread draws the one before, so it does not wait for the render thread: the frame is due once `pacedAt`, its
 // display refresh, has come, whether the render thread is busy or has caught up. An idle wait (`turn` false), which
 // runs before the host hands the frame over, waits for the render thread instead, so at most one frame is in flight.
-// A paced display with no refresh recorded yet has nothing to pace against, so its frame waits for the render thread
-// as it did before turns overlapped the render thread. A turn runs at least one due timer, and an idle wait none once
-// the render thread has caught up. While nothing is due and the frame is not, it sleeps until the next timer falls
-// due, the frame does, `cap` comes, or the render thread catches up, so a timer that falls due while the host waits
-// for the frame runs then, as a browser runs its tasks between renderings.
+// A turn runs at least one due timer, and an idle wait none once the render thread has caught up. While nothing is due
+// and the frame is not, it sleeps until the next timer falls due, the frame does, `cap` comes, or the render thread
+// catches up, so a timer that falls due while the host waits for the frame runs then, as a browser runs its tasks
+// between renderings.
 function runTimers(cap, shared, pacedAt, turn) {
   for (let ran = !turn; ;) {
     const now = performance.now();
     const renderState = ops.op_render_state();
-    const unpaced = pacedAt === -Infinity;
-    const waitRender = renderState === 1 && (!turn || (globalThis.__displayPaces && unpaced));
-    const frameDue = (renderState === 2 || (turn && renderState !== 0 && (!globalThis.__displayPaces || !unpaced))) && now >= pacedAt;
+    const waitRender = !turn && renderState === 1;
+    const frameDue = (renderState === 2 || (turn && renderState !== 0)) && now >= pacedAt;
     if (ran && (now >= cap || (now >= shared && frameDue))) return;
     const due = takeDue(now);
     if (!due) {
@@ -218,19 +216,20 @@ globalThis.__displayInterval = 1000 / 60;
 // due no sooner than this long after the frame before began its callbacks.
 globalThis.__framePacing = null;
 // Whether the display paces frames, as with vsync on; the host sets it. Before the first refresh is recorded, a
-// paced display has no refresh to pace against, so its frames wait for the render thread.
+// paced display paces against the display interval from the frame before instead.
 globalThis.__displayPaces = true;
 let framesBegan = -Infinity;
 // When the next frame may begin: with a forced frame rate, that interval after the frame before began. Otherwise a
 // frame begins no sooner than the first display refresh after the frame before began, as a browser begins frames on its
 // display's refresh: after a late frame the next begins at once and the one after waits for its refresh, rather than
 // both running ahead while the render thread has room. The refreshes are the latest one the render thread waited for
-// and every display interval from it; with none, a frame waits for the render thread if the display paces frames and
-// begins as soon as it is busy otherwise.
+// and every display interval from it. Before any refresh is recorded, a paced display's first refresh after the frame
+// began is one display interval away; an unpaced display begins frames as soon as it is busy.
 function frameDueAt(interval) {
   if (globalThis.__framePacing !== null) return framesBegan + globalThis.__framePacing;
   const refreshed = ops.op_refreshed();
-  if (Number.isNaN(refreshed) || framesBegan === -Infinity) return -Infinity;
+  if (framesBegan === -Infinity) return -Infinity;
+  if (Number.isNaN(refreshed)) return globalThis.__displayPaces ? framesBegan + interval : -Infinity;
   return refreshed + Math.ceil((framesBegan + 0.25 - refreshed) / interval) * interval;
 }
 let shareLeft = 3.3;
