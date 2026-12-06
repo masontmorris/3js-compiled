@@ -608,12 +608,31 @@ function sharedStyleResolver(element) {
     ? overlayStyleResolver(element.ownerDocument) : createStyleResolver(element.ownerDocument);
 }
 
+// The declarations a live computed style reads through. Every read resolves the element's current style, so a held
+// object follows later changes. Every write throws, and reads hand out copies, so no caller can reach the resolver's
+// shared map through the object's symbols and change what the next call or the overlay paint sees.
+class LiveComputedDeclarations {
+  #element;
+  constructor(element) { this.#element = element; }
+  #current() { return sharedStyleResolver(this.#element)(this.#element)[DECLARATIONS]; }
+  #readOnly() { throw platformError("The computed style is read-only.", 'NoModificationAllowedError'); }
+  get(name) { const found = this.#current().get(name); return found && { ...found }; }
+  has(name) { return this.#current().has(name); }
+  get size() { return this.#current().size; }
+  keys() { return this.#current().keys(); }
+  *[Symbol.iterator]() {
+    for (const [name, declaration] of this.#current()) yield [name, { ...declaration }];
+  }
+  set() { this.#readOnly(); }
+  delete() { this.#readOnly(); }
+  clear() { this.#readOnly(); }
+}
+
 // CSSOM gives each `getComputedStyle` call its own live object, so a property added to one does not appear on the
-// next. The resolved declarations stay shared underneath, so a repeat call reads the resolver's cached work.
+// next, and each object reads the element's current computed values. Repeat reads share the resolver's cached work.
 export function getComputedStyle(element) {
   if (!(element instanceof Element)) throw new TypeError("Failed to execute 'getComputedStyle': parameter 1 is not an Element.");
-  const resolved = sharedStyleResolver(element)(element);
-  return new CSSStyleDeclaration(null, resolved[DECLARATIONS], true);
+  return new CSSStyleDeclaration(null, new LiveComputedDeclarations(element), true);
 }
 
 // DOM's insert, remove and replace steps. A fragment moves its children in order, leaves itself empty, and queues one

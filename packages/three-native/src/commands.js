@@ -402,17 +402,19 @@ export class CommandEncoder {
       const color = colors[index];
       if (color === null) continue;
       const clear = new Float64Array(4);
-      if (color.clear.length !== 4) throw new RangeError('Invalid clear color');
+      const components = color.clear;
+      if (components.length !== 4) throw new RangeError('Invalid clear color');
       for (let i = 0; i < 4; i++) {
-        if (!(i in color.clear)) continue;
-        const component = color.clear[i];
+        if (!(i in components)) continue;
+        const component = components[i];
         if (!Number.isFinite(component)) throw new RangeError('Invalid clear color');
         clear[i] = component;
       }
+      const resolve = color.resolve;
       attachments[index] = {
-        flags: 1 | (color.resolve === null ? 0 : 2),
+        flags: 1 | (resolve === null ? 0 : 2),
         view: u32(color.view, 'view handle'),
-        resolve: u32(color.resolve ?? 0, 'resolve handle'),
+        resolve: u32(resolve ?? 0, 'resolve handle'),
         load: u32(color.load, 'load operation'),
         store: u32(color.store, 'store operation'),
         clear,
@@ -585,8 +587,9 @@ export class CommandEncoder {
 
   setBindGroup(index, handle, offsets) {
     const count = offsets.length;
+    // The offsets spread into words at the base, so a hole arrived as undefined and u32 rejected it.
     const checked = this.#readValues(count, (i, read) => {
-      if (i in offsets) read[i] = u32(offsets[i], 'command field');
+      read[i] = u32(offsets[i], 'command field');
     });
     const length = 12 + count * 4;
     const at = this.#reserve(Opcode.SET_BIND_GROUP, length);

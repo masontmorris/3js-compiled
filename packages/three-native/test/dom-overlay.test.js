@@ -787,6 +787,38 @@ test('getComputedStyle returns a new object per call over the same resolved valu
   assert.equal(overlayStyleResolver(document)(element).color, 'navy');
 });
 
+test("a held computed style reads the element's current values", () => {
+  const { document } = page();
+  document.body.innerHTML = '<div id="item" style="color: navy"></div>';
+  const element = document.getElementById('item');
+  const style = getComputedStyle(element);
+  assert.equal(style.color, 'navy');
+  element.style.color = 'red';
+  assert.equal(style.color, 'red');
+  assert.equal(style.getPropertyValue('color'), 'red');
+  assert.equal(style.cssText, getComputedStyle(element).cssText);
+});
+
+test("a change through a computed style's own symbols does not reach the next call", () => {
+  const { document } = page();
+  document.body.innerHTML = '<div id="item" style="color: navy"></div>';
+  const element = document.getElementById('item');
+  const style = getComputedStyle(element);
+  let storages = 0;
+  for (const symbol of Object.getOwnPropertySymbols(style)) {
+    const storage = style[symbol];
+    if (storage && typeof storage.set === 'function') {
+      storages++;
+      assert.throws(() => storage.set('color', { value: 'POISONED', priority: '' }));
+      assert.throws(() => storage.delete('color'));
+      assert.throws(() => storage.clear());
+    }
+  }
+  assert.equal(storages, 1);
+  assert.equal(getComputedStyle(element).color, 'navy');
+  assert.equal(style.color, 'navy');
+});
+
 // A fixed panel with a label, a button and a tall scrollable row, over a host that counts text measurements.
 function hud() {
   let measures = 0;

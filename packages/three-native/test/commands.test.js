@@ -215,6 +215,28 @@ test('an argument getter that records another command keeps both records intact'
   assert.deepEqual([0, 1, 2, 3].map(index => blend.getFloat64(index * 8, true)), [0.25, 0, 0, 0]);
 });
 
+test('beginRenderPass reads each attachment field once', () => {
+  // A resolve getter that answers differently on each read must not split the flag from the handle.
+  for (const [first, second] of [[null, 9], [9, null]]) {
+    const encoder = new CommandEncoder();
+    let reads = 0;
+    const color = { view: 7, load: 1, store: 1, clear: [0, 0, 0, 1] };
+    Object.defineProperty(color, 'resolve', { get() { reads++; return reads === 1 ? first : second; } });
+    encoder.beginRenderPass([color], null);
+    const view = new DataView(decodeCommands(encoder.finish())[0].payload.buffer);
+    assert.equal(view.getUint32(4, true), first === null ? 1 : 3);
+    assert.equal(view.getUint32(12, true), first ?? 0);
+  }
+  // A clear getter that answers a fresh array per read still records one array's components.
+  const encoder = new CommandEncoder();
+  let reads = 0;
+  const color = { view: 7, load: 1, store: 1, resolve: null };
+  Object.defineProperty(color, 'clear', { get() { reads++; return reads === 1 ? [1, 2, 3, 4] : [9, 9, 9, 9]; } });
+  encoder.beginRenderPass([color], null);
+  const view = new DataView(decodeCommands(encoder.finish())[0].payload.buffer);
+  assert.deepEqual([0, 1, 2, 3].map(index => view.getFloat64(24 + index * 8, true)), [1, 2, 3, 4]);
+});
+
 test('a hole in a layout list records a zero handle, not the previous frame handle', () => {
   const encoder = new CommandEncoder();
   encoder.createPipelineLayout(1, [11, 12]);
@@ -225,6 +247,25 @@ test('a hole in a layout list records a zero handle, not the previous frame hand
   const records = decodeCommands(encoder.finish());
   const view = new DataView(records[0].payload.buffer);
   assert.deepEqual([0, 1, 2, 3].map(index => view.getUint32(index * 4, true)), [2, 3, 21, 0]);
+});
+
+test('a hole in dynamic offsets rejects, as the spread into words did', () => {
+  // At the base the offsets spread into words, so a hole arrived as undefined and u32 rejected it.
+  const encoder = new CommandEncoder();
+  assert.throws(() => encoder.setBindGroup(0, 5, [256, , 512]), { message: 'Invalid command field' });
+  assert.equal(encoder.empty, true);
+});
+
+test('a hole in a words or floats array records zero', () => {
+  // At the base forEach skipped holes over a fresh payload, so they recorded zero.
+  const encoder = new CommandEncoder();
+  encoder.words(Opcode.DRAW, [1, , 3]);
+  encoder.floats(Opcode.SET_BLEND_CONSTANT, [0.5, , 0.25], 8);
+  const records = decodeCommands(encoder.finish());
+  const words = new DataView(records[0].payload.buffer);
+  assert.deepEqual([0, 1, 2].map(index => words.getUint32(index * 4, true)), [1, 0, 3]);
+  const floats = new DataView(records[1].payload.buffer);
+  assert.deepEqual([0, 1, 2].map(index => floats.getFloat64(index * 8, true)), [0.5, 0, 0.25]);
 });
 
 test('a rejected command leaves earlier records and the stream exactly as they were', () => {
