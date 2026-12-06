@@ -238,6 +238,8 @@ pub struct Painter {
     tables: [[u8; 256]; 8],
     /// The pixels of the last cropped draw, reused so a crop costs a copy instead of an allocation.
     scratch: Vec<u8>,
+    #[cfg(test)]
+    raster_size: Option<(u16, u16)>,
     #[cfg(windows)]
     glyphs: super::dwrite::Rasterizer,
 }
@@ -249,6 +251,8 @@ impl Default for Painter {
             resources: Resources::new(),
             tables: std::array::from_fn(|level| mask_gamma_table(level as u32)),
             scratch: Vec::new(),
+            #[cfg(test)]
+            raster_size: None,
             #[cfg(windows)]
             glyphs: super::dwrite::Rasterizer::default(),
         }
@@ -581,6 +585,10 @@ impl Painter {
     }
 
     fn begin(&mut self, width: u16, height: u16) {
+        #[cfg(test)]
+        {
+            self.raster_size = Some((width, height));
+        }
         self.context.reset_and_resize(width, height);
     }
 
@@ -825,13 +833,15 @@ impl Painter {
         // Whole-pixel rectangles stay on the fast path inside a repaint rectangle, which is their one
         // clip, so a partial repaint leaves the same bytes a full one does.
         if style.clips.len() <= usize::from(style.repaint.is_some())
-            && let (Paint::Color { rgba }, Some((tx, ty))) =
-                (&style.paint, translation(style.transform))
+            && let Paint::Color { rgba } = &style.paint
+            && style.transform[1] == 0.0
+            && style.transform[2] == 0.0
         {
-            let moved = rect + vello_cpu::kurbo::Vec2::new(tx, ty);
-            if [moved.x0, moved.y0, moved.x1, moved.y1]
-                .iter()
-                .all(|v| v.fract() == 0.0)
+            let moved = affine(style.transform).transform_rect_bbox(rect);
+            if moved.is_finite()
+                && [moved.x0, moved.y0, moved.x1, moved.y1]
+                    .iter()
+                    .all(|v| v.fract() == 0.0)
             {
                 let Some(area) = device_box(style.transform, rect, surface.width, surface.height)
                 else {
@@ -1964,6 +1974,55 @@ mod tests {
             Rect::new(2.0, 0.0, 7.0, 4.0),
         );
         assert_eq!(partial, full);
+    }
+
+    #[test]
+    fn a_scaled_background_patch_avoids_full_surface_scratch() {
+        let style = Style {
+            paint: Paint::Color {
+                rgba: [0.2, 0.4, 0.6, 1.0],
+            },
+            alpha: 1.0,
+            transform: [2.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+            clips: vec![Clip {
+                path: Path::try_from(vec![
+                    vec![0.0, 10.0, 10.0],
+                    vec![1.0, 12.0, 10.0],
+                    vec![1.0, 12.0, 12.0],
+                    vec![1.0, 10.0, 12.0],
+                    vec![4.0],
+                ])
+                .unwrap(),
+                fill_rule: FillRule::NonZero,
+            }],
+            repaint: Some([10, 10, 2, 2]),
+        };
+        let mut painter = Painter::default();
+        let mut pixels = vec![0u8; 100 * 100 * 4];
+        painter.fill_rect(
+            &mut surface(&mut pixels, 100, 100),
+            &style,
+            Rect::new(0.0, 0.0, 50.0, 50.0),
+        );
+        assert_eq!(
+            painter.scratch.len(),
+            0,
+            "a solid whole-pixel patch needs no raster scratch"
+        );
+        assert_eq!(
+            painter.raster_size, None,
+            "a solid whole-pixel patch needs no rasterization"
+        );
+        for y in 0..100 {
+            for x in 0..100 {
+                let expected = if (10..12).contains(&x) && (10..12).contains(&y) {
+                    [51, 102, 153, 255]
+                } else {
+                    [0; 4]
+                };
+                assert_eq!(&pixels[(y * 100 + x) * 4..][..4], &expected);
+            }
+        }
     }
 
     #[test]
